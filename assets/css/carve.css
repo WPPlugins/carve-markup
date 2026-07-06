@@ -1,0 +1,1161 @@
+/* wpcarve front-end + editor styles */
+
+/* Carve block editor: mode tabs, source field, split view, cheat sheet. */
+.wpcarve-modes {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	margin-bottom: 8px;
+}
+
+/* Distraction-free / full-screen Write mode. */
+.wpcarve-block.is-carve-fullscreen {
+	position: fixed;
+	inset: 0;
+	z-index: 100000;
+	margin: 0;
+	max-width: none;
+	padding: 24px clamp( 16px, 8vw, 120px );
+	background: #fff;
+	overflow: auto;
+}
+
+.wpcarve-block.is-carve-fullscreen .wpcarve-source {
+	min-height: 70vh;
+}
+
+/* In-block code-language picker (carve-grammars NodeView). */
+.wpcarve-ve-surface pre {
+	position: relative;
+}
+
+.wpcarve-ve-surface pre > .carve-code-lang {
+	position: absolute;
+	top: 6px;
+	right: 6px;
+	z-index: 2;
+	font-size: 11px;
+	line-height: 1.4;
+	padding: 1px 4px;
+	border: 1px solid rgba(255, 255, 255, 0.25);
+	border-radius: 4px;
+	background: rgba(0, 0, 0, 0.35);
+	color: #fff;
+	opacity: 0.55;
+	transition: opacity 0.15s ease;
+	cursor: pointer;
+}
+
+.wpcarve-ve-surface pre:hover > .carve-code-lang,
+.wpcarve-ve-surface pre > .carve-code-lang:focus {
+	opacity: 1;
+}
+
+/* In-block media embed "Edit" control (carve-grammars NodeView). */
+.wpcarve-ve-surface .wpcarve-embed {
+	position: relative;
+	display: inline-block;
+	max-width: 100%;
+}
+
+.wpcarve-ve-surface .carve-embed-edit {
+	position: absolute;
+	top: 6px;
+	right: 6px;
+	z-index: 2;
+	font-size: 11px;
+	line-height: 1.4;
+	padding: 2px 8px;
+	border: 1px solid rgba(255, 255, 255, 0.25);
+	border-radius: 4px;
+	background: rgba(0, 0, 0, 0.55);
+	color: #fff;
+	opacity: 0;
+	cursor: pointer;
+	transition: opacity 0.15s ease;
+}
+
+.wpcarve-ve-surface .wpcarve-embed:hover .carve-embed-edit,
+.wpcarve-ve-surface .carve-embed-edit:focus {
+	opacity: 1;
+}
+
+/* Task lists (Tiptap): keep the checkbox and its text on one line. Without this
+   the block <div><p> drops below the inline <label>, looking like a leading
+   newline before the text. */
+.wpcarve-ve-surface ul[data-type="taskList"] {
+	list-style: none;
+	padding-left: 0;
+}
+
+.wpcarve-ve-surface ul[data-type="taskList"] li {
+	display: flex;
+	align-items: flex-start;
+	gap: 0.5em;
+}
+
+.wpcarve-ve-surface ul[data-type="taskList"] li > label {
+	flex: 0 0 auto;
+	margin-top: 0.15em;
+	user-select: none;
+}
+
+.wpcarve-ve-surface ul[data-type="taskList"] li > div {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.wpcarve-ve-surface ul[data-type="taskList"] li > div > p {
+	margin: 0;
+}
+
+.wpcarve-source {
+	width: 100%;
+	font-family: Menlo, Consolas, monospace;
+	font-size: 13px;
+	line-height: 1.5;
+	tab-size: 2;
+	-moz-tab-size: 2;
+	padding: 10px 12px;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+	resize: vertical;
+	box-sizing: border-box;
+}
+
+.wpcarve-split {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 12px;
+	align-items: stretch;
+}
+
+.wpcarve-split .wpcarve-source {
+	min-height: 28em;
+	resize: vertical;
+}
+
+.wpcarve-split .wpcarve-preview {
+	margin-top: 0;
+	min-height: 28em;
+	max-height: 70vh;
+	overflow: auto;
+}
+
+.wpcarve-block.is-carve-fullscreen .wpcarve-split .wpcarve-source,
+.wpcarve-block.is-carve-fullscreen .wpcarve-split .wpcarve-preview {
+	min-height: 78vh;
+	max-height: none;
+}
+
+.wpcarve-cheat {
+	margin: 0;
+	list-style: none;
+}
+
+.wpcarve-cheat li {
+	margin: 0 0 4px;
+}
+
+.wpcarve-cheat code {
+	font-size: 12px;
+}
+
+.wpcarve-count {
+	margin-top: 0;
+	color: #646970;
+}
+
+/* Whole-post Carve mode: live preview under the classic code editor. */
+.wpcarve-live-preview-wrap {
+	margin-top: 16px;
+}
+
+.wpcarve-live-preview-wrap > .description {
+	margin: 0 0 6px;
+}
+
+#wpcarve-live-preview {
+	padding: 12px 16px;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+	background: #fff;
+}
+
+.wpcarve-preview {
+	margin-top: 12px;
+	padding: 12px 16px;
+	border: 1px solid #e0e0e0;
+	border-radius: 4px;
+	background: #fff;
+	tab-size: 2;
+	-moz-tab-size: 2;
+}
+
+.wpcarve pre,
+.wpcarve-preview pre {
+	tab-size: 2;
+	-moz-tab-size: 2;
+	overflow-x: auto;
+}
+
+/* Code blocks: readable defaults (mermaid and slides reset these below). */
+.wpcarve pre:not(.mermaid),
+.wpcarve-preview pre:not(.mermaid) {
+	margin: 1em 0;
+	padding: 1em;
+	font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+	font-size: 0.8em;
+	line-height: 1.45;
+	background: #f6f8fa;
+	border-radius: 6px;
+}
+
+.wpcarve pre:not(.mermaid) > code,
+.wpcarve-preview pre:not(.mermaid) > code {
+	padding: 0;
+	font-size: inherit;
+	background: transparent;
+	border-radius: 0;
+}
+
+/* Carve admonitions: the 8 canonical types render as <aside class="admonition
+   TYPE">. carve-php emits no title unless the author sets {title=...}, so an
+   icon + type label is generated in CSS for the untitled default. */
+.wpcarve .admonition {
+	--carve-accent: #6b7280;
+	margin: 1em 0;
+	padding: 0.75em 1em;
+	border-left: 4px solid var(--carve-accent);
+	border-radius: 4px;
+	background: #f3f4f6;
+}
+
+.wpcarve .admonition.note    { --carve-accent: #3b82f6; background: #eff6ff; }
+.wpcarve .admonition.tip     { --carve-accent: #10b981; background: #ecfdf5; }
+.wpcarve .admonition.warning { --carve-accent: #d97706; background: #fffbeb; }
+.wpcarve .admonition.danger  { --carve-accent: #ef4444; background: #fef2f2; }
+.wpcarve .admonition.info    { --carve-accent: #0891b2; background: #ecfeff; }
+.wpcarve .admonition.success { --carve-accent: #16a34a; background: #f0fdf4; }
+.wpcarve .admonition.example { --carve-accent: #8b5cf6; background: #f5f3ff; }
+.wpcarve .admonition.quote   { --carve-accent: #64748b; background: #f8fafc; }
+
+/* Auto title (icon + type name) - only when there is no explicit title. */
+.wpcarve .admonition:not(:has(.admonition-title))::before {
+	display: block;
+	margin-bottom: 0.4em;
+	font-weight: 600;
+	color: var(--carve-accent);
+}
+.wpcarve .admonition.note:not(:has(.admonition-title))::before    { content: "\1F4DD  Note"; }
+.wpcarve .admonition.tip:not(:has(.admonition-title))::before     { content: "\1F4A1  Tip"; }
+.wpcarve .admonition.warning:not(:has(.admonition-title))::before { content: "\26A0\FE0F  Warning"; }
+.wpcarve .admonition.danger:not(:has(.admonition-title))::before  { content: "\1F6D1  Danger"; }
+.wpcarve .admonition.info:not(:has(.admonition-title))::before    { content: "\2139\FE0F  Info"; }
+.wpcarve .admonition.success:not(:has(.admonition-title))::before { content: "\2705  Success"; }
+.wpcarve .admonition.example:not(:has(.admonition-title))::before { content: "\1F9EA  Example"; }
+.wpcarve .admonition.quote:not(:has(.admonition-title))::before   { content: "\275D  Quote"; }
+
+.wpcarve .admonition-title {
+	margin: 0 0 0.4em;
+	font-weight: 600;
+	color: var(--carve-accent);
+}
+
+.wpcarve .admonition > :last-child {
+	margin-bottom: 0;
+}
+
+/* Footnotes (carve-php emits <section role="doc-endnotes"> + doc-noteref /
+   doc-backlink links). */
+.wpcarve [role="doc-noteref"] {
+	text-decoration: none;
+	font-weight: 600;
+	padding: 0 0.15em;
+}
+
+.wpcarve [role="doc-endnotes"] {
+	margin-top: 2em;
+	font-size: 0.9em;
+	color: #4b5563;
+}
+
+.wpcarve [role="doc-endnotes"] hr {
+	margin: 0 0 1em;
+	border: none;
+	border-top: 1px solid #e5e7eb;
+}
+
+.wpcarve [role="doc-endnotes"] ol {
+	padding-left: 1.2em;
+}
+
+.wpcarve [role="doc-backlink"] {
+	text-decoration: none;
+	margin-left: 0.3em;
+}
+
+.wpcarve [role="doc-endnotes"] li:target {
+	background: #fffbeb;
+}
+
+/* Heading permalinks (HeadingPermalinksExtension emits .permalink-wrapper > a.permalink). */
+.wpcarve .permalink-wrapper {
+	opacity: 0;
+	margin-left: 0.3em;
+	transition: opacity 0.15s ease;
+}
+
+.wpcarve .permalink {
+	text-decoration: none;
+}
+
+.wpcarve :is(h1, h2, h3, h4, h5, h6):hover .permalink-wrapper {
+	opacity: 0.6;
+}
+
+/* Tables: borders, padding, header + caption. */
+.wpcarve table {
+	border-collapse: collapse;
+	width: 100%;
+	margin: 1em 0;
+}
+
+.wpcarve :is(th, td) {
+	border: 1px solid #d1d5db;
+	padding: 0.4em 0.7em;
+	text-align: left;
+}
+
+.wpcarve thead th {
+	background: #f3f4f6;
+	font-weight: 600;
+}
+
+.wpcarve tbody tr:nth-child(even) {
+	background: #fafafa;
+}
+
+.wpcarve caption {
+	caption-side: top;
+	padding: 0.2em 0;
+	color: #6b7280;
+	font-size: 0.9em;
+	text-align: left;
+}
+
+/* Blockquotes: left rule, muted; attribution small/right. */
+.wpcarve blockquote {
+	margin: 1em 0;
+	padding: 0.4em 1em;
+	border-left: 4px solid #d1d5db;
+	color: #4b5563;
+	font-style: italic;
+}
+
+.wpcarve blockquote > :is(footer, cite, figcaption) {
+	display: block;
+	margin-top: 0.4em;
+	font-style: normal;
+	font-size: 0.9em;
+	color: #6b7280;
+	text-align: right;
+}
+
+/* Figures + captions. */
+.wpcarve figure {
+	margin: 1em 0;
+}
+
+.wpcarve figcaption {
+	margin-top: 0.4em;
+	font-size: 0.9em;
+	color: #6b7280;
+}
+
+/* Image/table captions: centered under the media. */
+.wpcarve figure:has(> img) > figcaption,
+.wpcarve figure:has(> table) > figcaption {
+	text-align: center;
+}
+
+/* Quote attribution: a `^ — name` caption on a blockquote. Aligns right,
+   under the quote, not centered like an image caption. */
+.wpcarve figure:has(> blockquote) {
+	margin: 1em 0;
+}
+
+.wpcarve figure:has(> blockquote) > blockquote {
+	margin-bottom: 0;
+}
+
+.wpcarve figure:has(> blockquote) > figcaption {
+	margin: 0.3em 1em 0 0;
+	text-align: right;
+	font-style: normal;
+}
+
+/* Task lists: drop the bullet next to the checkbox. */
+.wpcarve li:has(> input[type="checkbox"]) {
+	list-style: none;
+	margin-left: -1.2em;
+}
+
+/* Disabled task checkboxes are grayed by the UA, so draw our own: a neutral box
+   while open, a soft green check when done. */
+.wpcarve li > input[type="checkbox"] {
+	appearance: none;
+	-webkit-appearance: none;
+	margin-right: 0.45em;
+	width: 1em;
+	height: 1em;
+	border: 1.5px solid #cbd5e1;
+	border-radius: 3px;
+	vertical-align: -0.15em;
+	position: relative;
+	opacity: 1;
+	cursor: default;
+}
+
+.wpcarve li > input[type="checkbox"]:checked {
+	border-color: #22c55e;
+	background: #22c55e;
+}
+
+.wpcarve li > input[type="checkbox"]:checked::after {
+	content: "";
+	position: absolute;
+	left: 0.28em;
+	top: 0.06em;
+	width: 0.22em;
+	height: 0.48em;
+	border: solid #fff;
+	border-width: 0 2px 2px 0;
+	transform: rotate(45deg);
+}
+
+/* Table of contents box. */
+.wpcarve .toc {
+	margin: 1em 0;
+	padding: 0.6em 1em;
+	border: 1px solid #e5e7eb;
+	border-radius: 6px;
+	background: #f9fafb;
+	font-size: 0.95em;
+}
+
+.wpcarve .toc > :first-child {
+	margin-top: 0;
+}
+
+/* Math: center display blocks. */
+.wpcarve .math.display {
+	display: block;
+	overflow-x: auto;
+	text-align: center;
+	margin: 1em 0;
+}
+
+/* Mermaid: no code styling; hide the raw source until the SVG is drawn. */
+.wpcarve pre.mermaid {
+	background: none;
+	border: 0;
+	padding: 0;
+	text-align: center;
+}
+
+.wpcarve pre.mermaid:not([data-processed="true"]) {
+	color: transparent;
+}
+
+/* Code-block copy button. */
+.wpcarve pre {
+	position: relative;
+}
+
+.wpcarve-copy {
+	position: absolute;
+	top: 0.45em;
+	right: 0.6em;
+	z-index: 1;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 1.9em;
+	height: 1.9em;
+	padding: 0;
+	color: #57606a;
+	background: rgba(255, 255, 255, 0.85);
+	border: 1px solid #d0d7de;
+	border-radius: 5px;
+	cursor: pointer;
+	opacity: 0;
+	transition: opacity 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.wpcarve pre:hover .wpcarve-copy {
+	opacity: 1;
+}
+
+.wpcarve-copy:hover {
+	color: #24292f;
+	background: #fff;
+}
+
+.wpcarve-copy.is-copied {
+	color: #1a7f37;
+	border-color: #1a7f37;
+}
+
+/* Title / filename header bar (data-title from the preceding attribute line). */
+.wpcarve pre[data-title] {
+	padding-top: 2.75em;
+}
+
+.wpcarve pre[data-title]::before {
+	content: attr(data-title);
+	position: absolute;
+	top: 0;
+	right: 0;
+	left: 0;
+	padding: 0.5em 1em;
+	font-size: 0.85em;
+	font-weight: 600;
+	color: #57606a;
+	background: #e6e8eb;
+	border-bottom: 1px solid #d0d7de;
+	border-radius: 6px 6px 0 0;
+}
+
+/* Language pill (top-right; sits inside the title bar when one is present). */
+.wpcarve pre[data-lang]::after {
+	content: attr(data-lang);
+	position: absolute;
+	top: 0.5em;
+	right: 0.6em;
+	display: inline-block;
+	padding: 0.15em 0.5em;
+	font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+	font-size: 0.7em;
+	font-weight: 600;
+	line-height: 1.3;
+	letter-spacing: 0.06em;
+	text-transform: uppercase;
+	color: #6b7280;
+	background: #eceff2;
+	border-radius: 4px;
+	pointer-events: none;
+	transition: opacity 0.15s ease;
+}
+
+/* On hover the copy icon takes the corner, so fade the language pill out. */
+.wpcarve pre[data-lang]:hover::after {
+	opacity: 0;
+}
+
+/* ---- Torchlight / Phiki highlighted output ---- */
+.wpcarve pre code.torchlight {
+	display: block;
+	min-width: max-content;
+	padding: 0.5rem 0;
+	background: transparent;
+}
+
+/* Every rendered line is a full-width block with its own horizontal padding so
+   highlight/diff backgrounds span the whole block. */
+.wpcarve pre code.torchlight .line {
+	display: block;
+	padding: 0 1rem;
+}
+
+/* Line-number gutter. */
+.wpcarve pre code.torchlight .line-number {
+	display: inline-block;
+	width: 2.5em;
+	margin-right: 1em;
+	color: #6e7681;
+	text-align: right;
+	user-select: none;
+}
+
+/* Highlighted line. The engine emits a near-invisible inline background on a
+   light theme, so override it and add a left accent bar. */
+.wpcarve pre code.torchlight .line-highlight {
+	background: rgba(255, 209, 102, 0.22) !important;
+	box-shadow: inset 3px 0 0 #e0a800;
+}
+
+/* Diff lines: keep the engine's inline green/red wash, add a gutter accent. */
+.wpcarve pre code.torchlight .line-add {
+	box-shadow: inset 3px 0 0 #2ea043;
+}
+
+.wpcarve pre code.torchlight .line-remove {
+	box-shadow: inset 3px 0 0 #cf222e;
+}
+
+/* Focus mode: dim every line except the focused one(s); reveal on hover. */
+.wpcarve pre code.torchlight.has-focus-lines .line:not(.line-focus) {
+	opacity: 0.5;
+	filter: blur(0.03rem);
+	transition: opacity 0.25s, filter 0.25s;
+}
+
+.wpcarve pre code.torchlight.has-focus-lines:hover .line:not(.line-focus) {
+	opacity: 1;
+	filter: none;
+}
+
+/* ---- Plain (non-Torchlight) line-number fallback ---- */
+.wpcarve pre.line-numbers {
+	display: flex;
+	flex-wrap: wrap;
+}
+
+.wpcarve-line-numbers {
+	display: flex;
+	flex-direction: column;
+	padding-right: 0.8em;
+	margin-right: 0.8em;
+	border-right: 1px solid #e5e7eb;
+	color: #9ca3af;
+	text-align: right;
+	user-select: none;
+	counter-reset: ln;
+}
+
+.wpcarve-line-numbers span::before {
+	counter-increment: ln;
+	content: counter(ln);
+}
+
+/* ---- Code groups (tabbed code blocks, CSS-only via radio inputs) ---- */
+.wpcarve .code-group {
+	display: flex;
+	flex-wrap: wrap;
+	margin: 1em 0;
+	border: 1px solid #d0d7de;
+	border-radius: 6px;
+	overflow: hidden;
+}
+
+.wpcarve .code-group-radio {
+	display: none;
+}
+
+.wpcarve .code-group-label {
+	padding: 0.5em 1em;
+	font-size: 0.8em;
+	font-weight: 500;
+	color: #57606a;
+	background: #f6f8fa;
+	border-bottom: 2px solid transparent;
+	cursor: pointer;
+	transition: color 0.15s, border-color 0.15s, background-color 0.15s;
+}
+
+.wpcarve .code-group-label:hover {
+	color: #24292f;
+	background: #eef1f4;
+}
+
+.wpcarve .code-group-radio:checked + .code-group-label {
+	color: #24292f;
+	background: #fff;
+	border-bottom-color: #fd8c73;
+}
+
+.wpcarve .code-group-panel {
+	display: none;
+	order: 1;
+	width: 100%;
+}
+
+.wpcarve .code-group-panel pre:not(.mermaid) {
+	margin: 0;
+	border: none;
+	border-top: 1px solid #d0d7de;
+	border-radius: 0;
+}
+
+.wpcarve .code-group-radio:nth-of-type(1):checked ~ .code-group-panel:nth-of-type(1),
+.wpcarve .code-group-radio:nth-of-type(2):checked ~ .code-group-panel:nth-of-type(2),
+.wpcarve .code-group-radio:nth-of-type(3):checked ~ .code-group-panel:nth-of-type(3),
+.wpcarve .code-group-radio:nth-of-type(4):checked ~ .code-group-panel:nth-of-type(4),
+.wpcarve .code-group-radio:nth-of-type(5):checked ~ .code-group-panel:nth-of-type(5) {
+	display: block;
+}
+
+/* Comment toolbar. */
+.wpcarve-comment-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.3em;
+	margin-bottom: 0.5em;
+}
+
+.wpcarve-comment-toolbar button {
+	padding: 0.2em 0.6em;
+	font-size: 0.85em;
+	border: 1px solid #d1d5db;
+	border-radius: 4px;
+	background: #f9fafb;
+	cursor: pointer;
+}
+
+.wpcarve-comment-toolbar button:hover {
+	background: #f3f4f6;
+}
+
+.permalink.is-copied {
+	color: #16a34a;
+}
+
+/* --- Visual editor (Tiptap foundation) --- */
+.wpcarve-ve-lossy .wpcarve-ve-diff {
+	margin: 0.5em 0 0;
+	max-height: 12em;
+	overflow: auto;
+	font-size: 12px;
+	line-height: 1.5;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+
+.wpcarve-diff-del {
+	color: #cf222e;
+}
+
+.wpcarve-diff-add {
+	color: #1a7f37;
+}
+
+.wpcarve-ve-modal .wpcarve-ve-diff {
+	max-height: 16em;
+	overflow: auto;
+	padding: 8px 10px;
+	background: #f6f7f7;
+	border-radius: 4px;
+	font-size: 12px;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+
+.wpcarve-ve-modal-actions {
+	margin-top: 1em;
+	text-align: right;
+}
+
+/* Read-only footnote section inside the visual editor. */
+.wpcarve-ve-footnotes {
+	margin-top: 1.5em;
+	padding-top: 0.5em;
+	font-size: 0.9em;
+	color: #4b5563;
+	opacity: 0.85;
+}
+
+.wpcarve-ve-surface {
+	min-height: 200px;
+	padding: 12px 14px;
+	border: 1px solid #dcdcde;
+	border-radius: 0 0 4px 4px;
+	background: #fff;
+}
+
+/* Editor-surface typography. The admin flattens headings (weight 400, near
+   body size), so give them an explicit hierarchy inside our editor panels.
+   Front-end headings inherit the theme and are left alone. */
+.wpcarve-ve-surface .ProseMirror,
+.wpcarve-preview,
+#wpcarve-live-preview {
+	font-size: 15px;
+	line-height: 1.6;
+}
+
+.wpcarve-ve-surface .ProseMirror :is(h1, h2, h3, h4, h5, h6),
+.wpcarve-preview :is(h1, h2, h3, h4, h5, h6),
+#wpcarve-live-preview :is(h1, h2, h3, h4, h5, h6) {
+	font-weight: 700;
+	line-height: 1.25;
+	margin: 1.1em 0 0.4em;
+}
+
+.wpcarve-ve-surface .ProseMirror h1,
+.wpcarve-preview h1,
+#wpcarve-live-preview h1 {
+	font-size: 2em;
+}
+
+.wpcarve-ve-surface .ProseMirror h2,
+.wpcarve-preview h2,
+#wpcarve-live-preview h2 {
+	font-size: 1.6em;
+}
+
+.wpcarve-ve-surface .ProseMirror h3,
+.wpcarve-preview h3,
+#wpcarve-live-preview h3 {
+	font-size: 1.3em;
+}
+
+.wpcarve-ve-surface .ProseMirror h4,
+.wpcarve-preview h4,
+#wpcarve-live-preview h4 {
+	font-size: 1.1em;
+}
+
+.wpcarve-ve-surface .ProseMirror h5,
+.wpcarve-preview h5,
+#wpcarve-live-preview h5 {
+	font-size: 1em;
+	text-transform: uppercase;
+	letter-spacing: 0.03em;
+	color: #57606a;
+}
+
+.wpcarve-ve-surface .ProseMirror h6,
+.wpcarve-preview h6,
+#wpcarve-live-preview h6 {
+	font-size: 0.9em;
+	color: #57606a;
+}
+
+.wpcarve-ve-surface:focus-within {
+	border-color: #3858e9;
+	box-shadow: 0 0 0 1px #3858e9;
+}
+
+.wpcarve-ve-surface .ProseMirror:focus {
+	outline: none;
+}
+
+.wpcarve-ve-surface p.is-editor-empty:first-child::before {
+	content: attr(data-placeholder);
+	color: #8c8f94;
+	float: left;
+	height: 0;
+	pointer-events: none;
+}
+
+/* --- Slides block --- */
+.wpcarve-slides-editor textarea {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+.wpcarve-slides-preview-frame {
+	margin-top: 14px;
+}
+
+.wpcarve-slides {
+	--wpcarve-slide-bg: #f8fafc;
+	--wpcarve-slide-panel: #ffffff;
+	--wpcarve-slide-ink: #172033;
+	--wpcarve-slide-muted: #64748b;
+	--wpcarve-slide-accent: #0f766e;
+	--wpcarve-slide-accent-2: #b42318;
+	--wpcarve-slide-border: rgba(23, 32, 51, 0.14);
+	position: relative;
+	overflow: hidden;
+	min-height: min(72vh, 760px);
+	aspect-ratio: 16 / 9;
+	border: 1px solid var(--wpcarve-slide-border);
+	border-radius: 8px;
+	background:
+		linear-gradient(135deg, color-mix(in srgb, var(--wpcarve-slide-accent) 15%, transparent), transparent 34%),
+		linear-gradient(315deg, color-mix(in srgb, var(--wpcarve-slide-accent-2) 14%, transparent), transparent 30%),
+		var(--wpcarve-slide-bg);
+	color: var(--wpcarve-slide-ink);
+	box-shadow: 0 18px 50px rgba(15, 23, 42, 0.14);
+}
+
+.wpcarve-slides:focus {
+	outline: 2px solid color-mix(in srgb, var(--wpcarve-slide-accent) 70%, #ffffff);
+	outline-offset: 3px;
+}
+
+.wpcarve-slides--paper {
+	--wpcarve-slide-bg: #fbfaf7;
+	--wpcarve-slide-panel: #ffffff;
+	--wpcarve-slide-ink: #24211c;
+	--wpcarve-slide-muted: #706a60;
+	--wpcarve-slide-accent: #006d77;
+	--wpcarve-slide-accent-2: #9b2226;
+	--wpcarve-slide-border: rgba(36, 33, 28, 0.16);
+}
+
+.wpcarve-slides--night {
+	--wpcarve-slide-bg: #111827;
+	--wpcarve-slide-panel: #172033;
+	--wpcarve-slide-ink: #f8fafc;
+	--wpcarve-slide-muted: #cbd5e1;
+	--wpcarve-slide-accent: #38bdf8;
+	--wpcarve-slide-accent-2: #f97316;
+	--wpcarve-slide-border: rgba(248, 250, 252, 0.18);
+}
+
+.wpcarve-slide {
+	position: absolute;
+	inset: 0;
+	display: none;
+	overflow: auto;
+	padding: clamp(28px, 5vw, 72px) clamp(28px, 5vw, 72px) clamp(86px, 8vw, 104px);
+	background:
+		linear-gradient(180deg, color-mix(in srgb, var(--wpcarve-slide-panel) 74%, transparent), transparent),
+		transparent;
+}
+
+.wpcarve-slide.is-active {
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+}
+
+.wpcarve-slides--wide .wpcarve-slide {
+	padding-inline: clamp(26px, 4vw, 56px);
+}
+
+.wpcarve-slides--compact .wpcarve-slide {
+	padding: clamp(22px, 4vw, 44px);
+}
+
+.wpcarve-slide > :first-child {
+	margin-top: 0;
+}
+
+.wpcarve-slide > :last-child {
+	margin-bottom: 0;
+}
+
+.wpcarve-slide h1,
+.wpcarve-slide h2 {
+	max-width: 16ch;
+	margin-bottom: 0.35em;
+	font-size: clamp(2rem, 5.2vw, 4.25rem);
+	line-height: 1.02;
+	letter-spacing: 0;
+}
+
+.wpcarve-slide h3 {
+	font-size: clamp(1.55rem, 4vw, 3.2rem);
+	line-height: 1.05;
+	letter-spacing: 0;
+}
+
+.wpcarve-slide p,
+.wpcarve-slide li {
+	max-width: 72ch;
+	font-size: clamp(1rem, 1.55vw, 1.35rem);
+	line-height: 1.45;
+}
+
+.wpcarve-slide > p:first-child {
+	color: var(--wpcarve-slide-muted);
+	font-size: clamp(1.12rem, 2vw, 1.65rem);
+}
+
+.wpcarve-slide a {
+	color: var(--wpcarve-slide-accent);
+}
+
+.wpcarve-slide table {
+	background: color-mix(in srgb, var(--wpcarve-slide-panel) 86%, transparent);
+}
+
+.wpcarve-slide :is(th, td) {
+	border-color: var(--wpcarve-slide-border);
+}
+
+.wpcarve-slide thead th {
+	background: color-mix(in srgb, var(--wpcarve-slide-accent) 14%, var(--wpcarve-slide-panel));
+}
+
+.wpcarve-slide pre {
+	max-width: 100%;
+	padding: 1em;
+	border: 1px solid var(--wpcarve-slide-border);
+	border-radius: 8px;
+	background: color-mix(in srgb, #020617 88%, var(--wpcarve-slide-accent));
+	color: #f8fafc;
+	font-size: clamp(0.82rem, 1.5vw, 1.05rem);
+}
+
+.wpcarve-slide .admonition {
+	border-radius: 8px;
+	background: color-mix(in srgb, var(--wpcarve-slide-panel) 88%, transparent);
+	box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+}
+
+.wpcarve-slides-controls {
+	position: absolute;
+	left: 50%;
+	bottom: 18px;
+	z-index: 3;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 7px;
+	border: 1px solid var(--wpcarve-slide-border);
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--wpcarve-slide-panel) 88%, transparent);
+	box-shadow: 0 10px 30px rgba(15, 23, 42, 0.16);
+	transform: translateX(-50%);
+	backdrop-filter: blur(14px);
+}
+
+.wpcarve-slides-controls button {
+	display: inline-grid;
+	place-items: center;
+	width: 34px;
+	height: 34px;
+	padding: 0;
+	border: 0;
+	border-radius: 999px;
+	background: var(--wpcarve-slide-ink);
+	color: var(--wpcarve-slide-panel);
+	font: inherit;
+	line-height: 1;
+	cursor: pointer;
+}
+
+.wpcarve-slides-controls button:disabled {
+	opacity: 0.35;
+	cursor: default;
+}
+
+.wpcarve-slides-count {
+	min-width: 54px;
+	color: var(--wpcarve-slide-muted);
+	font-size: 0.85rem;
+	font-variant-numeric: tabular-nums;
+	text-align: center;
+}
+
+.wpcarve-slides:fullscreen {
+	width: 100vw;
+	height: 100vh;
+	aspect-ratio: auto;
+	border: 0;
+	border-radius: 0;
+}
+
+@media (max-width: 700px) {
+	.wpcarve-slides {
+		min-height: 560px;
+		aspect-ratio: 9 / 14;
+	}
+
+	.wpcarve-slide {
+		padding: 26px 20px 78px;
+	}
+
+	.wpcarve-slide h1,
+	.wpcarve-slide h2 {
+		max-width: none;
+	}
+}
+
+/* High-contrast preference: strengthen admonition edges + de-mute text. */
+@media (prefers-contrast: more) {
+	.wpcarve .admonition {
+		border-left-width: 6px;
+	}
+
+	.wpcarve .admonition-title,
+	.wpcarve .admonition:not(:has(.admonition-title))::before {
+		color: inherit;
+	}
+
+	.wpcarve blockquote,
+	.wpcarve [role="doc-endnotes"],
+	.wpcarve caption {
+		color: inherit;
+	}
+
+	.wpcarve :is(th, td) {
+		border-color: currentColor;
+	}
+}
+
+/* Reduced motion: no diagram/permalink transitions. */
+@media (prefers-reduced-motion: reduce) {
+	.wpcarve * {
+		transition: none !important;
+	}
+}
+
+/* Dark mode: adapt Carve's own surfaces (boxes, code, tables, editor panels)
+   when the OS prefers dark. Body text stays under the theme's control; only
+   constructs that carry their own background are recolored. Per-type admonition
+   accents come from --carve-accent and are kept. */
+@media (prefers-color-scheme: dark) {
+	.wpcarve pre:not(.mermaid),
+	.wpcarve-preview pre:not(.mermaid) {
+		background: #161b22;
+		color: #c9d1d9;
+	}
+
+	.wpcarve :not(pre) > code {
+		background: #262b33;
+		color: #c9d1d9;
+		border-radius: 3px;
+	}
+
+	.wpcarve .admonition {
+		background: #161b22;
+		color: #c9d1d9;
+	}
+
+	.wpcarve :is(th, td) {
+		border-color: #30363d;
+	}
+
+	.wpcarve thead th {
+		background: #161b22;
+	}
+
+	.wpcarve tbody tr:nth-child(even) {
+		background: #12161c;
+	}
+
+	.wpcarve caption {
+		color: #8b949e;
+	}
+
+	.wpcarve blockquote {
+		border-color: #30363d;
+		color: #adbac7;
+	}
+
+	.wpcarve .toc {
+		background: #161b22;
+		border-color: #30363d;
+	}
+
+	.wpcarve [role="doc-endnotes"] {
+		color: #8b949e;
+	}
+
+	.wpcarve [role="doc-endnotes"] hr {
+		border-color: #30363d;
+	}
+
+	.wpcarve [role="doc-endnotes"] li:target {
+		background: #2d2a16;
+	}
+
+	/* Editor surfaces (block source, previews, visual editor). */
+	.wpcarve-source,
+	.wpcarve-preview,
+	#wpcarve-live-preview,
+	.wpcarve-ve-surface {
+		background: #0d1117;
+		color: #c9d1d9;
+		border-color: #30363d;
+	}
+
+	.wpcarve-block.is-carve-fullscreen {
+		background: #0d1117;
+	}
+}

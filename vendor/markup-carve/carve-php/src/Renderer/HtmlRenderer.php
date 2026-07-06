@@ -1,0 +1,2273 @@
+<?php
+
+declare(strict_types=1);
+
+namespace MarkupCarve\Carve\Renderer;
+
+use Closure;
+use MarkupCarve\Carve\Event\RenderEvent;
+use MarkupCarve\Carve\Extension\StaticRenderExtensionInterface;
+use MarkupCarve\Carve\Node\Block\BlockQuote;
+use MarkupCarve\Carve\Node\Block\Caption;
+use MarkupCarve\Carve\Node\Block\CodeBlock;
+use MarkupCarve\Carve\Node\Block\Comment;
+use MarkupCarve\Carve\Node\Block\DefinitionDescription;
+use MarkupCarve\Carve\Node\Block\DefinitionList;
+use MarkupCarve\Carve\Node\Block\DefinitionTerm;
+use MarkupCarve\Carve\Node\Block\Div;
+use MarkupCarve\Carve\Node\Block\Figure;
+use MarkupCarve\Carve\Node\Block\Footnote;
+use MarkupCarve\Carve\Node\Block\Heading;
+use MarkupCarve\Carve\Node\Block\LineBlock;
+use MarkupCarve\Carve\Node\Block\ListBlock;
+use MarkupCarve\Carve\Node\Block\ListItem;
+use MarkupCarve\Carve\Node\Block\Paragraph;
+use MarkupCarve\Carve\Node\Block\RawBlock;
+use MarkupCarve\Carve\Node\Block\Table;
+use MarkupCarve\Carve\Node\Block\TableCell;
+use MarkupCarve\Carve\Node\Block\TableRow;
+use MarkupCarve\Carve\Node\Block\ThematicBreak;
+use MarkupCarve\Carve\Node\Document;
+use MarkupCarve\Carve\Node\Inline\Abbreviation;
+use MarkupCarve\Carve\Node\Inline\CaptionNumber;
+use MarkupCarve\Carve\Node\Inline\Code;
+use MarkupCarve\Carve\Node\Inline\Delete;
+use MarkupCarve\Carve\Node\Inline\Emphasis;
+use MarkupCarve\Carve\Node\Inline\EscapedText;
+use MarkupCarve\Carve\Node\Inline\FootnoteRef;
+use MarkupCarve\Carve\Node\Inline\HardBreak;
+use MarkupCarve\Carve\Node\Inline\HeadingRef;
+use MarkupCarve\Carve\Node\Inline\Highlight;
+use MarkupCarve\Carve\Node\Inline\Image;
+use MarkupCarve\Carve\Node\Inline\InlineExtension;
+use MarkupCarve\Carve\Node\Inline\InlineFootnote;
+use MarkupCarve\Carve\Node\Inline\Insert;
+use MarkupCarve\Carve\Node\Inline\Link;
+use MarkupCarve\Carve\Node\Inline\Math;
+use MarkupCarve\Carve\Node\Inline\Mention;
+use MarkupCarve\Carve\Node\Inline\RawInline;
+use MarkupCarve\Carve\Node\Inline\RawText;
+use MarkupCarve\Carve\Node\Inline\SoftBreak;
+use MarkupCarve\Carve\Node\Inline\Span;
+use MarkupCarve\Carve\Node\Inline\Strike;
+use MarkupCarve\Carve\Node\Inline\Strong;
+use MarkupCarve\Carve\Node\Inline\Subscript;
+use MarkupCarve\Carve\Node\Inline\Substitution;
+use MarkupCarve\Carve\Node\Inline\Superscript;
+use MarkupCarve\Carve\Node\Inline\Symbol;
+use MarkupCarve\Carve\Node\Inline\Text;
+use MarkupCarve\Carve\Node\Inline\Underline;
+use MarkupCarve\Carve\Node\Node;
+use MarkupCarve\Carve\Renderer\Utility\AbbreviationBudgetTrait;
+use MarkupCarve\Carve\Renderer\Utility\EventDispatcherTrait;
+use MarkupCarve\Carve\SafeMode;
+use MarkupCarve\Carve\Util\StringUtil;
+
+/**
+ * Renders AST to HTML
+ */
+class HtmlRenderer implements RendererInterface
+{
+    use AbbreviationBudgetTrait;
+    use EventDispatcherTrait;
+
+    /**
+     * Absolute recursion ceiling for public Document-accepting render paths.
+     *
+     * @var int
+     */
+    private const MAX_RENDER_DEPTH = 512;
+
+    /**
+     * Safe mode configuration (null = disabled)
+     */
+    protected ?SafeMode $safeMode = null;
+
+    protected SoftBreakMode $softBreakMode = SoftBreakMode::Newline;
+
+    /**
+     * Tab width for code content (null = preserve tabs verbatim, the default and
+     * djot/CommonMark-aligned behavior; integer = convert each tab to that many
+     * spaces). Opt in to conversion via TabNormalizeExtension, not by default.
+     */
+    protected ?int $codeBlockTabWidth = null;
+
+    /**
+     * Round-trip mode adds data attributes to preserve Djot-specific information
+     * for perfect HTML→Djot conversion (e.g., list markers, thematic break characters)
+     */
+    protected bool $roundTripMode = false;
+
+    /**
+     * Render mode: RenderMode::INTERACTIVE (default) or RenderMode::STATIC.
+     */
+    protected string $renderMode = RenderMode::INTERACTIVE;
+
+    /**
+     * Build-time renderers for client-script extensions, keyed by extension
+     * name (e.g. `mermaid`, `chart`, `math`). Each maps a source string to a
+     * rendered string (SVG / PNG markup / MathML / HTML). Used only in
+     * `static` mode; when the needed renderer is absent the extension falls
+     * back to source, never blank.
+     *
+     * @var array<string, \Closure(string): string>
+     */
+    protected array $staticRenderers = [];
+
+    /**
+     * Extensions offering a static-HTML render path, consulted (in
+     * registration order) before the ordinary render-event listeners when
+     * the render mode is `static`.
+     *
+     * @var array<\MarkupCarve\Carve\Extension\StaticRenderExtensionInterface>
+     */
+    protected array $staticRenderExtensions = [];
+
+    protected RenderContext $sharedRenderContext;
+
+    protected ?RenderContext $activeRenderContext = null;
+
+    protected int $renderDepth = 0;
+
+    /**
+     * Dispatch table mapping node class names to render method names
+     *
+     * @var array<class-string<\MarkupCarve\Carve\Node\Node>, string>
+     */
+    protected array $nodeRenderers = [];
+
+    public function __construct(protected bool $xhtml = false)
+    {
+        $this->sharedRenderContext = new RenderContext();
+        $this->initNodeRenderers();
+    }
+
+    /**
+     * Get the heading ID tracker
+     */
+    public function getHeadingIdTracker(): HeadingIdTracker
+    {
+        return $this->getRenderContext()->headingIdTracker;
+    }
+
+    /**
+     * Initialize the node renderer dispatch table
+     *
+     * Maps node class names to render method names for O(1) lookup.
+     */
+    protected function initNodeRenderers(): void
+    {
+        $this->nodeRenderers = [
+            Document::class => 'renderChildren',
+            Paragraph::class => 'renderParagraph',
+            Heading::class => 'renderHeading',
+            CodeBlock::class => 'renderCodeBlock',
+            Comment::class => '',
+            RawBlock::class => 'renderRawBlock',
+            BlockQuote::class => 'renderBlockQuote',
+            DefinitionList::class => 'renderDefinitionList',
+            DefinitionTerm::class => 'renderDefinitionTerm',
+            DefinitionDescription::class => 'renderDefinitionDescription',
+            ListBlock::class => 'renderList',
+            ListItem::class => 'renderListItem',
+            ThematicBreak::class => 'renderThematicBreak',
+            Div::class => 'renderDiv',
+            Figure::class => 'renderFigure',
+            Caption::class => 'renderCaption',
+            Table::class => 'renderTable',
+            TableRow::class => 'renderTableRow',
+            TableCell::class => 'renderTableCell',
+            LineBlock::class => 'renderLineBlock',
+            Footnote::class => 'renderFootnote',
+            Text::class => 'renderText',
+            Emphasis::class => 'renderEmphasis',
+            Strong::class => 'renderStrong',
+            Underline::class => 'renderUnderline',
+            Strike::class => 'renderStrike',
+            Link::class => 'renderLink',
+            Image::class => 'renderImage',
+            Code::class => 'renderCode',
+            RawInline::class => 'renderRawInline',
+            RawText::class => 'renderRawText',
+            EscapedText::class => 'renderEscapedText',
+            Math::class => 'renderMath',
+            Mention::class => 'renderMention',
+            Symbol::class => 'renderSymbol',
+            InlineFootnote::class => 'renderInlineFootnote',
+            FootnoteRef::class => 'renderFootnoteRef',
+            HeadingRef::class => 'renderHeadingRef',
+            CaptionNumber::class => 'renderCaptionNumber',
+            SoftBreak::class => 'renderSoftBreak',
+            HardBreak::class => 'renderHardBreak',
+            Span::class => 'renderSpan',
+            Highlight::class => 'renderHighlight',
+            Superscript::class => 'renderSuperscript',
+            Subscript::class => 'renderSubscript',
+            InlineExtension::class => 'renderInlineExtension',
+            Insert::class => 'renderInsert',
+            Delete::class => 'renderDelete',
+            Substitution::class => 'renderSubstitution',
+            Abbreviation::class => 'renderAbbreviation',
+        ];
+    }
+
+    /**
+     * Enable safe mode with the given configuration
+     */
+    public function setSafeMode(?SafeMode $safeMode): self
+    {
+        $this->safeMode = $safeMode;
+
+        return $this;
+    }
+
+    /**
+     * Get the current safe mode configuration
+     */
+    public function getSafeMode(): ?SafeMode
+    {
+        return $this->safeMode;
+    }
+
+    /**
+     * Check if safe mode is enabled
+     */
+    public function isSafeModeEnabled(): bool
+    {
+        return $this->safeMode !== null;
+    }
+
+    /**
+     * Set how soft breaks are rendered.
+     */
+    public function setSoftBreakMode(SoftBreakMode $mode): self
+    {
+        $this->softBreakMode = $mode;
+
+        return $this;
+    }
+
+    /**
+     * Get the current soft break mode.
+     */
+    public function getSoftBreakMode(): SoftBreakMode
+    {
+        return $this->softBreakMode;
+    }
+
+    /**
+     * Set tab width for code blocks
+     *
+     * When set, tabs in code blocks and inline code are converted to spaces.
+     * This ensures consistent display across all browsers and contexts
+     * (email clients, RSS readers, etc.) without relying on CSS tab-size.
+     *
+     * @param int|null $width Number of spaces per tab (null to preserve tabs)
+     */
+    public function setCodeBlockTabWidth(?int $width): self
+    {
+        $this->codeBlockTabWidth = $width;
+
+        return $this;
+    }
+
+    /**
+     * Get the current code block tab width
+     */
+    public function getCodeBlockTabWidth(): ?int
+    {
+        return $this->codeBlockTabWidth;
+    }
+
+    /**
+     * Enable round-trip mode to preserve Djot-specific information in HTML output
+     *
+     * When enabled, adds data attributes for:
+     * - List markers (data-marker for non-default markers like *, +, or ))
+     * - Thematic break characters (data-char for non-default like * or _)
+     *
+     * This allows HtmlToCarve to reconstruct the original Djot syntax perfectly.
+     */
+    public function setRoundTripMode(bool $enabled): self
+    {
+        $this->roundTripMode = $enabled;
+
+        return $this;
+    }
+
+    /**
+     * Check if round-trip mode is enabled
+     */
+    public function isRoundTripMode(): bool
+    {
+        return $this->roundTripMode;
+    }
+
+    /**
+     * Set the render mode.
+     *
+     * @param string $mode RenderMode::INTERACTIVE or RenderMode::STATIC.
+     */
+    public function setRenderMode(string $mode): self
+    {
+        $this->renderMode = RenderMode::validate($mode);
+
+        return $this;
+    }
+
+    /**
+     * Get the current render mode.
+     */
+    public function getRenderMode(): string
+    {
+        return $this->renderMode;
+    }
+
+    /**
+     * Whether the renderer is in static mode.
+     */
+    public function isStaticMode(): bool
+    {
+        return $this->renderMode === RenderMode::STATIC;
+    }
+
+    /**
+     * Set the build-time renderers for client-script extensions.
+     *
+     * @param array<string, \Closure(string): string> $renderers Source-to-string callables keyed by extension name.
+     */
+    public function setStaticRenderers(array $renderers): self
+    {
+        $this->staticRenderers = $renderers;
+
+        return $this;
+    }
+
+    /**
+     * Get the build-time renderer for a client-script extension, if supplied.
+     *
+     * @param string $name Extension name (e.g. `mermaid`, `chart`, `graphviz`, `math`).
+     *
+     * @return \Closure(string): string|null
+     */
+    public function getStaticRenderer(string $name): ?Closure
+    {
+        return $this->staticRenderers[$name] ?? null;
+    }
+
+    /**
+     * Register an extension that offers a static-HTML render path.
+     *
+     * Consulted in registration order before the ordinary render-event
+     * listeners when the render mode is `static`.
+     */
+    public function addStaticRenderExtension(StaticRenderExtensionInterface $extension): self
+    {
+        $this->staticRenderExtensions[] = $extension;
+
+        return $this;
+    }
+
+    /**
+     * Register an inline footnote and return its number
+     *
+     * Used by extensions like InlineFootnotesExtension to add footnotes
+     * without requiring a separate footnote definition block.
+     *
+     * The content renderer callback is invoked lazily during renderFootnotesSection(),
+     * ensuring the inline footnote's number is reserved before any nested footnotes
+     * in its content are rendered.
+     *
+     * @param \Closure(): string $contentRenderer Callback that returns the footnote HTML content
+     *
+     * @return int The assigned footnote number
+     */
+    public function registerInlineFootnote(Closure $contentRenderer): int
+    {
+        $context = $this->getRenderContext();
+        $context->footnoteCounter++;
+        $number = $context->footnoteCounter;
+
+        // Use a synthetic label that cannot collide with user-supplied labels.
+        // Djot footnote labels cannot contain ']', so including it here ensures uniqueness.
+        $label = '_inline_]' . $number;
+        $context->footnoteNumbers[$label] = $number;
+        $context->footnoteRefCounts[$label] = 1;
+
+        // Store deferred content renderer
+        $context->inlineFootnoteRenderers[$number] = $contentRenderer;
+
+        return $number;
+    }
+
+    /**
+     * Sentinels marking inline line boundaries. The neutral guard keeps hard
+     * breaks and already-rendered inline newlines out of block indentation; the
+     * soft guard is replaced according to SoftBreakMode at public render exits.
+     * Control bytes never appear in escaped HTML output, so the round-trip is
+     * safe.
+     *
+     * @var string
+     */
+    protected const INLINE_BREAK_GUARD = "\x00";
+
+    /**
+     * @var string
+     */
+    protected const SOFT_BREAK_GUARD = "\x01";
+
+    protected function softBreakReplacement(): string
+    {
+        return match ($this->softBreakMode) {
+            SoftBreakMode::Newline => "\n",
+            SoftBreakMode::Space => ' ',
+            SoftBreakMode::Break => ($this->xhtml ? '<br />' : '<br>') . "\n",
+        };
+    }
+
+    protected function restoreSoftBreakGuards(string $html): string
+    {
+        return str_replace(
+            [self::INLINE_BREAK_GUARD, self::SOFT_BREAK_GUARD],
+            ["\n", $this->softBreakReplacement()],
+            $html,
+        );
+    }
+
+    /**
+     * Restore soft-break guards only at the top level. While an outer render is
+     * active (a fragment rendered by an extension mid-render), leave the guards
+     * in place so the surrounding block indentation does not re-indent inline
+     * soft/hard-break continuations — the outer render restores them at exit.
+     */
+    protected function restoreSoftBreakGuardsIfTopLevel(string $html): string
+    {
+        return $this->activeRenderContext === null
+            ? $this->restoreSoftBreakGuards($html)
+            : $html;
+    }
+
+    public function render(Document $document): string
+    {
+        return $this->restoreSoftBreakGuards($this->withRenderContext(
+            $this->sharedRenderContext,
+            function () use ($document): string {
+                $this->sharedRenderContext->reset();
+                $this->resetAbbreviationBudget($document->getSourceLength());
+
+                $html = $this->renderDocumentWithSections($document);
+
+                // Only emit the endnotes section when at least one footnote
+                // was actually referenced. A footnote defined but never
+                // referenced produces no section (matching carve-js); an empty
+                // <ol> would otherwise leak.
+                if ($this->sharedRenderContext->footnoteNumbers !== []) {
+                    // By now every footnote is numbered. If the document has a
+                    // `::: footnotes` placement block, flush the section at its
+                    // sentinel instead of appending at the end; otherwise append.
+                    if (str_contains($html, self::FOOTNOTES_PLACEMENT_SENTINEL)) {
+                        $html = $this->placeFootnotesSection($html);
+                    } else {
+                        $html .= $this->renderFootnotesSection();
+                    }
+                }
+
+                // Sweep any sentinel that still remains and degrade it to an
+                // empty placeholder: a `::: footnotes` nested INSIDE a footnote
+                // definition emits a sentinel while the endnotes section renders
+                // (after the body check above), and a marker in a document with
+                // no footnotes never hit the branch above. Never leak the raw
+                // sentinel into output.
+                if (str_contains($html, self::FOOTNOTES_PLACEMENT_SENTINEL)) {
+                    $html = str_replace(
+                        self::FOOTNOTES_PLACEMENT_SENTINEL,
+                        '<div class="footnotes"></div>',
+                        $html,
+                    );
+                }
+
+                return $html;
+            },
+        ));
+    }
+
+    /**
+     * Render a single node fragment using the current renderer configuration.
+     *
+     * This is intended for extensions that need core rendering behavior for an
+     * isolated node without re-rendering a full document.
+     */
+    public function renderNodeFragment(Node $node): string
+    {
+        return $this->restoreSoftBreakGuardsIfTopLevel(
+            $this->withFragmentContext(fn (): string => $this->renderNode($node)),
+        );
+    }
+
+    /**
+     * Render a document fragment without resetting active render state.
+     *
+     * This is intended for extensions that need block-level rendering for a
+     * temporary document while participating in the current render.
+     */
+    public function renderDocumentFragment(Document $document): string
+    {
+        return $this->restoreSoftBreakGuardsIfTopLevel(
+            $this->withFragmentContext(fn (): string => $this->renderDocumentWithSections($document)),
+        );
+    }
+
+    /**
+     * Render document with section wrapping around headings
+     *
+     * @phpstan-impure Populates collectedFootnotes and footnoteNumbers during rendering
+     */
+    protected function renderDocumentWithSections(Document $document): string
+    {
+        // Carve headings are flat (no <section> wrappers). Per the
+        // spec, every explicit {#id} (heading or not) is reserved in
+        // document order *before* any auto heading id is generated, so
+        // a later heading colliding with an explicit id dedupes
+        // (-2, -3, …). Then resolve all heading ids+text so </#id>
+        // cross-references work regardless of order.
+        (new CrossReferenceResolver())->resolve($document, $this->getRenderContext()->headingIdTracker);
+
+        // Section wrapping (grammar PART 9 §13): every top-level heading
+        // emits a <section id="{slug}"> around itself and the content up
+        // to the next same-or-shallower heading. The id lives on the
+        // <section>, not the <h*>; sections nest by heading level. The
+        // ids were already resolved (document order, dedup) by
+        // preresolveHeadingIds above, so render order is irrelevant here.
+        $html = $this->renderSectionRange($document->getChildren());
+
+        // Add abbreviation definitions for round-trip support
+        if ($this->roundTripMode) {
+            $abbreviations = $document->getAbbreviations();
+            if ($abbreviations !== []) {
+                $html .= $this->renderAbbreviationDefinitions($abbreviations);
+            }
+        }
+
+        return $html;
+    }
+
+    /**
+     * Render a run of top-level nodes, wrapping each heading and the
+     * content that follows it (up to the next same-or-shallower heading)
+     * in a `<section id="…">`. Recurses for nested sections. Matches the
+     * carve-js renderer and djot's structural model.
+     *
+     * @param array<\MarkupCarve\Carve\Node\Node> $nodes
+     * @param int $depth
+     */
+    protected function renderSectionRange(array $nodes, int $depth = 0): string
+    {
+        if ($depth >= self::MAX_RENDER_DEPTH) {
+            return '';
+        }
+
+        $html = '';
+        $count = count($nodes);
+        $i = 0;
+        while ($i < $count) {
+            $node = $nodes[$i];
+            if (!$node instanceof Heading) {
+                $html .= $this->renderNode($node);
+                $i++;
+
+                continue;
+            }
+
+            $level = $node->getLevel();
+            // Collect the nodes belonging to this section: everything up
+            // to (but not including) the next heading at the same or a
+            // shallower level.
+            $inner = [];
+            $j = $i + 1;
+            while ($j < $count) {
+                $next = $nodes[$j];
+                if ($next instanceof Heading && $next->getLevel() <= $level) {
+                    break;
+                }
+                $inner[] = $next;
+                $j++;
+            }
+
+            // Dispatch the heading render event before emitting the
+            // heading, mirroring renderNode(): extensions such as
+            // HeadingPermalinksExtension hook 'render.heading' to mutate
+            // the node (append a permalink span) or to provide custom
+            // HTML. Dispatch happens before getSectionId so an extension
+            // that pins an explicit id is reflected consistently.
+            $headingHtml = null;
+            if ($this->hasAnyListeners()) {
+                $event = new RenderEvent($node);
+                $event->setChildrenRenderer(fn (): string => $this->renderChildren($node));
+                $this->dispatchEvent('render.heading', $event);
+                $this->dispatchEvent('render.*', $event);
+                if ($event->isDefaultPrevented()) {
+                    $headingHtml = $event->getHtml() ?? '';
+                }
+            }
+            $headingHtml ??= $this->renderHeadingContent($node);
+
+            $sectionId = $this->getSectionId($node);
+            // In round-trip mode, flag a section whose heading carried an
+            // explicit {#id} so HtmlToCarve::processSection can recover
+            // the `{#id}` (it only emits one when this marker is present).
+            $explicitIdAttr = '';
+            if ($this->roundTripMode && $node->hasAttribute('id')) {
+                $explicitIdAttr = ' data-djot-explicit-id="1"';
+            }
+            $body = $headingHtml . $this->renderSectionRange($inner, $depth + 1);
+            $html .= '<section id="' . $this->escapeHeadingId($sectionId) . '"' . $explicitIdAttr . '>' . "\n"
+                . $this->indentBlock(rtrim($body, "\n"), 2) . "\n</section>\n";
+            $i = $j;
+        }
+
+        return $html;
+    }
+
+    /**
+     * Render abbreviation definitions as a hidden element for round-trip
+     *
+     * @param array<string, string> $abbreviations
+     */
+    protected function renderAbbreviationDefinitions(array $abbreviations): string
+    {
+        $defs = [];
+        foreach ($abbreviations as $abbr => $definition) {
+            $defs[] = '*[' . $abbr . ']: ' . $definition;
+        }
+        $content = implode("\n", $defs);
+
+        return '<template data-djot-abbreviations>' . $this->escape($content) . "</template>\n";
+    }
+
+    /**
+     * Generate section ID from heading
+     */
+    protected function getSectionId(Heading $node): string
+    {
+        return $this->getRenderContext()->headingIdTracker->getIdForHeading($node);
+    }
+
+    /**
+     * Render just the heading tag content (without section wrapper)
+     */
+    protected function renderHeadingContent(Heading $node): string
+    {
+        $level = $node->getLevel();
+
+        // Don't render id on heading since it's on section
+        $attrs = $this->renderAttributesExcluding($node, ['id']);
+
+        return '<h' . $level . $attrs . '>' . $this->renderChildren($node) . '</h' . $level . ">\n";
+    }
+
+    /**
+     * Render node attributes as HTML string, excluding specified attributes
+     *
+     * Respects safe mode filtering when enabled.
+     *
+     * @param \MarkupCarve\Carve\Node\Node $node
+     * @param array<string> $exclude Attribute names to exclude
+     */
+    public function renderAttributesExcluding(Node $node, array $exclude): string
+    {
+        return $this->renderAttributeArray($this->getRenderableAttributes($node, $exclude));
+    }
+
+    protected function renderNode(Node $node): string
+    {
+        if ($this->renderDepth >= self::MAX_RENDER_DEPTH) {
+            return '';
+        }
+
+        $this->renderDepth++;
+        try {
+            // Static mode: offer each static-render extension the node first,
+            // before the ordinary interactive listeners. The first extension
+            // to claim it (setHtml) wins; otherwise we fall through to the
+            // normal listeners and the core renderer (which carries the
+            // caption floor for unconsumed labels). See RenderMode / §2.5.
+            if ($this->renderMode === RenderMode::STATIC && $this->staticRenderExtensions !== []) {
+                $event = new RenderEvent($node);
+                $event->setChildrenRenderer(fn (): string => $this->renderChildren($node));
+
+                foreach ($this->staticRenderExtensions as $extension) {
+                    if ($extension->renderStaticHtml($event, $this)) {
+                        return $event->getHtml() ?? '';
+                    }
+                }
+            }
+
+            // Only dispatch events if listeners are registered (avoid object allocation)
+            if ($this->hasAnyListeners()) {
+                $eventName = 'render.' . $node->getType();
+                $event = new RenderEvent($node);
+
+                // Provide lazy children renderer for extensions that need to wrap children
+                $event->setChildrenRenderer(fn (): string => $this->renderChildren($node));
+
+                // Call specific listeners
+                $this->dispatchEvent($eventName, $event);
+
+                // Call wildcard listeners
+                $this->dispatchEvent('render.*', $event);
+
+                // If listener provided custom HTML, use it
+                if ($event->isDefaultPrevented()) {
+                    return $event->getHtml() ?? '';
+                }
+            }
+
+            // Use dispatch table for O(1) lookup instead of instanceof chain
+            $class = $node::class;
+            if (isset($this->nodeRenderers[$class])) {
+                $method = $this->nodeRenderers[$class];
+                if ($method === '') {
+                    return ''; // Comment nodes
+                }
+
+                /** @var string */
+                return $this->$method($node);
+            }
+
+            return $this->renderChildren($node);
+        } finally {
+            $this->renderDepth--;
+        }
+    }
+
+    protected function renderChildren(Node $node): string
+    {
+        $html = '';
+        foreach ($node->getChildren() as $child) {
+            $html .= $this->renderNode($child);
+        }
+
+        return $html;
+    }
+
+    protected function renderParagraph(Paragraph $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        // A paragraph whose only content is a single image renders the
+        // image as a bare block element (no <p> wrapper), per Carve.
+        $children = $node->getChildren();
+        if ($attrs === '' && count($children) === 1 && $children[0] instanceof Image) {
+            // Route through renderNode so render-time extensions
+            // (e.g. DefaultAttributesExtension) still fire on the image.
+            return rtrim($this->renderNode($children[0]), "\n") . "\n";
+        }
+
+        $content = rtrim($this->renderChildren($node), " \t");
+
+        return '<p' . $attrs . '>' . $content . "</p>\n";
+    }
+
+    protected function renderHeading(Heading $node): string
+    {
+        // This is called when a heading is rendered inside other blocks (blockquote, div, etc.)
+        // Section wrapping is ONLY applied at document level by renderDocumentWithSections
+        // Inside nested blocks, headings just get id attribute directly
+        $level = $node->getLevel();
+
+        // Carve headings are flat: no <section> wrapper, the id sits on
+        // the heading. Attribute order is the node's own attributes
+        // (e.g. class) followed by id — matching the corpus. The id is
+        // rendered via escapeHeadingId so a literal NBSP stays a raw byte
+        // (decision F-id), unlike the generic escapeAttribute path.
+        $attrs = $this->getRenderableAttributes($node, ['id']);
+        $idAttr = ' id="' . $this->escapeHeadingId($this->getSectionId($node)) . '"';
+
+        $explicitIdAttr = '';
+        if ($this->roundTripMode && $node->hasAttribute('id')) {
+            $explicitIdAttr = ' data-djot-explicit-id="1"';
+        }
+
+        return '<h' . $level . $this->renderAttributeArray($attrs) . $idAttr . $explicitIdAttr . '>'
+            . $this->renderChildren($node) . '</h' . $level . ">\n";
+    }
+
+    /**
+     * Get plain text content of a node (for generating heading IDs)
+     */
+    protected function getPlainText(Node $node): string
+    {
+        return $this->getRenderContext()->headingIdTracker->getPlainText($node);
+    }
+
+    protected function renderCodeBlock(CodeBlock $node): string
+    {
+        $language = $node->getLanguage();
+        $attrs = $this->renderAttributes($node);
+
+        $code = $this->escape($node->getContent());
+
+        // Convert tabs to spaces if configured
+        if ($this->codeBlockTabWidth !== null) {
+            $code = str_replace("\t", str_repeat(' ', $this->codeBlockTabWidth), $code);
+        }
+
+        // Add the renderer-owned trailing newline inside code blocks (official
+        // djot behavior), while preserving any newline already present in the
+        // verbatim code content.
+        $code .= "\n";
+
+        // Add data-djot-src for round-trip support
+        $djotSrcAttr = '';
+        if ($this->roundTripMode) {
+            $djotSrc = $this->reconstructCodeBlockSource($node);
+            $djotSrcAttr = ' data-djot-src="' . $this->escapeAttribute($djotSrc) . '"';
+        }
+
+        if ($language !== null) {
+            $langClass = 'class="language-' . $this->escapeAttribute($language) . '"';
+
+            return '<pre' . $attrs . $djotSrcAttr . '><code ' . $langClass . '>' . $code . "</code></pre>\n";
+        }
+
+        return '<pre' . $attrs . $djotSrcAttr . '><code>' . $code . "</code></pre>\n";
+    }
+
+    /**
+     * Reconstruct the original Djot source for a code block
+     */
+    public function reconstructCodeBlockSource(CodeBlock $node): string
+    {
+        $language = $node->getLanguage();
+        $content = $node->getContent();
+
+        // Choose a fence that does not conflict with the content
+        $fence = StringUtil::findSafeCodeFence($content, 3);
+
+        // Build the code fence
+        $djot = $this->renderDjotAttributeBlock($node);
+        $djot .= $fence;
+        if ($language !== null && $language !== '') {
+            $djot .= ' ' . $language;
+        }
+        // Bracketed label is structured metadata stored separately from the
+        // language; re-emit it for round-trip (```php [Label]).
+        $label = $node->getLabel();
+        if ($label !== null) {
+            $djot .= ' [' . $label . ']';
+        }
+        $djot .= "\n";
+        $djot .= $content;
+        if (!str_ends_with($content, "\n")) {
+            $djot .= "\n";
+        }
+        $djot .= $fence . "\n";
+
+        return $djot;
+    }
+
+    /**
+     * @param \MarkupCarve\Carve\Node\Node $node
+     * @param array<string> $skipAttrs
+     * @param array<string> $skipClasses
+     */
+    protected function renderDjotAttributeBlock(Node $node, array $skipAttrs = [], array $skipClasses = []): string
+    {
+        $parts = [];
+
+        $id = $node->getAttribute('id');
+        if ($id !== null && $id !== '' && !in_array('id', $skipAttrs, true)) {
+            $parts[] = '#' . $id;
+        }
+
+        if (!in_array('class', $skipAttrs, true)) {
+            foreach ($node->getClassList() as $class) {
+                if (!in_array($class, $skipClasses, true)) {
+                    $parts[] = '.' . $class;
+                }
+            }
+        }
+
+        foreach ($node->getAttributes() as $name => $value) {
+            if ($name === 'id' || $name === 'class' || in_array($name, $skipAttrs, true)) {
+                continue;
+            }
+
+            $parts[] = $value === ''
+                ? $name
+                : $name . '=' . $this->quoteDjotAttributeValue($value);
+        }
+
+        if ($parts === []) {
+            return '';
+        }
+
+        return '{' . implode(' ', $parts) . "}\n";
+    }
+
+    protected function quoteDjotAttributeValue(string $value): string
+    {
+        if ($value !== '' && preg_match('/^[A-Za-z0-9._:-]+$/', $value) === 1) {
+            return $value;
+        }
+
+        return '"' . str_replace(['\\', '"'], ['\\\\', '\\"'], $value) . '"';
+    }
+
+    protected function renderBlockQuote(BlockQuote $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+        $children = $node->getChildren();
+        $inner = rtrim($this->renderChildren($node), "\n");
+
+        // A blockquote of a single paragraph is compact (one line);
+        // anything else (lists, headings, multiple blocks) is expanded
+        // with two-space indentation. Matches the carve-js reference.
+        if (count($children) === 1 && $children[0] instanceof Paragraph) {
+            return '<blockquote' . $attrs . '>' . $inner . "</blockquote>\n";
+        }
+
+        return '<blockquote' . $attrs . ">\n"
+            . $this->indentBlock($inner, 2) . "\n</blockquote>\n";
+    }
+
+    /**
+     * Prefix every non-empty line of $html with $spaces spaces, but
+     * never touch lines inside a <pre> region — their text is raw
+     * (code / raw HTML) and must be preserved verbatim. The opening
+     * <pre> line is still indented (structure); content lines through
+     * the closing </pre> are left as-is.
+     */
+    protected function indentBlock(string $html, int $spaces): string
+    {
+        $pad = str_repeat(' ', $spaces);
+        $lines = explode("\n", $html);
+        $inPre = false;
+        foreach ($lines as $i => $line) {
+            if (!$inPre) {
+                if ($line !== '') {
+                    $lines[$i] = $pad . $line;
+                }
+                if (str_contains($line, '<pre') && !str_contains($line, '</pre>')) {
+                    $inPre = true;
+                }
+            } elseif (str_contains($line, '</pre>')) {
+                $inPre = false;
+            }
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * Indent a footnote body by 6 spaces, padding only block-boundary lines
+     * (the first line and any line starting a tag) so a paragraph's inline
+     * soft-break continuation stays at column 0 — matching how a block
+     * renders at an indent level in the reference implementation.
+     */
+    protected function indentFootnoteBody(string $content): string
+    {
+        $lines = explode("\n", rtrim($content, "\n"));
+        foreach ($lines as $i => $line) {
+            if ($line !== '' && ($i === 0 || str_starts_with($line, '<'))) {
+                $lines[$i] = '      ' . $line;
+            }
+        }
+
+        return implode("\n", $lines);
+    }
+
+    protected function renderList(ListBlock $node): string
+    {
+        $attrs = $this->getRenderableAttributes($node);
+        $tight = $node->isTight();
+
+        $items = '';
+        foreach ($node->getChildren() as $child) {
+            if ($child instanceof ListItem) {
+                $items .= $this->indentBlock($this->renderListItem($child, $tight), 2) . "\n";
+            } else {
+                $items .= $this->indentBlock(rtrim($this->renderNode($child), "\n"), 2) . "\n";
+            }
+        }
+
+        if ($node->getListType() === ListBlock::TYPE_ORDERED) {
+            $olAttrs = '';
+            $start = $node->getStart();
+            $style = $node->getStyle();
+            $marker = $node->getMarker();
+
+            // Corpus order: type before start (matches carve-js).
+            if ($style !== null) {
+                $olAttrs .= ' type="' . $style . '"';
+            }
+            if ($start !== 1) {
+                $olAttrs .= ' start="' . $start . '"';
+            }
+            if ($this->roundTripMode && $marker !== null && $marker !== '.') {
+                $olAttrs .= ' data-marker="' . htmlspecialchars($marker, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
+            }
+
+            return '<ol' . $olAttrs . $this->renderAttributeArray($attrs) . ">\n" . $items . "</ol>\n";
+        }
+
+        $marker = $node->getMarker();
+        $markerAttr = '';
+        if ($this->roundTripMode && $marker !== null && $marker !== '-') {
+            $markerAttr = ' data-marker="' . htmlspecialchars($marker, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
+        }
+
+        return '<ul' . $markerAttr . $this->renderAttributeArray($attrs) . ">\n" . $items . "</ul>\n";
+    }
+
+    protected function renderListItem(ListItem $node, bool $tight = true): string
+    {
+        $attrs = $this->renderAttributes($node);
+        $content = rtrim($this->renderChildren($node), "\n");
+
+        // Separate a leading paragraph from any following block content
+        // (typically a nested list). Tight items inline the lead paragraph
+        // without a <p> wrapper; loose items keep it.
+        $lead = '';
+        $rest = '';
+        if (preg_match('/^<p>(.*?)<\/p>(?:\n(.*))?$/s', $content, $m)) {
+            $lead = $tight ? $m[1] : '<p>' . $m[1] . '</p>';
+            $rest = isset($m[2]) ? trim($m[2], "\n") : '';
+        } elseif (preg_match('/^<(?:blockquote|table|pre|ul|ol|div|aside|details|figure|hr|dl|h[1-6])\b/', $content)) {
+            // A block-only item (no inline lead, e.g. the `- +` first-block
+            // form) puts the block on its own indented line, matching the
+            // lead+block layout and carve-js, instead of inlining it on the
+            // `<li>` line.
+            $rest = $content;
+        } else {
+            $lead = $content;
+        }
+
+        // The lead sits inline on the `<li>` line; its inline soft breaks must
+        // stay flush (not picked up by the list's block indentation), matching
+        // carve-js/carve-rs/djot. Guard them so indentBlock() leaves them alone;
+        // render() restores the newlines. Nested blocks ($rest) keep real
+        // newlines and are indented normally.
+        $lead = str_replace("\n", self::INLINE_BREAK_GUARD, $lead);
+
+        if ($node->isTask()) {
+            $checked = $node->getChecked() ? ' checked' : '';
+            $close = $this->xhtml ? ' />' : '>';
+            $lead = '<input type="checkbox"' . $checked . ' disabled' . $close . ' ' . $lead;
+        }
+
+        if ($rest === '') {
+            return '<li' . $attrs . '>' . $lead . '</li>';
+        }
+
+        return '<li' . $attrs . '>' . $lead . "\n"
+            . $this->indentBlock($rest, 2) . "\n"
+            . '</li>';
+    }
+
+    protected function renderThematicBreak(ThematicBreak $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+        // Preserve character for round-trip (only if non-default and round-trip mode enabled)
+        if ($this->roundTripMode && $node->char !== '-') {
+            $attrs .= ' data-char="' . htmlspecialchars($node->char, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
+        }
+
+        return $this->xhtml ? '<hr' . $attrs . " />\n" : '<hr' . $attrs . ">\n";
+    }
+
+    /**
+     * The eight canonical admonition types (grammar PART 9 §12, Tier 1).
+     * These render as a semantic <aside class="admonition {type}">; any
+     * other type is a Tier-2 generic <div class="{type}">.
+     *
+     * @var list<string>
+     */
+    protected const ADMONITION_TYPES = ['note', 'tip', 'warning', 'danger', 'info', 'success', 'example', 'quote'];
+
+    /**
+     * Private sentinel emitted for a `::: footnotes` placement block; render()
+     * swaps it for the endnotes section (relocated from the document end) or, in
+     * a document with no footnotes, for a graceful empty placeholder. Uses a
+     * control character that cannot appear in rendered HTML output.
+     *
+     * @var string
+     */
+    protected const FOOTNOTES_PLACEMENT_SENTINEL = "\x00carve:footnotes-placement\x00";
+
+    /**
+     * True while rendering the endnotes section's footnote bodies. A
+     * `::: footnotes` block nested inside a footnote definition must NOT emit a
+     * placement sentinel (it renders as an ordinary div, matching carve-js);
+     * otherwise the sentinel would leak into the endnotes output.
+     */
+    protected bool $renderingFootnoteSection = false;
+
+    protected function renderDiv(Div $node): string
+    {
+        $class = $node->getAttribute('class');
+        $classes = is_string($class) && $class !== ''
+            ? preg_split('/\s+/', trim($class)) ?: []
+            : [];
+        // `::: footnotes` placement directive: emit a sentinel that render()
+        // replaces with the endnotes section, relocating it from the document
+        // end. A document without this block is byte-identical to before. Not
+        // emitted while rendering footnote bodies (a nested `::: footnotes`
+        // there renders as an ordinary div).
+        if (in_array('footnotes', $classes, true) && !$this->renderingFootnoteSection) {
+            return self::FOOTNOTES_PLACEMENT_SENTINEL;
+        }
+        $types = array_values(array_intersect($classes, self::ADMONITION_TYPES));
+
+        // A quoted title (PART 9 §12) is stored as the `title` attribute;
+        // it renders as <p class="admonition-title"> and is excluded from
+        // the wrapper's HTML attributes. Applies to both tiers.
+        $titleAttr = $node->getAttribute('title');
+        $titleLine = '';
+        if (is_string($titleAttr)) {
+            $titleLine = '  <p class="admonition-title">' . $this->escape($titleAttr) . "</p>\n";
+        }
+
+        // PROPOSAL (graceful degradation): a grouping `[label]` (grammar PART 9
+        // §12) is structured metadata normally consumed by a group extension
+        // (e.g. tabs). When no extension replaced this div, the label would be
+        // silently dropped in static output; surface it as a visible caption so
+        // stacked panels stay distinguishable. Title (if any) renders first,
+        // then the label. Diverges from the current spec corpus pending
+        // adoption (companion: carve-rs proto/div-label-fallback, spec PR #205).
+        $label = $node->getLabel();
+        if ($label !== null && $label !== '') {
+            $titleLine .= '  <p class="div-label">' . $this->escape($label) . "</p>\n";
+        }
+
+        // Tier 1: a canonical admonition type renders as a semantic
+        // <aside class="admonition …">. Any extra classes and all other
+        // node attributes (id, data-*, …) are preserved; `title` and
+        // `class` are rebuilt/excluded.
+        if ($types !== []) {
+            $others = array_values(array_filter(
+                $classes,
+                static fn (string $c): bool => $c !== 'admonition'
+                    && !in_array($c, self::ADMONITION_TYPES, true),
+            ));
+            $attrs = $this->getRenderableAttributes($node, ['title']);
+            $attrs['class'] = trim('admonition ' . implode(' ', array_merge($types, $others)));
+            $body = rtrim($titleLine . $this->indentBlock(rtrim($this->renderChildren($node), "\n"), 2), "\n");
+
+            if ($body === '') {
+                // An empty admonition emits a blank body line
+                // (`<aside>\n\n</aside>`), matching the empty-blockquote shape
+                // and carve-js / carve-rs (carve spec #114).
+                return '<aside' . $this->renderAttributeArray($attrs) . ">\n\n</aside>\n";
+            }
+
+            return '<aside' . $this->renderAttributeArray($attrs) . ">\n"
+                . $body . "\n</aside>\n";
+        }
+
+        // Tier 2: a custom type renders as a generic <div class="{type}">,
+        // the fenced-div primitive the block-extension mechanism builds on.
+        $attrs = $this->renderAttributeArray($this->getRenderableAttributes($node, ['title']));
+        $body = rtrim($titleLine . $this->indentBlock(rtrim($this->renderChildren($node), "\n"), 2), "\n");
+
+        if ($body === '') {
+            // An empty generic div emits a blank body line
+            // (`<div>\n\n</div>`), matching carve-js / carve-rs (carve spec
+            // #114).
+            return '<div' . $attrs . ">\n\n</div>\n";
+        }
+
+        return '<div' . $attrs . ">\n" . $body . "\n</div>\n";
+    }
+
+    protected function renderLineBlock(LineBlock $node): string
+    {
+        $attrs = $this->getRenderableAttributes($node);
+        $attrs = $this->mergeAttribute($attrs, 'class', 'line-block');
+
+        // Indent only the FIRST line of each child block; lines produced by an
+        // internal hard break stay at column 0 inside the <p> (matching the
+        // hard-break continuation convention used across the renderers).
+        $inner = '';
+        foreach ($node->getChildren() as $child) {
+            $rendered = rtrim($this->renderNode($child), "\n");
+            $newline = strpos($rendered, "\n");
+            $inner .= $newline === false
+                ? '  ' . $rendered . "\n"
+                : '  ' . substr($rendered, 0, $newline) . substr($rendered, $newline) . "\n";
+        }
+
+        $html = '<div' . $this->renderAttributeArray($attrs) . ">\n" . $inner . "</div>\n";
+
+        return str_replace("\u{00A0}", '&nbsp;', $html);
+    }
+
+    protected function renderFigure(Figure $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+        $body = '';
+
+        foreach ($node->getChildren() as $child) {
+            if ($child instanceof Caption) {
+                $body .= '<figcaption>' . rtrim($this->renderChildren($child)) . "</figcaption>\n";
+            } elseif ($child instanceof Image) {
+                $body .= $this->renderImage($child) . "\n";
+            } else {
+                $body .= rtrim($this->renderNode($child), "\n") . "\n";
+            }
+        }
+
+        return '<figure' . $attrs . ">\n" . $this->indentBlock(rtrim($body, "\n"), 2) . "\n</figure>\n";
+    }
+
+    protected function renderCaption(Caption $node): string
+    {
+        // Caption is usually rendered as part of figure or table
+        // This is a fallback if caption appears standalone
+        return '<figcaption>' . rtrim($this->renderChildren($node)) . "</figcaption>\n";
+    }
+
+    protected function renderTable(Table $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        // Add round-trip separator widths attribute if available and in round-trip mode
+        if ($this->roundTripMode && $node->getSeparatorWidths() !== null) {
+            $widths = implode(',', $node->getSeparatorWidths());
+            $attrs .= ' data-djot-col-widths="' . htmlspecialchars($widths, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
+        }
+
+        $lines = [];
+
+        if ($node->hasCaption()) {
+            /** @var \MarkupCarve\Carve\Node\Block\Caption $caption */
+            $caption = $node->getCaption();
+            $lines[] = '  <caption>' . rtrim($this->renderChildren($caption)) . '</caption>';
+        }
+
+        // Leading consecutive header rows form <thead>; the rest <tbody>.
+        $rows = [];
+        foreach ($node->getChildren() as $child) {
+            if ($child instanceof TableRow) {
+                $rows[] = $child;
+            }
+        }
+        $headerRows = [];
+        $bodyRows = [];
+        $inHeader = true;
+        foreach ($rows as $row) {
+            if ($inHeader && $row->isHeader()) {
+                $headerRows[] = $row;
+            } else {
+                $inHeader = false;
+                $bodyRows[] = $row;
+            }
+        }
+
+        $renderRow = function (TableRow $row): string {
+            $cells = '';
+            foreach ($row->getChildren() as $cell) {
+                if ($cell instanceof TableCell) {
+                    $cells .= rtrim($this->renderTableCell($cell), "\n");
+                }
+            }
+
+            return '<tr' . $this->renderAttributes($row) . '>' . $cells . '</tr>';
+        };
+
+        if ($headerRows !== []) {
+            $thead = '';
+            foreach ($headerRows as $row) {
+                $thead .= $renderRow($row);
+            }
+            $lines[] = '  <thead>' . $thead . '</thead>';
+        }
+
+        if ($bodyRows !== []) {
+            $tbody = '';
+            foreach ($bodyRows as $row) {
+                $tbody .= '    ' . $renderRow($row) . "\n";
+            }
+            $lines[] = "  <tbody>\n" . rtrim($tbody, "\n") . "\n  </tbody>";
+        }
+
+        return '<table' . $attrs . ">\n" . implode("\n", $lines) . "\n</table>\n";
+    }
+
+    protected function renderTableRow(TableRow $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '<tr' . $attrs . ">\n" . $this->renderChildren($node) . "</tr>\n";
+    }
+
+    protected function renderTableCell(TableCell $node): string
+    {
+        $tag = $node->isHeader() ? 'th' : 'td';
+        $attrs = $this->getRenderableAttributes($node);
+
+        $rowspan = $node->getRowspan();
+        if ($rowspan > 1) {
+            $attrs['rowspan'] = (string)$rowspan;
+        }
+
+        $colspan = $node->getColspan();
+        if ($colspan > 1) {
+            $attrs['colspan'] = (string)$colspan;
+        }
+
+        $alignment = $node->getAlignment();
+        if ($alignment !== TableCell::ALIGN_DEFAULT) {
+            $attrs = $this->mergeAttribute($attrs, 'style', 'text-align: ' . $alignment . ';');
+        }
+
+        return '<' . $tag . $this->renderAttributeArray($attrs) . '>' . $this->renderChildren($node) . '</' . $tag . ">\n";
+    }
+
+    protected function renderText(Text $node): string
+    {
+        return $this->escape($node->getContent());
+    }
+
+    protected function renderEmphasis(Emphasis $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '<em' . $attrs . '>' . $this->renderChildren($node) . '</em>';
+    }
+
+    protected function renderUnderline(Underline $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '<u' . $attrs . '>' . $this->renderChildren($node) . '</u>';
+    }
+
+    protected function renderStrike(Strike $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '<s' . $attrs . '>' . $this->renderChildren($node) . '</s>';
+    }
+
+    protected function renderStrong(Strong $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '<strong' . $attrs . '>' . $this->renderChildren($node) . '</strong>';
+    }
+
+    protected function renderLink(Link $node): string
+    {
+        $attrs = $this->renderAttributesExcluding($node, ['href']);
+        $href = $node->getDestination();
+        $title = $node->getTitle();
+
+        // Always-on baseline: blank dangerous URL schemes (independent of safe
+        // mode). Safe mode may then apply stricter (allowlist) URL policy.
+        if ($href !== null) {
+            $href = $this->sanitizeUrlBaseline($href);
+            if ($this->safeMode !== null) {
+                $href = $this->safeMode->sanitizeUrl($href);
+            }
+        }
+
+        $html = '<a';
+        // Only output href if destination is set (even if empty)
+        if ($href !== null) {
+            $html .= ' href="' . $this->escapeAttribute($href) . '"';
+        }
+        if ($title !== null) {
+            $html .= ' title="' . $this->escapeAttribute($title) . '"';
+        }
+
+        // In round-trip mode, store reference label for reconstruction
+        if ($this->roundTripMode && $node->getReferenceLabel() !== null) {
+            $html .= ' data-djot-ref="' . $this->escapeAttribute($node->getReferenceLabel()) . '"';
+        }
+
+        // In round-trip mode, mark autolinks for reconstruction
+        if ($this->roundTripMode && $node->isAutolink()) {
+            $html .= ' data-djot-autolink="1"';
+        }
+
+        $html .= $attrs . '>' . $this->renderChildren($node) . '</a>';
+
+        return $html;
+    }
+
+    protected function renderImage(Image $node): string
+    {
+        $attrs = $this->renderAttributesExcluding($node, ['src']);
+        $alt = $this->escapeAttribute($node->getAlt());
+        $src = $node->getSource();
+        $title = $node->getTitle();
+
+        // Always-on baseline; safe mode may add stricter URL policy.
+        $src = $this->sanitizeUrlBaseline($src);
+        if ($this->safeMode !== null) {
+            $src = $this->safeMode->sanitizeUrl($src);
+        }
+
+        $html = '<img src="' . $this->escapeAttribute($src) . '" alt="' . $alt . '"';
+        if ($title !== null) {
+            $html .= ' title="' . $this->escapeAttribute($title) . '"';
+        }
+
+        // In round-trip mode, store reference label for reconstruction
+        if ($this->roundTripMode && $node->getReferenceLabel() !== null) {
+            $html .= ' data-djot-ref="' . $this->escapeAttribute($node->getReferenceLabel()) . '"';
+        }
+
+        $html .= $attrs;
+
+        return $this->xhtml ? $html . ' />' : $html . '>';
+    }
+
+    protected function renderCode(Code $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+        $content = $this->escape($node->getContent());
+
+        // Convert tabs to spaces if configured
+        if ($this->codeBlockTabWidth !== null) {
+            $content = str_replace("\t", str_repeat(' ', $this->codeBlockTabWidth), $content);
+        }
+
+        return '<code' . $attrs . '>' . $content . '</code>';
+    }
+
+    protected function renderSoftBreak(): string
+    {
+        return self::SOFT_BREAK_GUARD;
+    }
+
+    protected function renderHardBreak(): string
+    {
+        return ($this->xhtml ? '<br />' : '<br>') . self::INLINE_BREAK_GUARD;
+    }
+
+    protected function renderSpan(Span $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '<span' . $attrs . '>' . $this->renderChildren($node) . '</span>';
+    }
+
+    protected function renderHighlight(Highlight $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '<mark' . $attrs . '>' . $this->renderChildren($node) . '</mark>';
+    }
+
+    protected function renderSuperscript(Superscript $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '<sup' . $attrs . '>' . $this->renderChildren($node) . '</sup>';
+    }
+
+    protected function renderSubscript(Subscript $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '<sub' . $attrs . '>' . $this->renderChildren($node) . '</sub>';
+    }
+
+    protected function renderInsert(Insert $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '<ins' . $attrs . '>' . $this->renderChildren($node) . '</ins>';
+    }
+
+    protected function renderHeadingRef(HeadingRef $node): string
+    {
+        $target = $node->getTargetId();
+        $tracker = $this->getRenderContext()->headingIdTracker;
+
+        // Exact match first, then a case-insensitive (case-folded) fallback so
+        // a lowercase `</#getting-started>` resolves to a case-preserved
+        // `Getting-Started` id. The emitted href uses the ACTUAL id.
+        $id = $tracker->findIdCaseInsensitive($target);
+        $label = $id === null ? null : $tracker->getTextForId($id);
+        if ($id === null || $label === null) {
+            // An unresolved </#id> renders as its literal source text,
+            // not a dangling self-link (matches the spec and carve-js).
+            return $this->escape('</#' . $target . '>');
+        }
+
+        return '<a href="#' . $this->escapeAttribute($id) . '">'
+            . $this->escape($label) . '</a>';
+    }
+
+    protected function renderCaptionNumber(CaptionNumber $node): string
+    {
+        $number = $node->getNumber();
+
+        return $number === null ? '' : (string)$number;
+    }
+
+    protected function renderMention(Mention $node): string
+    {
+        $href = $node->getDestination() ?? '';
+        $class = $this->escapeAttribute($node->getCssClass());
+
+        // Carve default: with no configured URL template a mention/tag is a
+        // non-link `<span class="…"><strong>…</strong></span>`. A configured
+        // template (e.g. via MentionsExtension) yields a link instead. Any
+        // author/extension attributes are preserved on the span, mirroring the
+        // link path (with none they add nothing, matching the corpus output).
+        if ($href === '') {
+            $spanAttrs = $this->getRenderableAttributes($node);
+            unset($spanAttrs['class'], $spanAttrs['href']);
+
+            return '<span class="' . $class . '"'
+                . $this->renderAttributeArray($spanAttrs) . '><strong>'
+                . $this->renderChildren($node) . '</strong></span>';
+        }
+
+        // Always-on baseline; safe mode may add stricter URL policy.
+        $href = $this->sanitizeUrlBaseline($href);
+        if ($this->safeMode !== null) {
+            $href = $this->safeMode->sanitizeUrl($href);
+        }
+
+        // Class first, then href, then any attributes added by the link
+        // pipeline (e.g. rel="nofollow ugc" from a profile). With no
+        // such attributes this is the exact corpus/reference output.
+        $attrs = $this->getRenderableAttributes($node);
+        unset($attrs['class'], $attrs['href']);
+
+        return '<a class="' . $class . '"'
+            . ' href="' . $this->escapeAttribute($href) . '"'
+            . $this->renderAttributeArray($attrs) . '>'
+            . $this->renderChildren($node) . '</a>';
+    }
+
+    protected function renderInlineExtension(InlineExtension $node): string
+    {
+        $type = $node->getExtensionType();
+        $inner = $this->renderChildren($node);
+        $attrs = $this->renderAttributes($node);
+
+        // Known semantic types render as their element; everything else
+        // is a generic span.ext-<type>.
+        if ($type === 'kbd') {
+            return '<kbd' . $attrs . '>' . $inner . '</kbd>';
+        }
+
+        // The structural `ext-<type>` class comes FIRST, before any authored
+        // classes: `:foo[a]{.cls}` -> class="ext-foo cls" (matches the
+        // canonical carve-js / carve-rs). Prepend rather than append so the
+        // structural class always leads.
+        $attrs = $this->getRenderableAttributes($node);
+        $authoredClass = $attrs['class'] ?? '';
+        $attrs['class'] = $authoredClass === ''
+            ? 'ext-' . $type
+            : 'ext-' . $type . ' ' . $authoredClass;
+
+        return '<span' . $this->renderAttributeArray($attrs) . '>' . $inner . '</span>';
+    }
+
+    protected function renderDelete(Delete $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '<del' . $attrs . '>' . $this->renderChildren($node) . '</del>';
+    }
+
+    protected function renderRawText(RawText $node): string
+    {
+        return $this->escape($node->getContent());
+    }
+
+    protected function renderSubstitution(Substitution $node): string
+    {
+        return '<del>' . $this->escape($node->getOldText()) . '</del>'
+            . '<ins>' . $this->escape($node->getNewText()) . '</ins>';
+    }
+
+    protected function renderAbbreviation(Abbreviation $node): string
+    {
+        $title = $node->getTitle();
+
+        // DoS guard: once the cumulative expansion bytes would exceed the
+        // budget, degrade to plain key text (no <abbr> wrapper, no title).
+        if (!$this->chargeAbbreviationExpansion($title)) {
+            return $this->renderChildren($node);
+        }
+
+        $attrs = $this->renderAttributes($node);
+
+        return '<abbr title="' . $this->escapeAttribute($title) . '"' . $attrs . '>'
+            . $this->renderChildren($node) . '</abbr>';
+    }
+
+    protected function renderAttributes(Node $node): string
+    {
+        return $this->renderAttributeArray($this->getRenderableAttributes($node));
+    }
+
+    /**
+     * @param \MarkupCarve\Carve\Node\Node $node
+     * @param array<string> $exclude
+     *
+     * @return array<string, string>
+     */
+    protected function getRenderableAttributes(Node $node, array $exclude = []): array
+    {
+        $attrs = $node->getAttributes();
+        if (!$attrs) {
+            return [];
+        }
+
+        if ($exclude !== []) {
+            $excludedNames = array_flip(array_map('strtolower', $exclude));
+            foreach (array_keys($attrs) as $key) {
+                if (isset($excludedNames[strtolower((string)$key)])) {
+                    unset($attrs[$key]);
+                }
+            }
+        }
+
+        // Always-on attribute hardening (independent of safe mode): strip
+        // event-handler / injection-sink names and neutralize dangerous values.
+        // There is no legitimate use of these in a content-markup document.
+        $attrs = $this->sanitizeAttributes($attrs);
+
+        // Safe mode may strip ADDITIONAL attribute names (e.g. `style` in strict).
+        if ($this->safeMode !== null) {
+            $attrs = $this->safeMode->filterAttributes($attrs);
+        }
+
+        return $attrs;
+    }
+
+    /**
+     * URL schemes that must never appear in an attribute value.
+     *
+     * Covers the classic script-bearing schemes (`javascript`, `vbscript`,
+     * `data`, `file`) plus OS protocol-handler / command-execution schemes
+     * (the CVE-2026-20841 class) such as `ms-msdt`, `ms-office`, `search-ms`,
+     * `shell`, `vscode`, and `jar`. These hand a crafted payload to a native
+     * application and so must be blanked in `href` / `src` / autolinks and in
+     * attribute overrides, case-insensitively. Ordinary web schemes
+     * (`http`, `https`, `mailto`, `tel`, `ftp`, `sms`) are intentionally absent.
+     *
+     * @var array<string>
+     */
+    private const DANGEROUS_VALUE_SCHEMES = [
+        'javascript',
+        'vbscript',
+        'data',
+        'file',
+        'ms-msdt',
+        'ms-office',
+        'ms-word',
+        'ms-excel',
+        'ms-powerpoint',
+        'ms-access',
+        'ms-visio',
+        'ms-project',
+        'ms-publisher',
+        'ms-infopath',
+        'ms-spd',
+        'ms-search',
+        'search-ms',
+        'ms-cxh',
+        'ms-cxh-full',
+        'shell',
+        'vscode',
+        'vscode-insiders',
+        'jar',
+    ];
+
+    /**
+     * Always-on attribute hardening, applied regardless of safe mode.
+     *
+     * Drops event-handler names (`on*`) and the injection sinks `srcdoc` /
+     * `formaction`, and blanks a value carrying a dangerous URL scheme or a CSS
+     * `expression(...)`. Public so extensions that build their own element tags
+     * (e.g. the list-table extension) can apply the same baseline.
+     *
+     * @param array<string, string> $attrs
+     *
+     * @return array<string, string>
+     */
+    public function sanitizeAttributes(array $attrs): array
+    {
+        $out = [];
+        foreach ($attrs as $key => $value) {
+            $name = strtolower((string)$key);
+            if (str_starts_with($name, 'on') || $name === 'srcdoc' || $name === 'formaction') {
+                continue;
+            }
+            if (preg_match('/^[A-Za-z_:][A-Za-z0-9_.:-]*$/', (string)$key) !== 1) {
+                continue;
+            }
+            $out[$key] = $this->sanitizeAttributeValue($name, (string)$value);
+        }
+
+        return $out;
+    }
+
+    /**
+     * Blank an attribute value that carries a dangerous URL scheme or a CSS
+     * `expression(...)`. The scheme is normalized (C0 controls + spaces removed)
+     * before comparison to defeat `java\tscript:` style evasion.
+     */
+    private function sanitizeAttributeValue(string $name, string $value): string
+    {
+        $colon = strpos($value, ':');
+        if ($colon !== false) {
+            $scheme = strtolower((string)preg_replace('/[\x00-\x20]+/', '', substr($value, 0, $colon)));
+            if (in_array($scheme, self::DANGEROUS_VALUE_SCHEMES, true)) {
+                return '';
+            }
+        }
+        if ($name === 'style' && $this->hasDangerousCss($value)) {
+            return '';
+        }
+
+        return $value;
+    }
+
+    /**
+     * Detect script-bearing / fetching constructs in a CSS `style` value.
+     * Blanks the whole value rather than attempting CSS surgery: `expression()`
+     * (legacy IE script), `url(...)` (can fetch or carry `javascript:`),
+     * `@import`, and the legacy `behavior` / `-moz-binding` script bindings.
+     * Whitespace is collapsed first so `expr ession (` cannot evade.
+     */
+    private function hasDangerousCss(string $value): bool
+    {
+        $withoutComments = preg_replace('/\/\*.*?\*\//s', '', $value) ?? $value;
+        $decoded = preg_replace_callback(
+            '/\\\\([0-9A-Fa-f]{1,6}\s?|.)/s',
+            static function (array $m): string {
+                $escape = $m[1];
+                if (preg_match('/^([0-9A-Fa-f]{1,6})\s?$/', $escape, $hex) === 1) {
+                    $codepoint = (int)hexdec($hex[1]);
+                    if ($codepoint <= 0 || $codepoint > 0x10FFFF) {
+                        return '';
+                    }
+
+                    return mb_chr($codepoint, 'UTF-8');
+                }
+
+                return $escape;
+            },
+            $withoutComments,
+        ) ?? $withoutComments;
+        $compact = strtolower((string)preg_replace('/\s+/', '', $decoded));
+
+        return str_contains($compact, 'expression(')
+            || str_contains($compact, 'url(')
+            || str_contains($compact, '@import')
+            || str_contains($compact, 'behavior:')
+            || str_contains($compact, '-moz-binding');
+    }
+
+    /**
+     * Always-on URL hardening for `href` / `src`, independent of safe mode.
+     *
+     * Blanks a URL whose (normalized) scheme is one of the dangerous denylist
+     * schemes (`javascript`, `vbscript`, `data`, `file`); every other scheme
+     * and any scheme-less URL passes. Safe mode may apply a stricter allowlist
+     * on top. Scheme detection strips C0 controls + spaces and any Unicode
+     * whitespace / separator (NBSP, line/paragraph separators, etc.) to defeat
+     * `java\tscript:` and `\u{00A0}javascript:` evasion.
+     */
+    private function sanitizeUrlBaseline(string $url): string
+    {
+        // Strip ASCII C0/space plus Unicode whitespace and separators before the
+        // scheme probe so a leading NBSP (U+00A0) or other Unicode space cannot
+        // hide a `javascript:` / `data:` scheme from the denylist.
+        $probe = preg_replace('/[\x00-\x20]+|[\p{Z}\p{Cc}]+/u', '', $url);
+        if ($probe === null) {
+            // PCRE refused the UTF-8 pass (invalid byte sequence); fall back to
+            // the ASCII-only strip so a malformed URL is still probed.
+            $probe = (string)preg_replace('/[\x00-\x20]+/', '', $url);
+        }
+        if (preg_match('/^([a-zA-Z][a-zA-Z0-9+.\-]*):/', $probe, $m) === 1) {
+            if (in_array(strtolower($m[1]), self::DANGEROUS_VALUE_SCHEMES, true)) {
+                return '';
+            }
+        }
+
+        return $url;
+    }
+
+    /**
+     * @param array<string, string> $attrs
+     */
+    public function renderAttributeArray(array $attrs): string
+    {
+        if ($attrs === []) {
+            return '';
+        }
+
+        // Preserve source order of attributes (matching JS reference implementation).
+        // Cast the key to string: PHP silently coerces an all-digit array key
+        // (e.g. "123") to int, so a programmatically-built attribute array would
+        // otherwise pass an int into escape() and throw a TypeError. The parser
+        // never produces digit-first names, but setAttributes() is public.
+        $html = '';
+        foreach ($attrs as $key => $value) {
+            $html .= ' ' . $this->escape((string)$key) . '="' . $this->escapeAttribute($value) . '"';
+        }
+
+        return $html;
+    }
+
+    /**
+     * @param array<string, string> $attrs
+     * @param string $value
+     * @param string $key
+     *
+     * @return array<string, string>
+     */
+    protected function mergeAttribute(array $attrs, string $key, string $value): array
+    {
+        if ($value === '') {
+            return $attrs;
+        }
+
+        if (!isset($attrs[$key]) || $attrs[$key] === '') {
+            $attrs[$key] = $value;
+
+            return $attrs;
+        }
+
+        if ($key === 'class') {
+            $attrs[$key] .= ' ' . $value;
+
+            return $attrs;
+        }
+
+        if ($key === 'style') {
+            $existing = rtrim($attrs[$key]);
+            if ($existing !== '' && !str_ends_with($existing, ';')) {
+                $existing .= ';';
+            }
+            $attrs[$key] = trim($existing . ' ' . $value);
+
+            return $attrs;
+        }
+
+        $attrs[$key] = $value;
+
+        return $attrs;
+    }
+
+    protected function escape(string $text): string
+    {
+        // Strip Trojan-Source bidi override/isolate controls so rendered text
+        // and code can never visually reorder. Removal (not entity-escaping)
+        // is required: an entity decodes back to the raw control in the DOM.
+        $text = StringUtil::stripBidiControls($text);
+
+        // ENT_NOQUOTES: Don't convert quotes - official djot keeps them literal
+        // Only escape <, >, and & for HTML safety
+        $escaped = htmlspecialchars($text, ENT_NOQUOTES | ENT_HTML5, 'UTF-8');
+
+        // Convert both Carve's escaped-space placeholder and literal NBSP to
+        // the stable HTML entity.
+        return str_replace(["\u{E000}", "\u{00A0}"], '&nbsp;', $escaped);
+    }
+
+    /**
+     * Escape text for use in HTML attribute values
+     *
+     * Unlike escape(), this DOES escape quotes since they're in attribute context
+     */
+    public function escapeAttribute(string $text): string
+    {
+        // ENT_QUOTES: Escape both single and double quotes for attribute values
+        $escaped = htmlspecialchars($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+
+        // Convert escaped space placeholder (U+E000) and literal NBSP to &nbsp;.
+        return str_replace(["\u{E000}", "\u{00A0}"], '&nbsp;', $escaped);
+    }
+
+    /**
+     * Escape a heading / section id for an HTML attribute value. Unlike
+     * escapeAttribute(), a literal non-breaking space (U+00A0) is kept as the
+     * raw byte rather than serialized to the `&nbsp;` entity, matching the
+     * reference impls carve-js / carve-rs (decision F-id). The escaped-space
+     * placeholder (U+E000) still normalizes to a raw NBSP byte.
+     */
+    public function escapeHeadingId(string $text): string
+    {
+        $escaped = htmlspecialchars($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+
+        return str_replace("\u{E000}", "\u{00A0}", $escaped);
+    }
+
+    protected function renderRawBlock(RawBlock $node): string
+    {
+        // Only output if format is HTML
+        if ($node->getFormat() !== 'html') {
+            return '';
+        }
+
+        $content = $node->getContent();
+
+        // Handle raw HTML according to safe mode
+        if ($this->safeMode !== null) {
+            $mode = $this->safeMode->getRawHtmlMode();
+            if ($mode === SafeMode::RAW_HTML_STRIP) {
+                return '';
+            }
+            if ($mode === SafeMode::RAW_HTML_ESCAPE) {
+                return $this->escape($content) . "\n";
+            }
+        }
+
+        return $content . "\n";
+    }
+
+    protected function renderRawInline(RawInline $node): string
+    {
+        $format = $node->getFormat();
+        $content = $node->getContent();
+
+        // Handle non-HTML formats
+        if ($format !== 'html') {
+            // In round-trip mode, preserve non-HTML raw content for potential recovery
+            if ($this->roundTripMode) {
+                return '<span data-djot-raw="' . $this->escapeAttribute($format) . '">'
+                    . $this->escape($content) . '</span>';
+            }
+
+            return '';
+        }
+
+        // Handle raw HTML according to safe mode
+        if ($this->safeMode !== null) {
+            $mode = $this->safeMode->getRawHtmlMode();
+            if ($mode === SafeMode::RAW_HTML_STRIP) {
+                return '';
+            }
+            if ($mode === SafeMode::RAW_HTML_ESCAPE) {
+                return $this->escape($content);
+            }
+        }
+
+        // In round-trip mode, wrap HTML content for recovery
+        if ($this->roundTripMode) {
+            return '<span data-djot-raw="html">' . $content . '</span>';
+        }
+
+        return $content;
+    }
+
+    protected function renderEscapedText(EscapedText $node): string
+    {
+        $content = $node->getContent();
+
+        // In round-trip mode, wrap escaped text for recovery
+        if ($this->roundTripMode) {
+            return '<span data-djot-escaped>' . $this->escape($content) . '</span>';
+        }
+
+        // Without round-trip mode, just output the escaped character
+        return $this->escape($content);
+    }
+
+    protected function renderDefinitionList(DefinitionList $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '<dl' . $attrs . ">\n" . $this->renderChildren($node) . "</dl>\n";
+    }
+
+    protected function renderDefinitionTerm(DefinitionTerm $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return '  <dt' . $attrs . '>' . $this->renderChildren($node) . "</dt>\n";
+    }
+
+    protected function renderDefinitionDescription(DefinitionDescription $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+        $children = $node->getChildren();
+
+        // A single-paragraph definition renders inline (<dd>text</dd>); any
+        // richer block content keeps its block structure.
+        if (count($children) === 1 && $children[0] instanceof Paragraph) {
+            return '  <dd' . $attrs . '>' . $this->renderChildren($children[0]) . "</dd>\n";
+        }
+
+        $content = rtrim($this->renderChildren($node));
+        if ($content === '') {
+            return '  <dd' . $attrs . "></dd>\n";
+        }
+
+        return '  <dd' . $attrs . ">\n" . $this->indentBlock($content, 4) . "\n  </dd>\n";
+    }
+
+    protected function renderFootnote(Footnote $node): string
+    {
+        // Collect footnote for rendering at document end, don't output here
+        $label = $node->getLabel();
+        $this->getRenderContext()->collectedFootnotes[$label] = $node;
+
+        return '';
+    }
+
+    /**
+     * Render all collected footnotes as end section
+     */
+    protected function renderFootnotesSection(): string
+    {
+        $context = $this->getRenderContext();
+
+        // Pre-render all footnote contents to discover any nested footnote references
+        // Keep iterating until no new footnotes are discovered
+        $renderedContents = [];
+        $processedNumbers = [];
+
+        // Suppress `::: footnotes` placement while rendering footnote bodies, so
+        // a nested marker never emits a sentinel into the endnotes section.
+        $wasRenderingFootnoteSection = $this->renderingFootnoteSection;
+        $this->renderingFootnoteSection = true;
+
+        do {
+            $newFootnotes = false;
+            foreach ($context->footnoteNumbers as $label => $number) {
+                if (isset($processedNumbers[$number])) {
+                    continue;
+                }
+                $processedNumbers[$number] = true;
+
+                if (isset($context->inlineFootnoteRenderers[$number])) {
+                    // Inline footnote - invoke deferred renderer
+                    $renderedContents[$number] = trim(($context->inlineFootnoteRenderers[$number])());
+                } elseif (isset($context->collectedFootnotes[$label])) {
+                    // Regular footnote - rendering may discover new footnote references
+                    $renderedContents[$number] = trim($this->renderChildren($context->collectedFootnotes[$label]));
+                } else {
+                    $renderedContents[$number] = '';
+                }
+
+                // Check if new footnotes were discovered during rendering
+                if (count($context->footnoteNumbers) > count($processedNumbers)) {
+                    $newFootnotes = true;
+                }
+            }
+        } while ($newFootnotes);
+
+        $this->renderingFootnoteSection = $wasRenderingFootnoteSection;
+
+        // Sort footnotes by their reference number order
+        ksort($renderedContents);
+        $footnoteLabelsByNumber = array_flip($context->footnoteNumbers);
+
+        // Indentation matches carve-js: hr/ol at 2, li at 4, body at 6.
+        $html = '<section role="doc-endnotes">' . "\n";
+        $html .= $this->xhtml ? "  <hr />\n" : "  <hr>\n";
+        $html .= '  <ol>' . "\n";
+
+        foreach ($renderedContents as $number => $content) {
+            $liAttrs = '';
+
+            $label = $footnoteLabelsByNumber[$number] ?? false;
+
+            if ($this->roundTripMode && isset($context->inlineFootnoteRenderers[$number])) {
+                $liAttrs = ' data-djot-inline-footnote="1"';
+            } elseif ($this->roundTripMode && $label !== false) {
+                // Regular footnote - store label for round-trip
+                $liAttrs = ' data-djot-footnote-label="' . $this->escapeAttribute((string)$label) . '"';
+            }
+
+            $html .= '    <li id="fn' . $number . '"' . $liAttrs . '>' . "\n";
+
+            // Get ref count for this footnote
+            $refCount = $label !== false ? ($context->footnoteRefCounts[$label] ?? 1) : 1;
+
+            // Generate backlinks - multiple if footnote referenced multiple times
+            $backlinks = $this->generateBacklinks($number, $refCount);
+
+            // Add backlink - if content ends with </p>, insert before it
+            // Otherwise add as separate paragraph
+            if ($content !== '' && preg_match('/^(.*)(<\/p>\n?)$/s', $content, $matches)) {
+                $content = $matches[1] . $backlinks . '</p>';
+                $html .= $this->indentFootnoteBody($content) . "\n";
+            } else {
+                // Content doesn't end with paragraph (e.g., code block or empty)
+                if ($content !== '') {
+                    $html .= $this->indentFootnoteBody($content) . "\n";
+                }
+                $html .= '      <p>' . $backlinks . '</p>' . "\n";
+            }
+
+            $html .= '    </li>' . "\n";
+        }
+
+        $html .= '  </ol>' . "\n";
+        $html .= '</section>' . "\n";
+
+        return $html;
+    }
+
+    /**
+     * Generate backlink(s) for a footnote
+     *
+     * @param int $number Footnote number
+     * @param int $refCount Number of times footnote was referenced
+     */
+    protected function generateBacklinks(int $number, int $refCount): string
+    {
+        if ($refCount <= 1) {
+            // Single reference - simple backlink
+            return '<a href="#fnref' . $number . '" role="doc-backlink">↩</a>';
+        }
+
+        // Multiple references - generate numbered backlinks
+        $links = [];
+        for ($i = 1; $i <= $refCount; $i++) {
+            $refId = 'fnref' . $number;
+            if ($i > 1) {
+                $refId .= '-' . $i;
+            }
+            $links[] = '<a href="#' . $refId . '" role="doc-backlink">↩<sup>' . $i . '</sup></a>';
+        }
+
+        return implode(' ', $links);
+    }
+
+    /**
+     * Relocate the endnotes section to the first `::: footnotes` placement
+     * sentinel. Any additional sentinels degrade to an empty placeholder, so a
+     * second `::: footnotes` block never duplicates the section.
+     */
+    protected function placeFootnotesSection(string $html): string
+    {
+        $section = $this->renderFootnotesSection();
+        $sentinel = self::FOOTNOTES_PLACEMENT_SENTINEL;
+        $pos = strpos($html, $sentinel);
+        if ($pos !== false) {
+            $html = substr($html, 0, $pos) . $section . substr($html, $pos + strlen($sentinel));
+        }
+
+        return str_replace($sentinel, '<div class="footnotes"></div>', $html);
+    }
+
+    protected function renderFootnoteRef(FootnoteRef $node): string
+    {
+        $context = $this->getRenderContext();
+        $label = $node->getLabel();
+
+        // Assign number to footnote on first reference
+        if (!isset($context->footnoteNumbers[$label])) {
+            $context->footnoteCounter++;
+            $context->footnoteNumbers[$label] = $context->footnoteCounter;
+        }
+        $number = $context->footnoteNumbers[$label];
+
+        // Track reference count for this footnote to generate unique IDs
+        if (!isset($context->footnoteRefCounts[$label])) {
+            $context->footnoteRefCounts[$label] = 0;
+        }
+        $context->footnoteRefCounts[$label]++;
+        $refCount = $context->footnoteRefCounts[$label];
+
+        // Generate unique ID: fnref1 for first, fnref1-2 for second, etc.
+        $refId = 'fnref' . $number;
+        if ($refCount > 1) {
+            $refId .= '-' . $refCount;
+        }
+
+        // Format: <a id="fnref1" href="#fn1" role="doc-noteref"><sup>1</sup></a>
+        $html = '<a id="' . $refId . '" href="#fn' . $number . '" role="doc-noteref"';
+
+        // In round-trip mode, store the original label for reconstruction
+        if ($this->roundTripMode) {
+            $html .= ' data-djot-footnote-label="' . $this->escapeAttribute($label) . '"';
+        }
+
+        $html .= $this->renderAttributesExcluding($node, ['id', 'href', 'role']) . '><sup>' . $number . '</sup></a>';
+
+        return $html;
+    }
+
+    protected function renderInlineFootnote(InlineFootnote $node): string
+    {
+        $number = $this->registerInlineFootnote(fn (): string => '<p>' . $this->renderChildren($node) . "</p>\n");
+
+        return '<a id="fnref' . $number . '" href="#fn' . $number . '" role="doc-noteref"'
+            . $this->renderAttributesExcluding($node, ['id', 'href', 'role'])
+            . '><sup>' . $number . '</sup></a>';
+    }
+
+    protected function renderMath(Math $node): string
+    {
+        $content = $this->escape($node->getContent());
+        $display = $node->isDisplay();
+        $delimOpen = $display ? '\\[' : '\\(';
+        $delimClose = $display ? '\\]' : '\\)';
+
+        // The static `math inline` / `math display` class leads; an author class
+        // from a trailing attribute block is merged after it. id/key follow.
+        $nodeAttrs = $this->getRenderableAttributes($node);
+        $nodeClass = $nodeAttrs['class'] ?? '';
+        unset($nodeAttrs['class']);
+        $class = 'math ' . ($display ? 'display' : 'inline');
+        if ($nodeClass !== '') {
+            $class .= ' ' . $nodeClass;
+        }
+        $attrs = ['class' => $class] + $nodeAttrs;
+
+        return '<span' . $this->renderAttributeArray($attrs) . '>' . $delimOpen . $content . $delimClose . '</span>';
+    }
+
+    protected function renderSymbol(Symbol $node): string
+    {
+        // By default, symbols are rendered as their name
+        // Could be extended to support emoji mappings
+        return ':' . $this->escape($node->getName()) . ':';
+    }
+
+    protected function getRenderContext(): RenderContext
+    {
+        return $this->activeRenderContext ?? $this->sharedRenderContext;
+    }
+
+    /**
+     * @param \Closure(): string $callback
+     */
+    protected function withFragmentContext(Closure $callback): string
+    {
+        // A top-level fragment render (no render in progress) is an independent
+        // render: start its abbreviation budget fresh so it never inherits an
+        // exhausted counter from a prior render() on this instance. A nested
+        // fragment (participating in an active render) keeps the running budget.
+        if ($this->activeRenderContext === null) {
+            $this->resetAbbreviationBudget(0);
+        }
+
+        $context = $this->activeRenderContext ?? new RenderContext();
+
+        return $this->withRenderContext($context, $callback);
+    }
+
+    /**
+     * @param \MarkupCarve\Carve\Renderer\RenderContext $context
+     * @param \Closure(): string $callback
+     */
+    protected function withRenderContext(RenderContext $context, Closure $callback): string
+    {
+        $previousContext = $this->activeRenderContext;
+        $this->activeRenderContext = $context;
+
+        try {
+            return $callback();
+        } finally {
+            $this->activeRenderContext = $previousContext;
+        }
+    }
+}
