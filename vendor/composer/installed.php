@@ -1,9 +1,9 @@
 <?php return array(
     'root' => array(
         'name' => 'markup-carve/wp-carve',
-        'pretty_version' => '0.1.0',
-        'version' => '0.1.0.0',
-        'reference' => '49bbee0dcbcec04202b3e5395240c36b6763fd6c',
+        'pretty_version' => '0.1.1',
+        'version' => '0.1.1.0',
+        'reference' => 'bf0e384a20fae71177a6390777f66fef556471fc',
         'type' => 'wordpress-plugin',
         'install_path' => __DIR__ . '/../../',
         'aliases' => array(),
@@ -47,12 +47,14 @@
             'dev_requirement' => false,
         ),
         'markup-carve/carve-php' => array(
-            'pretty_version' => '0.1.1',
-            'version' => '0.1.1.0',
-            'reference' => '5aff5550a04358dcf9e32744227e01106689f98b',
+            'pretty_version' => 'dev-main',
+            'version' => 'dev-main',
+            'reference' => '964d4a6f9d7ca57f18c67f56986325318a561e75',
             'type' => 'library',
             'install_path' => __DIR__ . '/../markup-carve/carve-php',
-            'aliases' => array(),
+            'aliases' => array(
+                0 => '9999999-dev',
+            ),
             'dev_requirement' => false,
         ),
         'markup-carve/carve-php-media-embed' => array(
@@ -65,9 +67,9 @@
             'dev_requirement' => false,
         ),
         'markup-carve/wp-carve' => array(
-            'pretty_version' => '0.1.0',
-            'version' => '0.1.0.0',
-            'reference' => '49bbee0dcbcec04202b3e5395240c36b6763fd6c',
+            'pretty_version' => '0.1.1',
+            'version' => '0.1.1.0',
+            'reference' => 'bf0e384a20fae71177a6390777f66fef556471fc',
             'type' => 'wordpress-plugin',
             'install_path' => __DIR__ . '/../../',
             'aliases' => array(),

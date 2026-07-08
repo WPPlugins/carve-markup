@@ -356,17 +356,17 @@
         },
         {
             "name": "markup-carve/carve-php",
-            "version": "0.1.1",
-            "version_normalized": "0.1.1.0",
+            "version": "dev-main",
+            "version_normalized": "dev-main",
             "source": {
                 "type": "git",
                 "url": "https://github.com/markup-carve/carve-php.git",
-                "reference": "5aff5550a04358dcf9e32744227e01106689f98b"
+                "reference": "964d4a6f9d7ca57f18c67f56986325318a561e75"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/markup-carve/carve-php/zipball/5aff5550a04358dcf9e32744227e01106689f98b",
-                "reference": "5aff5550a04358dcf9e32744227e01106689f98b",
+                "url": "https://api.github.com/repos/markup-carve/carve-php/zipball/964d4a6f9d7ca57f18c67f56986325318a561e75",
+                "reference": "964d4a6f9d7ca57f18c67f56986325318a561e75",
                 "shasum": ""
             },
             "require": {
@@ -381,7 +381,8 @@
             "suggest": {
                 "ext-intl": "Recommended for heading-ID transliteration: enables ICU romanization of non-Latin scripts (e.g. CJK, Arabic). Without it, a baked map covers Latin/Cyrillic/punctuation identically and other scripts fall back to the generated `section` id."
             },
-            "time": "2026-07-04T21:50:57+00:00",
+            "time": "2026-07-08T09:42:40+00:00",
+            "default-branch": true,
             "bin": [
                 "bin/carve"
             ],
@@ -416,7 +417,7 @@
             ],
             "support": {
                 "issues": "https://github.com/markup-carve/carve-php/issues",
-                "source": "https://github.com/markup-carve/carve-php/tree/0.1.1"
+                "source": "https://github.com/markup-carve/carve-php/tree/main"
             },
             "funding": [
                 {
