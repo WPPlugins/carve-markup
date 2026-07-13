@@ -161,17 +161,17 @@
         },
         {
             "name": "league/commonmark",
-            "version": "2.8.2",
-            "version_normalized": "2.8.2.0",
+            "version": "2.8.3",
+            "version_normalized": "2.8.3.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/thephpleague/commonmark.git",
-                "reference": "59fb075d2101740c337c7216e3f32b36c204218b"
+                "reference": "1902f60f984235023acbe03db6ad614a37b3c3e7"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/thephpleague/commonmark/zipball/59fb075d2101740c337c7216e3f32b36c204218b",
-                "reference": "59fb075d2101740c337c7216e3f32b36c204218b",
+                "url": "https://api.github.com/repos/thephpleague/commonmark/zipball/1902f60f984235023acbe03db6ad614a37b3c3e7",
+                "reference": "1902f60f984235023acbe03db6ad614a37b3c3e7",
                 "shasum": ""
             },
             "require": {
@@ -193,8 +193,8 @@
                 "github/gfm": "0.29.0",
                 "michelf/php-markdown": "^1.4 || ^2.0",
                 "nyholm/psr7": "^1.5",
-                "phpstan/phpstan": "^1.8.2",
-                "phpunit/phpunit": "^9.5.21 || ^10.5.9 || ^11.0.0",
+                "phpstan/phpstan": "^2.0.0",
+                "phpunit/phpunit": "^9.5.21 || ^10.5.9 || ^11.0.0 || ^12.0.0 || ^13.0.0",
                 "scrutinizer/ocular": "^1.8.1",
                 "symfony/finder": "^5.3 | ^6.0 | ^7.0 || ^8.0",
                 "symfony/process": "^5.4 | ^6.0 | ^7.0 || ^8.0",
@@ -205,7 +205,7 @@
             "suggest": {
                 "symfony/yaml": "v2.3+ required if using the Front Matter extension"
             },
-            "time": "2026-03-19T13:16:38+00:00",
+            "time": "2026-07-12T15:29:16+00:00",
             "type": "library",
             "extra": {
                 "branch-alias": {
@@ -355,18 +355,66 @@
             "install-path": "../league/config"
         },
         {
+            "name": "markup-carve/carve-grammars",
+            "version": "dev-main",
+            "version_normalized": "dev-main",
+            "source": {
+                "type": "git",
+                "url": "https://github.com/markup-carve/carve-grammars.git",
+                "reference": "955553212e9ffc89ac41105afbc386472f1c34cb"
+            },
+            "dist": {
+                "type": "zip",
+                "url": "https://api.github.com/repos/markup-carve/carve-grammars/zipball/955553212e9ffc89ac41105afbc386472f1c34cb",
+                "reference": "955553212e9ffc89ac41105afbc386472f1c34cb",
+                "shasum": ""
+            },
+            "require": {
+                "php": ">=8.1"
+            },
+            "time": "2026-07-12T22:10:46+00:00",
+            "default-branch": true,
+            "type": "library",
+            "installation-source": "dist",
+            "notification-url": "https://packagist.org/downloads/",
+            "license": [
+                "MIT"
+            ],
+            "authors": [
+                {
+                    "name": "Mark Scherer",
+                    "homepage": "https://www.dereuromark.de"
+                }
+            ],
+            "description": "Syntax-highlighting grammars for the Carve markup language (TextMate grammar for Torchlight / phiki, plus Prism and highlight.js definitions)",
+            "homepage": "https://github.com/markup-carve/carve-grammars",
+            "keywords": [
+                "carve",
+                "grammar",
+                "phiki",
+                "syntax-highlighting",
+                "textmate",
+                "torchlight"
+            ],
+            "support": {
+                "issues": "https://github.com/markup-carve/carve-grammars/issues",
+                "source": "https://github.com/markup-carve/carve-grammars"
+            },
+            "install-path": "../markup-carve/carve-grammars"
+        },
+        {
             "name": "markup-carve/carve-php",
             "version": "dev-main",
             "version_normalized": "dev-main",
             "source": {
                 "type": "git",
                 "url": "https://github.com/markup-carve/carve-php.git",
-                "reference": "964d4a6f9d7ca57f18c67f56986325318a561e75"
+                "reference": "88a897804ad1c88ea1f006f7e958dc01338609be"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/markup-carve/carve-php/zipball/964d4a6f9d7ca57f18c67f56986325318a561e75",
-                "reference": "964d4a6f9d7ca57f18c67f56986325318a561e75",
+                "url": "https://api.github.com/repos/markup-carve/carve-php/zipball/88a897804ad1c88ea1f006f7e958dc01338609be",
+                "reference": "88a897804ad1c88ea1f006f7e958dc01338609be",
                 "shasum": ""
             },
             "require": {
@@ -381,7 +429,7 @@
             "suggest": {
                 "ext-intl": "Recommended for heading-ID transliteration: enables ICU romanization of non-Latin scripts (e.g. CJK, Arabic). Without it, a baked map covers Latin/Cyrillic/punctuation identically and other scripts fall back to the generated `section` id."
             },
-            "time": "2026-07-08T09:42:40+00:00",
+            "time": "2026-07-13T07:44:31+00:00",
             "default-branch": true,
             "bin": [
                 "bin/carve"

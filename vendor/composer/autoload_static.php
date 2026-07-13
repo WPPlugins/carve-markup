@@ -4,7 +4,7 @@
 
 namespace Composer\Autoload;
 
-class ComposerStaticInitc124ef66dec43b3c6f7d91428472d0d5
+class ComposerStaticInitdb2d46ed2e5dc45a1b4762b2a56eadc1
 {
     public static $files = array (
         '6e3fae29631ef280660b3cdad06f25a8' => __DIR__ . '/..' . '/symfony/deprecation-contracts/function.php',
@@ -890,6 +890,7 @@ class ComposerStaticInitc124ef66dec43b3c6f7d91428472d0d5
         'Torchlight\\Engine\\TypeAliases' => __DIR__ . '/..' . '/torchlight/engine/src/TypeAliases.php',
         'UnhandledMatchError' => __DIR__ . '/..' . '/symfony/polyfill-php80/Resources/stubs/UnhandledMatchError.php',
         'ValueError' => __DIR__ . '/..' . '/symfony/polyfill-php80/Resources/stubs/ValueError.php',
+        'WpCarve\\Admin\\BulkMigrate' => __DIR__ . '/../..' . '/src/Admin/BulkMigrate.php',
         'WpCarve\\Admin\\ImportExport' => __DIR__ . '/../..' . '/src/Admin/ImportExport.php',
         'WpCarve\\Admin\\PostEditor' => __DIR__ . '/../..' . '/src/Admin/PostEditor.php',
         'WpCarve\\Admin\\PostMode' => __DIR__ . '/../..' . '/src/Admin/PostMode.php',
@@ -913,9 +914,9 @@ class ComposerStaticInitc124ef66dec43b3c6f7d91428472d0d5
     public static function getInitializer(ClassLoader $loader)
     {
         return \Closure::bind(function () use ($loader) {
-            $loader->prefixLengthsPsr4 = ComposerStaticInitc124ef66dec43b3c6f7d91428472d0d5::$prefixLengthsPsr4;
-            $loader->prefixDirsPsr4 = ComposerStaticInitc124ef66dec43b3c6f7d91428472d0d5::$prefixDirsPsr4;
-            $loader->classMap = ComposerStaticInitc124ef66dec43b3c6f7d91428472d0d5::$classMap;
+            $loader->prefixLengthsPsr4 = ComposerStaticInitdb2d46ed2e5dc45a1b4762b2a56eadc1::$prefixLengthsPsr4;
+            $loader->prefixDirsPsr4 = ComposerStaticInitdb2d46ed2e5dc45a1b4762b2a56eadc1::$prefixDirsPsr4;
+            $loader->classMap = ComposerStaticInitdb2d46ed2e5dc45a1b4762b2a56eadc1::$classMap;
 
         }, null, ClassLoader::class);
     }

@@ -122,6 +122,15 @@
 	border-radius: 4px;
 	resize: vertical;
 	box-sizing: border-box;
+	/* Write mode auto-grows via JS up to a viewport cap, then scrolls internally
+	   (the JS toggles overflow-y). This is the floor; hidden overflow is the
+	   pre-JS default and avoids a phantom scrollbar while the height catches up. */
+	min-height: 18em;
+	overflow-y: hidden;
+}
+
+.wpcarve-split .wpcarve-source {
+	overflow-y: auto;
 }
 
 .wpcarve-split {
@@ -147,6 +156,65 @@
 .wpcarve-block.is-carve-fullscreen .wpcarve-split .wpcarve-preview {
 	min-height: 78vh;
 	max-height: none;
+}
+
+/* Diagram export controls (copy / download), revealed on hover. */
+.wpcarve .mermaid,
+.wpcarve .chart,
+.wpcarve .vega-lite,
+.wpcarve .graphviz,
+.wpcarve .wavedrom,
+.wpcarve .abc {
+	position: relative;
+}
+
+.wpcarve-diagram-tools {
+	position: absolute;
+	top: 6px;
+	right: 6px;
+	z-index: 2;
+	display: flex;
+	gap: 4px;
+	opacity: 0;
+	transition: opacity 0.15s ease;
+}
+
+.wpcarve .mermaid:hover .wpcarve-diagram-tools,
+.wpcarve .chart:hover .wpcarve-diagram-tools,
+.wpcarve .vega-lite:hover .wpcarve-diagram-tools,
+.wpcarve .graphviz:hover .wpcarve-diagram-tools,
+.wpcarve .wavedrom:hover .wpcarve-diagram-tools,
+.wpcarve .abc:hover .wpcarve-diagram-tools,
+.wpcarve-diagram-tools:focus-within {
+	opacity: 1;
+}
+
+.wpcarve-diagram-btn {
+	font: inherit;
+	font-size: 11px;
+	line-height: 1.4;
+	padding: 2px 8px;
+	border: 1px solid rgba(0, 0, 0, 0.15);
+	border-radius: 4px;
+	background: rgba(255, 255, 255, 0.92);
+	color: #1e1e1e;
+	cursor: pointer;
+}
+
+.wpcarve-diagram-btn:hover {
+	border-color: rgba(0, 0, 0, 0.35);
+}
+
+@media (prefers-color-scheme: dark) {
+	.wpcarve-diagram-btn {
+		background: rgba(30, 30, 30, 0.92);
+		color: #ededed;
+		border-color: rgba(255, 255, 255, 0.22);
+	}
+
+	.wpcarve-diagram-btn:hover {
+		border-color: rgba(255, 255, 255, 0.5);
+	}
 }
 
 .wpcarve-cheat {
@@ -237,6 +305,41 @@
 	height: auto;
 }
 
+/* Inline marks: highlight (=..=), insert ({+..+}), delete ({-..-}). Soft,
+   GitHub/CriticMarkup-style chips rather than the loud browser defaults. */
+.wpcarve mark,
+.wpcarve-preview mark {
+	background: #fff8c5;
+	color: inherit;
+	padding: 0.05em 0.2em;
+	border-radius: 3px;
+}
+
+.wpcarve ins,
+.wpcarve-preview ins {
+	background: #dafbe1;
+	color: #116329;
+	text-decoration: none;
+	padding: 0.05em 0.2em;
+	border-radius: 3px;
+}
+
+.wpcarve del,
+.wpcarve-preview del {
+	background: #ffebe9;
+	color: #82071e;
+	text-decoration: line-through;
+	padding: 0.05em 0.2em;
+	border-radius: 3px;
+}
+
+/* Abbreviations: dotted underline + the help cursor to signal the tooltip. */
+.wpcarve abbr[title],
+.wpcarve-preview abbr[title] {
+	cursor: help;
+	text-decoration: underline dotted;
+}
+
 /* Carve admonitions: the 8 canonical types render as <aside class="admonition
    TYPE">. carve-php emits no title unless the author sets {title=...}, so an
    icon + type label is generated in CSS for the untitled default. */
@@ -273,6 +376,17 @@
 .wpcarve .admonition.success:not(:has(.admonition-title))::before { content: "\2705  Success"; }
 .wpcarve .admonition.example:not(:has(.admonition-title))::before { content: "\1F9EA  Example"; }
 .wpcarve .admonition.quote:not(:has(.admonition-title))::before   { content: "\275D  Quote"; }
+
+/* Explicit title: the per-type icon stays, only the auto type label is
+   replaced by the author's text. */
+.wpcarve .admonition.note    .admonition-title::before { content: "\1F4DD  "; }
+.wpcarve .admonition.tip     .admonition-title::before { content: "\1F4A1  "; }
+.wpcarve .admonition.warning .admonition-title::before { content: "\26A0\FE0F  "; }
+.wpcarve .admonition.danger  .admonition-title::before { content: "\1F6D1  "; }
+.wpcarve .admonition.info    .admonition-title::before { content: "\2139\FE0F  "; }
+.wpcarve .admonition.success .admonition-title::before { content: "\2705  "; }
+.wpcarve .admonition.example .admonition-title::before { content: "\1F9EA  "; }
+.wpcarve .admonition.quote   .admonition-title::before { content: "\275D  "; }
 
 .wpcarve .admonition-title {
 	margin: 0 0 0.4em;
@@ -328,7 +442,8 @@
 	text-decoration: none;
 }
 
-.wpcarve :is(h1, h2, h3, h4, h5, h6):hover .permalink-wrapper {
+.wpcarve :is(h1, h2, h3, h4, h5, h6):hover .permalink-wrapper,
+.wpcarve .permalink-wrapper:focus-within {
 	opacity: 0.6;
 }
 
@@ -505,6 +620,58 @@
 	margin: 1em 0;
 }
 
+/* Chart.js blocks: fixed-height responsive canvas (maintainAspectRatio is
+   off in the init), themable via the custom property. */
+.wpcarve .chart {
+	position: relative;
+	height: var(--wpcarve-chart-height, 360px);
+	margin: 1em 0;
+}
+
+/* Chart data fallback: the dataset as a collapsed plain table - readable
+   without JS, indexable, screen-reader friendly. */
+.wpcarve-chart-data {
+	margin: 0.4em 0 1em;
+	font-size: 0.85em;
+}
+
+.wpcarve-chart-data > summary {
+	cursor: pointer;
+	color: #57606a;
+}
+
+.wpcarve-chart-data table {
+	border-collapse: collapse;
+	margin-top: 0.5em;
+}
+
+.wpcarve-chart-data :is(th, td) {
+	border: 1px solid #d0d7de;
+	padding: 0.3em 0.7em;
+	text-align: right;
+}
+
+.wpcarve-chart-data th[scope="row"],
+.wpcarve-chart-data thead th {
+	text-align: left;
+	background: #f6f8fa;
+}
+
+@media (prefers-color-scheme: dark) {
+	.wpcarve-chart-data > summary {
+		color: #8b949e;
+	}
+
+	.wpcarve-chart-data :is(th, td) {
+		border-color: #30363d;
+	}
+
+	.wpcarve-chart-data th[scope="row"],
+	.wpcarve-chart-data thead th {
+		background: #161b22;
+	}
+}
+
 /* Mermaid: no code styling; hide the raw source until the SVG is drawn. */
 .wpcarve pre.mermaid {
 	background: none;
@@ -517,9 +684,16 @@
 	color: transparent;
 }
 
-/* Code-block copy button. */
-.wpcarve pre {
+/* Code-block wrapper: code-blocks.js wraps each pre so the copy button,
+   language pill and title bar anchor on a non-scrolling parent (the pre is
+   the horizontal scroll container - absolute children would scroll away). */
+.wpcarve-codewrap {
 	position: relative;
+	margin: 1em 0;
+}
+
+.wpcarve-codewrap pre:not(.mermaid) {
+	margin: 0;
 }
 
 .wpcarve-copy {
@@ -542,7 +716,9 @@
 	transition: opacity 0.15s ease, color 0.15s ease, background-color 0.15s ease;
 }
 
-.wpcarve pre:hover .wpcarve-copy {
+.wpcarve pre:hover .wpcarve-copy,
+.wpcarve-codewrap:hover .wpcarve-copy,
+.wpcarve-copy:focus-visible {
 	opacity: 1;
 }
 
@@ -561,6 +737,11 @@
 	padding-top: 2.75em;
 }
 
+.wpcarve .wpcarve-codewrap[data-title] pre[data-title] {
+	padding-top: 2.75em;
+}
+
+.wpcarve .wpcarve-codewrap[data-title]::before,
 .wpcarve pre[data-title]::before {
 	content: attr(data-title);
 	position: absolute;
@@ -577,6 +758,7 @@
 }
 
 /* Language pill (top-right; sits inside the title bar when one is present). */
+.wpcarve .wpcarve-codewrap[data-lang]::after,
 .wpcarve pre[data-lang]::after {
 	content: attr(data-lang);
 	position: absolute;
@@ -599,6 +781,16 @@
 
 /* On hover the copy icon takes the corner, so fade the language pill out. */
 .wpcarve pre[data-lang]:hover::after {
+	opacity: 0;
+}
+
+/* Wrapped blocks: the wrapper renders the chrome, the pre's own copies off. */
+.wpcarve .wpcarve-codewrap pre[data-title]::before,
+.wpcarve .wpcarve-codewrap pre[data-lang]::after {
+	content: none;
+}
+
+.wpcarve .wpcarve-codewrap[data-lang]:hover::after {
 	opacity: 0;
 }
 
@@ -814,6 +1006,86 @@
 	display: block;
 }
 
+/* Visual-editor tab set. carve-grammars' CarveTabSet NodeView renders a tab
+   bar (buttons, one per tab) over the editable panels, tracking the active tab
+   in a `data-active` index. This is editor-only: the published front end uses
+   the pure-CSS `.tabs`/`.tabs-radio` structure above. Covers up to 12 tabs. */
+.carve-tabset {
+	margin: 1em 0;
+	border: 1px solid #d0d7de;
+	border-radius: 6px;
+	overflow: hidden;
+}
+
+.carve-tabset-bar {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0;
+	background: #f6f8fa;
+	border-bottom: 1px solid #d0d7de;
+}
+
+.carve-tabset-tab {
+	padding: 0.4em 0.9em;
+	font: inherit;
+	font-size: 0.85em;
+	color: #57606a;
+	background: transparent;
+	border: none;
+	border-bottom: 2px solid transparent;
+	cursor: pointer;
+}
+
+.carve-tabset-tab:hover {
+	color: #24292f;
+	background: #eef1f4;
+}
+
+.carve-tabset-panels {
+	padding: 0 1em;
+}
+
+.carve-tabset-panels > * {
+	display: none;
+}
+
+.carve-tabset-panels > :first-child {
+	margin-top: 0.8em;
+}
+
+.carve-tabset[data-active="0"] > .carve-tabset-panels > :nth-child(1),
+.carve-tabset[data-active="1"] > .carve-tabset-panels > :nth-child(2),
+.carve-tabset[data-active="2"] > .carve-tabset-panels > :nth-child(3),
+.carve-tabset[data-active="3"] > .carve-tabset-panels > :nth-child(4),
+.carve-tabset[data-active="4"] > .carve-tabset-panels > :nth-child(5),
+.carve-tabset[data-active="5"] > .carve-tabset-panels > :nth-child(6),
+.carve-tabset[data-active="6"] > .carve-tabset-panels > :nth-child(7),
+.carve-tabset[data-active="7"] > .carve-tabset-panels > :nth-child(8),
+.carve-tabset[data-active="8"] > .carve-tabset-panels > :nth-child(9),
+.carve-tabset[data-active="9"] > .carve-tabset-panels > :nth-child(10),
+.carve-tabset[data-active="10"] > .carve-tabset-panels > :nth-child(11),
+.carve-tabset[data-active="11"] > .carve-tabset-panels > :nth-child(12) {
+	display: block;
+}
+
+.carve-tabset[data-active="0"] > .carve-tabset-bar > :nth-child(1),
+.carve-tabset[data-active="1"] > .carve-tabset-bar > :nth-child(2),
+.carve-tabset[data-active="2"] > .carve-tabset-bar > :nth-child(3),
+.carve-tabset[data-active="3"] > .carve-tabset-bar > :nth-child(4),
+.carve-tabset[data-active="4"] > .carve-tabset-bar > :nth-child(5),
+.carve-tabset[data-active="5"] > .carve-tabset-bar > :nth-child(6),
+.carve-tabset[data-active="6"] > .carve-tabset-bar > :nth-child(7),
+.carve-tabset[data-active="7"] > .carve-tabset-bar > :nth-child(8),
+.carve-tabset[data-active="8"] > .carve-tabset-bar > :nth-child(9),
+.carve-tabset[data-active="9"] > .carve-tabset-bar > :nth-child(10),
+.carve-tabset[data-active="10"] > .carve-tabset-bar > :nth-child(11),
+.carve-tabset[data-active="11"] > .carve-tabset-bar > :nth-child(12) {
+	color: #24292f;
+	background: #fff;
+	border-bottom-color: #fd8c73;
+	font-weight: 600;
+}
+
 /* Disclosures: ::: details and ::: spoiler both render as <details>. Give them
    a consistent box; the browser handles open/close natively. */
 .wpcarve details.spoiler,
@@ -860,6 +1132,120 @@
 
 .wpcarve-comment-toolbar button:hover {
 	background: #f3f4f6;
+}
+
+/* Write / Preview tabs above the comment field (parity with wp-djot). */
+.wpcarve-comment-tabs {
+	display: flex;
+	gap: 0;
+	background: #f6f8fa;
+	border: 1px solid #d0d7de;
+	border-bottom: 1px solid #d0d7de;
+	border-radius: 6px 6px 0 0;
+}
+
+/* With tabs above, the toolbar joins them as one connected header row. */
+.wpcarve-comment-tabs + .wpcarve-comment-toolbar {
+	padding: 6px 8px;
+	background: #f6f8fa;
+	border: 1px solid #d0d7de;
+	border-top: none;
+	border-radius: 0 0 6px 6px;
+}
+
+.wpcarve-tab {
+	padding: 0.5em 1.1em;
+	font: inherit;
+	font-size: 0.9em;
+	font-weight: 500;
+	color: #57606a;
+	background: transparent;
+	border: none;
+	border-bottom: 2px solid transparent;
+	border-radius: 6px 6px 0 0;
+	cursor: pointer;
+	transition: color 0.15s, border-color 0.15s, background-color 0.15s;
+}
+
+.wpcarve-tab:hover,
+.wpcarve-tab:focus-visible {
+	color: #24292f;
+	background: rgba(0, 0, 0, 0.05);
+}
+
+.wpcarve-tab.is-active {
+	color: #24292f;
+	border-bottom-color: #fd8c73;
+	font-weight: 600;
+}
+
+/* Comment preview pane (Preview tab). */
+.wpcarve-comment-preview {
+	min-height: 10em;
+	margin-bottom: 0.5em;
+	padding: 12px 14px;
+	border: 1px solid #d0d7de;
+	border-radius: 0 0 6px 6px;
+	background: #fff;
+}
+
+.wpcarve-comment-preview > :first-child {
+	margin-top: 0;
+}
+
+.wpcarve-comment-preview > :last-child {
+	margin-bottom: 0;
+}
+
+.wpcarve-preview-empty,
+.wpcarve-preview-loading,
+.wpcarve-preview-error {
+	color: #57606a;
+	font-style: italic;
+}
+
+@media (prefers-color-scheme: dark) {
+	.wpcarve-comment-tabs,
+	.wpcarve-comment-tabs + .wpcarve-comment-toolbar {
+		background: #161b22;
+		border-color: #30363d;
+	}
+
+	.wpcarve-comment-toolbar button {
+		color: #c9d1d9;
+		background: #21262d;
+		border-color: #30363d;
+	}
+
+	.wpcarve-comment-toolbar button:hover {
+		background: #30363d;
+	}
+
+	.wpcarve-tab {
+		color: #8b949e;
+	}
+
+	.wpcarve-tab:hover,
+	.wpcarve-tab:focus-visible {
+		color: #c9d1d9;
+		background: rgba(255, 255, 255, 0.05);
+	}
+
+	.wpcarve-tab.is-active {
+		color: #c9d1d9;
+	}
+
+	.wpcarve-comment-preview {
+		background: #0d1117;
+		border-color: #30363d;
+		color: #c9d1d9;
+	}
+
+	.wpcarve-preview-empty,
+	.wpcarve-preview-loading,
+	.wpcarve-preview-error {
+		color: #8b949e;
+	}
 }
 
 .permalink.is-copied {

@@ -777,6 +777,7 @@ return array(
     'Torchlight\\Engine\\TypeAliases' => $vendorDir . '/torchlight/engine/src/TypeAliases.php',
     'UnhandledMatchError' => $vendorDir . '/symfony/polyfill-php80/Resources/stubs/UnhandledMatchError.php',
     'ValueError' => $vendorDir . '/symfony/polyfill-php80/Resources/stubs/ValueError.php',
+    'WpCarve\\Admin\\BulkMigrate' => $baseDir . '/src/Admin/BulkMigrate.php',
     'WpCarve\\Admin\\ImportExport' => $baseDir . '/src/Admin/ImportExport.php',
     'WpCarve\\Admin\\PostEditor' => $baseDir . '/src/Admin/PostEditor.php',
     'WpCarve\\Admin\\PostMode' => $baseDir . '/src/Admin/PostMode.php',

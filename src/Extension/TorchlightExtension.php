@@ -12,6 +12,7 @@ use MarkupCarve\Carve\CarveConverter;
 use MarkupCarve\Carve\Event\RenderEvent;
 use MarkupCarve\Carve\Extension\ExtensionInterface;
 use MarkupCarve\Carve\Node\Block\CodeBlock;
+use Phiki\Theme\Theme;
 use Throwable;
 use Torchlight\Engine\Engine;
 use Torchlight\Engine\Options;
@@ -28,12 +29,28 @@ class TorchlightExtension implements ExtensionInterface
 {
     private ?Engine $engine = null;
 
+    /**
+     * Cache of base-theme-name => resolved theme name to render with (either a
+     * registered carve-tuned variant, or the base name when tuning is skipped).
+     *
+     * @var array<string, string>
+     */
+    private array $carveThemes = [];
+
     public function __construct(
         private string $theme = 'github-light',
         private bool $showLineNumbers = false,
     ) {
         if (class_exists(Engine::class)) {
             $this->engine = new Engine();
+            // Register the Carve TextMate grammar so ```carve fences highlight
+            // instead of falling back to plaintext. Ships in the
+            // markup-carve/carve-grammars Composer package (parity with how
+            // wp-djot registers php-collective/djot-grammars).
+            $grammarPath = dirname(__DIR__, 2) . '/vendor/markup-carve/carve-grammars/textmate/carve.tmLanguage.json';
+            if (file_exists($grammarPath)) {
+                $this->engine->getEnvironment()->grammars->register('carve', $grammarPath);
+            }
         }
     }
 
@@ -63,15 +80,92 @@ class TorchlightExtension implements ExtensionInterface
             $theme = isset($attrs['theme']) && is_string($attrs['theme']) && $attrs['theme'] !== ''
                 ? $attrs['theme']
                 : $this->theme;
+            // For carve fences, use a carve-tuned variant of the theme so the
+            // inline-markup scopes (bold/italic/highlight/...) render distinctly.
+            if ($language === 'carve') {
+                $theme = $this->carveTheme($theme);
+            }
 
             try {
                 $this->engine->setTorchlightOptions(Options::default()->mergeWith($overrides));
                 $html = $this->engine->codeToHtml($code, $language, $theme);
+                // The engine glues the class attribute onto the preceding quoted
+                // style value on highlight/diff/focus lines (`style="..."class='...'`).
+                // wp_kses drops such mangled attribute runs entirely, so the line
+                // loses its `line line-highlight` classes on render. Re-insert the
+                // missing space; code content itself is entity-escaped, so the
+                // quote-followed-by-class pattern only occurs at this junction.
+                $html = preg_replace('/(["\'])class=/', '$1 class=', $html) ?? $html;
                 $event->setHtml($this->reapplyPreAttributes($html, $block));
             } catch (Throwable) {
                 // Unknown grammar / theme: leave carve-php's plain output in place.
             }
         });
+    }
+
+    /**
+     * Resolve (and lazily register) a carve-tuned variant of a base theme.
+     *
+     * phiki matches theme rules by exact scope, so a base theme's generic
+     * `markup.bold` rule never reaches carve's `markup.bold.carve` tokens - the
+     * inline-markup constructs render with no distinct style. This overlays
+     * exact-scope rules for the carve markup scopes onto the base theme so a
+     * ```carve fence shows strong/emphasis/highlight/etc the way the rendered
+     * output does. Degrades to the base theme name if it cannot be loaded/parsed.
+     */
+    private function carveTheme(string $base): string
+    {
+        if (isset($this->carveThemes[$base])) {
+            return $this->carveThemes[$base];
+        }
+
+        $fallback = $this->carveThemes[$base] = $base;
+        if ($this->engine === null || !class_exists(Theme::class)) {
+            return $fallback;
+        }
+
+        $path = dirname(__DIR__, 2) . '/vendor/torchlight/engine/resources/themes/normalized/' . $base . '.json';
+        if (!is_file($path)) {
+            return $fallback;
+        }
+        $data = json_decode((string)file_get_contents($path), true);
+        if (!is_array($data)) {
+            return $fallback;
+        }
+
+        // Give each inline-markup scope a distinct foreground so it stands out
+        // in the fence. Torchlight/phiki emits `color` reliably but drops
+        // `fontStyle`, so bold/italic/etc are distinguished by hue (plus a
+        // background for highlight, mirroring <mark>), not by weight/slant.
+        $overlay = [
+            ['scope' => ['markup.bold.carve', 'punctuation.definition.bold.carve'], 'settings' => ['foreground' => '#953800']],
+            ['scope' => ['markup.italic.carve', 'punctuation.definition.italic.carve'], 'settings' => ['foreground' => '#0550ae']],
+            ['scope' => ['markup.underline.carve', 'punctuation.definition.underline.carve'], 'settings' => ['foreground' => '#0a6c74']],
+            ['scope' => ['markup.strikethrough.carve', 'punctuation.definition.strike.carve'], 'settings' => ['foreground' => '#6a737d']],
+            ['scope' => ['markup.highlight.carve', 'punctuation.definition.highlight.carve'], 'settings' => ['foreground' => '#9a6700', 'background' => '#fff8c5']],
+            ['scope' => ['markup.superscript.carve', 'markup.subscript.carve'], 'settings' => ['foreground' => '#6f42c1']],
+            // Inline code chip + links, so they read as distinctly as the marks.
+            ['scope' => ['markup.raw.inline.carve', 'punctuation.definition.raw.carve'], 'settings' => ['foreground' => '#0a3069', 'background' => '#eff1f3']],
+            ['scope' => ['string.other.link.title.carve', 'markup.underline.link.carve', 'punctuation.definition.link.carve'], 'settings' => ['foreground' => '#0969da']],
+            // List / task markers (green).
+            ['scope' => ['punctuation.definition.list.unnumbered.carve', 'punctuation.definition.list.numbered.carve', 'punctuation.definition.list.carve', 'punctuation.definition.checkbox.carve', 'constant.language.checkbox.carve'], 'settings' => ['foreground' => '#116329']],
+            // Continuation marker (+), lone or with text, in bright blue.
+            ['scope' => ['punctuation.definition.list.continuation.carve', 'keyword.operator.table.continuation.carve'], 'settings' => ['foreground' => '#0969da']],
+            // Tables: pipes in muted gray, structural operators (header |=,
+            // alignment, rowspan ^, colspan <) in a keyword red.
+            ['scope' => ['punctuation.separator.table.carve'], 'settings' => ['foreground' => '#6a737d']],
+            ['scope' => ['keyword.operator.table.header.carve', 'keyword.operator.table.alignment.carve', 'keyword.operator.table.rowspan.carve', 'keyword.operator.table.colspan.carve'], 'settings' => ['foreground' => '#cf222e']],
+        ];
+        $data['tokenColors'] = array_merge($data['tokenColors'] ?? [], $overlay);
+        $name = $base . '-carve';
+
+        try {
+            $this->engine->getEnvironment()->themes->register($name, Theme::parse($data));
+        } catch (Throwable) {
+            return $fallback;
+        }
+
+        return $this->carveThemes[$base] = $name;
     }
 
     private function reapplyPreAttributes(string $html, CodeBlock $block): string

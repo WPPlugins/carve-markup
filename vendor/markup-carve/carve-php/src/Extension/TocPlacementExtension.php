@@ -158,7 +158,10 @@ class TocPlacementExtension implements ExtensionInterface, BeforeRenderExtension
             }
             $entries[] = [
                 'level' => $level,
-                'text' => $this->stripBidi($tracker->getPlainText($heading)),
+                // getPlainText excludes the presentational section-number span
+                // but keeps the space before the title; trim to the bare title
+                // (matches carve-js / carve-rs).
+                'text' => trim($this->stripBidi($tracker->getPlainText($heading))),
                 'id' => $tracker->getIdForHeading($heading),
             ];
         }
@@ -180,7 +183,11 @@ class TocPlacementExtension implements ExtensionInterface, BeforeRenderExtension
         // Preserve any authored content inside the placeholder before the nav.
         $body = rtrim($childrenHtml, "\n");
 
-        return ($body !== '' ? $body . "\n" : '') . $nav;
+        // Trailing newline after </nav> so the injected block carries its own
+        // separator like every native block (a plain div ends "</aside>\n").
+        // Without it a following block abuts as "</nav><section>", diverging
+        // from carve-js / carve-rs which emit "</nav>\n<section>".
+        return ($body !== '' ? $body . "\n" : '') . $nav . "\n";
     }
 
     /**

@@ -719,6 +719,10 @@ class BlockParser
         // quoted code content as a real definition.
         $fenceChar = null;
         $fenceLen = 0;
+        // Footnote bodies are parsed AFTER the scan registers every label, so a
+        // forward reference inside a body resolves (`[^1]: a[^2]` before
+        // `[^2]: b`). label -> raw content lines.
+        $deferredBodies = [];
 
         while ($i < $count) {
             $line = $lines[$i];
@@ -804,9 +808,8 @@ class BlockParser
                         || $this->footnoteContainerPrefix($lines[$i - 1])['kind'] !== 'none'
                         || preg_match('/^[ \t]*>/', $lines[$i - 1]) === 1;
                     if ($opensBlock && trim($content) !== '' && !isset($this->footnotes[$label])) {
-                        $footnote = new Footnote($label);
-                        $this->parseBlocks($footnote, [$content], 0);
-                        $this->footnotes[$label] = $footnote;
+                        $this->footnotes[$label] = new Footnote($label);
+                        $deferredBodies[$label] = [$content];
                     }
 
                     $i++;
@@ -855,15 +858,20 @@ class BlockParser
                 // later top-level def never overwrites an earlier one, whether
                 // that earlier one was top-level or container-nested.
                 if (!isset($this->footnotes[$label])) {
-                    $footnote = new Footnote($label);
+                    $this->footnotes[$label] = new Footnote($label);
                     if ($contentLines) {
-                        $this->parseBlocks($footnote, $contentLines, 0);
+                        $deferredBodies[$label] = $contentLines;
                     }
-                    $this->footnotes[$label] = $footnote;
                 }
             }
 
             $i++;
+        }
+
+        // Every footnote label is now registered; parse the bodies so a forward
+        // reference to a later-defined footnote inside a body resolves.
+        foreach ($deferredBodies as $label => $bodyLines) {
+            $this->parseBlocks($this->footnotes[$label], $bodyLines, 0);
         }
     }
 
@@ -1125,7 +1133,7 @@ class BlockParser
      * when the line is not a block-attribute line. Mirrors the recognition
      * rules of tryParseBlockAttributes() exactly: `{...}` with the first
      * content character in [.#a-zA-Z] (excludes braced inline markers like
-     * `{=x=}` and `{%...%}` comments); a multi-line block needs indented
+     * `{=x=}`); a multi-line block needs indented
      * continuation lines and a closing `}`.
      *
      * @param array<string> $lines
@@ -1392,7 +1400,6 @@ class BlockParser
         if ($singleLineAttrStr !== null) {
             $attrStr = $singleLineAttrStr;
             // Exclude _ * = + - ~ ^ which are braced inline markers (not block attributes)
-            // Exclude % which starts comments (handled by tryParseComment)
             if (!preg_match('/^[.#a-zA-Z]/', $attrStr) || str_starts_with($attrStr, '%')) {
                 return null;
             }
@@ -1440,7 +1447,6 @@ class BlockParser
                 $attrStr = trim($attrContent);
 
                 // Exclude _ * = + - ~ ^ which are braced inline markers (not block attributes)
-                // Exclude % which starts comments (handled by tryParseComment)
                 if (!preg_match('/^[.#a-zA-Z]/', $attrStr) || str_starts_with($attrStr, '%')) {
                     return null;
                 }
@@ -1601,7 +1607,7 @@ class BlockParser
     }
 
     /**
-     * Try to parse a comment block {% ... %}
+     * Try to parse a `%%` line comment.
      *
      * @param \MarkupCarve\Carve\Node\Node $parent
      * @param array<string> $lines
@@ -1619,69 +1625,13 @@ class BlockParser
             return 1;
         }
 
-        // Use FencedBlockParser to check for comment opener
-        if (!$this->fencedBlockParser->isCommentOpener($line)) {
-            return null;
-        }
-
-        $content = '';
-        $i = $start;
-        $count = count($lines);
-        $inComment = false;
-        $closed = false;
-
-        while ($i < $count) {
-            $currentLine = $lines[$i];
-
-            if (!$inComment) {
-                // Look for opening {%
-                $openPos = strpos($currentLine, '{%');
-                if ($openPos !== false) {
-                    $inComment = true;
-                    $afterOpen = substr($currentLine, $openPos + 2);
-                    // Check if closing is on same line
-                    $closePos = strpos($afterOpen, '%}');
-                    if ($closePos !== false) {
-                        $content .= substr($afterOpen, 0, $closePos);
-                        $i++;
-                        $closed = true;
-
-                        break;
-                    }
-                    $content .= $afterOpen . "\n";
-                }
-            } else {
-                // Look for closing %}
-                $closePos = strpos($currentLine, '%}');
-                if ($closePos !== false) {
-                    $content .= substr($currentLine, 0, $closePos);
-                    $i++;
-                    $closed = true;
-
-                    break;
-                }
-                $content .= $currentLine . "\n";
-            }
-
-            $i++;
-        }
-
-        if (!$closed) {
-            $this->addWarning('Unclosed comment', $start, 1, true);
-        }
-
-        // Comments are stored but not rendered
-        $comment = new Comment(trim($content));
-        $parent->appendChild($comment);
-
-        return $i - $start;
+        return null;
     }
 
     /**
      * Try to parse a fenced comment block %%% ... %%%
      *
-     * This is an extension that allows multi-line comments with blank lines,
-     * which the standard {% %} syntax cannot handle.
+     * This allows multi-line comments with blank lines.
      *
      * @param \MarkupCarve\Carve\Node\Node $parent
      * @param array<string> $lines
@@ -1853,9 +1803,13 @@ class BlockParser
         // only attribute source; they apply to the div in source order.
         if ($className !== '') {
             $div->addClass($className);
+            $div->setTyped(true);
         }
         if ($title !== null) {
-            $div->setAttribute('title', $title);
+            $div->setHeader($title);
+            $headerContainer = new Paragraph();
+            $this->inlineParser->parse($headerContainer, $title, $this->lineOffset + $start);
+            $div->setHeaderNodes($headerContainer->getChildren());
         }
         foreach ($this->pendingAttributes as $name => $value) {
             if ($name === 'class') {
@@ -2237,7 +2191,7 @@ class BlockParser
                 // line then forms its own paragraph (it is not itself a
                 // heading).
                 break;
-            } elseif (preg_match('/^\^ /', $nextLine) || preg_match('/^%{3,}/', $nextLine)) {
+            } elseif (preg_match('/^\^ +.*\S/', $nextLine) || preg_match('/^%{3,}/', $nextLine)) {
                 // A caption (`^ `) or a fenced comment (`%%%`) ends the heading.
                 break;
             } elseif (
@@ -3531,8 +3485,13 @@ class BlockParser
     {
         $header = false;
         $rest = $raw;
-        // `==x==` is a highlight cell, so `=` must not be followed by `=`.
-        if (isset($rest[0]) && $rest[0] === '=' && ($rest[1] ?? '') !== '=') {
+        // A leading `=` glued to the pipe marks a header cell and is stripped;
+        // the remaining content is parsed inline. This holds even when the next
+        // char is also `=` (`|==|` -> <th>=</th>, `|==x==|` -> header cell whose
+        // content `=x==` renders <mark>x</mark>=), matching carve-js / carve-rs.
+        // A SPACED `| ==x== |` is not a header cell: the leading space means
+        // index 0 is not `=`, so it is left untouched here.
+        if (isset($rest[0]) && $rest[0] === '=') {
             $header = true;
             $rest = substr($rest, 1);
         }
@@ -3580,6 +3539,11 @@ class BlockParser
         // keyed by column position; propagates to the column's body cells.
         $columnAligns = [];
         $headerFound = false;
+        // Whether the most recently added data row's own line was shaped like
+        // a separator ( |:-:| ): such a row must not be promoted to a header
+        // by a following separator - carve-js / carve-rs treat both lines as
+        // ordinary data rows.
+        $lastRowSeparatorShaped = false;
         // Per-column "open" origin cell, carried down across rows so a `^`
         // marker extends it in O(1) instead of rescanning all prior rows.
         $columnOrigin = [];
@@ -3605,6 +3569,7 @@ class BlockParser
                 $this->tableParser->isSeparatorRow($lineWithoutRowAttrs)
                 && count($table->getChildren()) === 1
                 && !$headerFound
+                && !$lastRowSeparatorShaped
             ) {
                 $alignments = $this->tableParser->parseTableAlignments($lineWithoutRowAttrs);
                 $headerFound = true;
@@ -3665,6 +3630,7 @@ class BlockParser
             }
 
             // Extract row attributes (|...|{.class})
+            $lastRowSeparatorShaped = $this->tableParser->isSeparatorRow($lineWithoutRowAttrs);
             $rowAttributes = $this->tableParser->extractRowAttributes($currentLine);
 
             // Parse cells with their attributes
@@ -4161,7 +4127,7 @@ class BlockParser
     {
         $line = $lines[$i];
 
-        if (($line[0] ?? '') === '^' && ($line[1] ?? '') === ' ') {
+        if (preg_match('/^\^ +.*\S/', $line)) {
             return $this->isCaptionableParagraphContent($content, $sourceLine);
         }
 
@@ -4217,7 +4183,13 @@ class BlockParser
             return false;
         }
 
-        return preg_match('/^[.#a-zA-Z]/', $attrStr) === 1 && !str_starts_with($attrStr, '%');
+        // The payload must be a FULLY valid attribute block (§14), not just
+        // start with an attribute char: an invalid one like `{# id}` (a
+        // space-broken id) is NOT a block-attribute line, so it continues the
+        // paragraph as text rather than splitting it. Matches carve-js / carve-rs.
+        return preg_match('/^[.#a-zA-Z]/', $attrStr) === 1
+            && !str_starts_with($attrStr, '%')
+            && $this->inlineParser->isValidAttrPayload($attrStr);
     }
 
     /**
@@ -4302,7 +4274,10 @@ class BlockParser
         $line = $lines[$start];
 
         // Caption syntax: `^ caption text` (caret followed by space)
-        if (!preg_match('/^\^ (.*)$/', $line, $matches)) {
+        // Mirror tryParseHeading: `^` + one-or-more spaces (a space, not a tab) +
+        // content with at least one non-space char. `^ ` alone (or `^\t…`) is
+        // not a caption, exactly as `# ` / `#\t…` is not a heading.
+        if (!preg_match('/^\^ +(.*\S.*)$/', $line, $matches)) {
             return null;
         }
 
@@ -4541,7 +4516,7 @@ class BlockParser
 
         // Caption `^ text` can always interrupt paragraphs (special case for figure captions)
         // Quick first-char check before regex
-        if ($line[0] === '^' && isset($line[1]) && $line[1] === ' ') {
+        if (preg_match('/^\^ +.*\S/', $line)) {
             return true;
         }
 

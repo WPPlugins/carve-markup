@@ -1,10 +1,10 @@
 === Carve Markup ===
 Contributors: markmarkmark
 Tags: carve, markup, markdown, djot, editor
-Requires at least: 6.0
+Requires at least: 6.3
 Tested up to: 7.0
 Requires PHP: 8.2
-Stable tag: 0.1.1
+Stable tag: 0.1.2
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
@@ -12,7 +12,7 @@ Write posts, pages and comments in Carve markup: a visual editor, live preview, 
 
 == Description ==
 
-Carve is a post-Djot, post-Markdown markup language. This plugin renders Carve to HTML in WordPress, powered by the markup-carve/carve-php engine.
+Carve is a post-Markdown markup language. This plugin renders Carve to HTML in WordPress, powered by the markup-carve/carve-php engine.
 
 Features: per-post "Render as Carve" mode, a [carve] shortcode, a Gutenberg block with a visual (WYSIWYG) editor, comment support, content profiles, table of contents, heading permalinks, smart quotes, Mermaid, and WP-CLI migration.
 
@@ -20,7 +20,7 @@ Beyond a typical markup plugin:
 
 * Visual editor with Write / Split / Visual / Preview tabs. Edit visually or in source; every change round-trips to canonical Carve, and you are only warned when visual editing would change the rendered output.
 * Instant in-browser preview using the Carve JS engine (no server round-trip).
-* Paste or import Markdown, Djot, BBCode or HTML and convert to Carve in place; export any post as a .carve file.
+* Paste or import Markdown, Djot, BBCode or HTML and convert to Carve in place; export any post as a .crv file.
 * Map typed frontmatter (yaml/json/toml) to excerpt, SEO and post meta.
 * Cache rendered HTML at save time; render via REST for headless WordPress.
 
@@ -40,6 +40,17 @@ Installing from source (GitHub) instead? Run `composer install --no-dev`, option
 
 == Changelog ==
 
+= 0.1.2 =
+* New: bulk migration screen (Tools -> Carve Migrate) converts existing posts to Carve without WP-CLI; the list is a dry-run preview.
+* New: opt-in diagram export - hover a rendered diagram to Copy SVG or Download it (SVG, or PNG for Chart.js/Vega-Lite). Enable under Settings -> Code & diagrams.
+* Security: the public comment-preview endpoint is now gated and per-IP rate-limited; the paste-ingest endpoint rejects oversized input.
+* Fixed: changing a rendering setting (table of contents, smart quotes, theme, diagram toggles) now refreshes cached posts instead of serving stale HTML.
+* Fixed: [carve] shortcode fence titles such as ::: tab "Overview" keep their quotes and parse correctly.
+* Fixed: admonitions with a custom title keep their per-type icon.
+* Fixed: the Write-mode source field no longer grows past the viewport, keeping the mode tabs reachable.
+* Changed: the front-end stylesheet loads only on pages that actually render Carve.
+* Changed: minimum WordPress raised to 6.3 (blocks use Block API v3).
+
 = 0.1.1 =
 * Fixed content tabs and code groups: added the missing tab styles and preserved the radio group name through sanitization, so panels switch correctly.
 * Inline code now has a background and images are constrained to their container width.
@@ -49,5 +60,5 @@ Installing from source (GitHub) instead? Run `composer install --no-dev`, option
 = 0.1.0 =
 * Initial release: render Carve in posts, pages and comments; [carve] shortcode and carve/markup + carve/slides blocks.
 * Visual (WYSIWYG) editor with Write / Split / Visual / Preview tabs, a unified toolbar, an in-block code-language picker and keyboard shortcuts.
-* Import Markdown / Djot / BBCode / HTML and export posts as .carve.
+* Import Markdown / Djot / BBCode / HTML and export posts as .crv.
 * Live in-browser preview, frontmatter-to-meta, content profiles, table of contents, heading permalinks, smart quotes, diagram renderers, media embeds, bundled syntax highlighting, render caching and a REST endpoint.

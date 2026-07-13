@@ -493,7 +493,12 @@ class AnsiRenderer implements RendererInterface
     protected function renderParagraph(Paragraph $node): string
     {
         $content = $this->renderChildren($node);
-        $prefix = $this->getBlockQuotePrefix();
+        // A paragraph whose only content is a single image renders as a bare
+        // block-level image, so - like a heading or code block - it does NOT
+        // take the blockquote `│` prefix (matching carve-js / carve-rs).
+        $children = $node->getChildren();
+        $isBlockImage = count($children) === 1 && $children[0] instanceof Image;
+        $prefix = $isBlockImage ? '' : $this->getBlockQuotePrefix();
 
         if ($prefix !== '') {
             $content = $this->prefixLines($content, $prefix);
@@ -668,11 +673,10 @@ class AnsiRenderer implements RendererInterface
     {
         $body = $this->renderChildren($node);
         $prefix = '';
-        // An admonition's quoted title is stored as the `title` attribute
-        // (PART 9 §12); preserve it as a leading bold line instead of dropping.
-        $title = $node->getAttribute('title');
-        if (is_string($title) && $title !== '') {
-            $prefix .= $this->style($this->stripControls($title), self::BOLD) . "\n\n";
+        // Preserve an admonition's quoted opener header as a leading bold line.
+        $title = $node->getHeader();
+        if (is_string($title)) {
+            $prefix .= $this->style($this->renderTitleInlineNodes($node->getHeaderNodes()), self::BOLD) . "\n\n";
         }
         // PROPOSAL (graceful degradation): a grouping `[label]` (grammar PART 9
         // §12) is normally consumed by a group extension (e.g. tabs). When no
@@ -684,6 +688,28 @@ class AnsiRenderer implements RendererInterface
         }
 
         return $prefix . $body;
+    }
+
+    /**
+     * @param array<\MarkupCarve\Carve\Node\Node> $nodes
+     */
+    protected function renderTitleInlineNodes(array $nodes): string
+    {
+        $output = '';
+        foreach ($nodes as $node) {
+            $output .= $this->renderTitleInlineNode($node);
+        }
+
+        return $output;
+    }
+
+    protected function renderTitleInlineNode(Node $node): string
+    {
+        if ($node instanceof Strong) {
+            return $this->renderTitleInlineNodes($node->getChildren());
+        }
+
+        return $this->renderNode($node);
     }
 
     protected function renderTable(Table $node): string
@@ -702,20 +728,24 @@ class AnsiRenderer implements RendererInterface
 
         foreach ($layout['rows'] as $row) {
             $cells = [];
+            $lastGenuine = -1;
             foreach ($row['cells'] as $colIndex => $cell) {
-                $content = is_array($cell) && isset($cell['content']) && is_string($cell['content'])
-                    ? $cell['content']
-                    : '';
+                $isGenuine = is_array($cell) && isset($cell['content']) && is_string($cell['content']);
+                $content = $isGenuine ? $cell['content'] : '';
                 $width = StringUtil::visibleWidth($content);
                 $colWidths[$colIndex] = max($colWidths[$colIndex] ?? 0, $width);
                 $cells[] = [
                     'content' => $content,
                     'isHeader' => $row['isHeader'],
                 ];
+                if ($isGenuine) {
+                    $lastGenuine = $colIndex;
+                }
             }
-            while ($cells !== [] && end($cells)['content'] === '') {
-                array_pop($cells);
-            }
+            // Drop only SYNTHETIC trailing padding (columns a short/rowspan row
+            // lacks), but KEEP a genuine trailing empty cell so the box stays
+            // well-formed (`| x || ` -> `│ x │   │`). Matches carve-rs.
+            $cells = array_slice($cells, 0, $lastGenuine + 1);
             $rows[] = $cells;
         }
 
@@ -986,14 +1016,24 @@ class AnsiRenderer implements RendererInterface
 
     protected function renderFigure(Figure $node): string
     {
-        $output = '';
+        $target = null;
+        foreach ($node->getChildren() as $child) {
+            if (!$child instanceof Caption) {
+                $target = $child;
+            }
+        }
+        // The caption sits on its own line directly under the figure (`\n`),
+        // matching carve-js / carve-rs; a blockquote target keeps the
+        // blank-line separation.
+        $sep = $target instanceof BlockQuote ? "\n\n" : "\n";
 
+        $output = '';
         foreach ($node->getChildren() as $child) {
             if ($child instanceof Caption) {
-                // Render caption after content, styled as italic
-                $output .= $this->renderCaption($child);
+                // Render caption after content, styled as italic.
+                $output = rtrim($output, "\n") . $sep . $this->renderCaption($child);
             } else {
-                $output .= $this->renderNode($child) . "\n";
+                $output .= $this->renderNode($child);
             }
         }
 

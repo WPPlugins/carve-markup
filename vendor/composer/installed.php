@@ -1,9 +1,9 @@
 <?php return array(
     'root' => array(
         'name' => 'markup-carve/wp-carve',
-        'pretty_version' => '0.1.1',
-        'version' => '0.1.1.0',
-        'reference' => 'bf0e384a20fae71177a6390777f66fef556471fc',
+        'pretty_version' => '0.1.2',
+        'version' => '0.1.2.0',
+        'reference' => 'd70352384c2dd4d9426b7375c711ac3cd1fbd1b2',
         'type' => 'wordpress-plugin',
         'install_path' => __DIR__ . '/../../',
         'aliases' => array(),
@@ -29,9 +29,9 @@
             'dev_requirement' => false,
         ),
         'league/commonmark' => array(
-            'pretty_version' => '2.8.2',
-            'version' => '2.8.2.0',
-            'reference' => '59fb075d2101740c337c7216e3f32b36c204218b',
+            'pretty_version' => '2.8.3',
+            'version' => '2.8.3.0',
+            'reference' => '1902f60f984235023acbe03db6ad614a37b3c3e7',
             'type' => 'library',
             'install_path' => __DIR__ . '/../league/commonmark',
             'aliases' => array(),
@@ -46,10 +46,21 @@
             'aliases' => array(),
             'dev_requirement' => false,
         ),
+        'markup-carve/carve-grammars' => array(
+            'pretty_version' => 'dev-main',
+            'version' => 'dev-main',
+            'reference' => '955553212e9ffc89ac41105afbc386472f1c34cb',
+            'type' => 'library',
+            'install_path' => __DIR__ . '/../markup-carve/carve-grammars',
+            'aliases' => array(
+                0 => '9999999-dev',
+            ),
+            'dev_requirement' => false,
+        ),
         'markup-carve/carve-php' => array(
             'pretty_version' => 'dev-main',
             'version' => 'dev-main',
-            'reference' => '964d4a6f9d7ca57f18c67f56986325318a561e75',
+            'reference' => '88a897804ad1c88ea1f006f7e958dc01338609be',
             'type' => 'library',
             'install_path' => __DIR__ . '/../markup-carve/carve-php',
             'aliases' => array(
@@ -67,9 +78,9 @@
             'dev_requirement' => false,
         ),
         'markup-carve/wp-carve' => array(
-            'pretty_version' => '0.1.1',
-            'version' => '0.1.1.0',
-            'reference' => 'bf0e384a20fae71177a6390777f66fef556471fc',
+            'pretty_version' => '0.1.2',
+            'version' => '0.1.2.0',
+            'reference' => 'd70352384c2dd4d9426b7375c711ac3cd1fbd1b2',
             'type' => 'wordpress-plugin',
             'install_path' => __DIR__ . '/../../',
             'aliases' => array(),

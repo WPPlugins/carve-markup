@@ -435,6 +435,15 @@
 			if ( mode === 'visual' || ! showPreview || ! previewRef.current ) {
 				return;
 			}
+			// The pane shows the display render: typeset math and initialize
+			// diagram canvases after every re-render (both are idempotent).
+			if ( window.renderMathInElement ) {
+				window.renderMathInElement( previewRef.current, { throwOnError: false } );
+			}
+			if ( window.wpCarveDiagrams && window.wpCarveDiagrams.run ) {
+				// The block canvas is an iframe: pass the preview's document.
+				window.wpCarveDiagrams.run( previewRef.current.ownerDocument );
+			}
 			previewRef.current.querySelectorAll( 'pre > code' ).forEach( ( code ) => {
 				const pre = code.parentElement;
 				if ( ! pre || pre.dataset.lang ) {
@@ -795,6 +804,35 @@
 				}
 			)
 		);
+
+		// In Write (stacked) mode the source grows with its content; Split mode
+		// keeps a fixed, scrollable box so the scroll-sync below works.
+		useEffect( () => {
+			const ta = taRef.current;
+			if ( ! ta || mode === 'split' ) {
+				if ( ta ) {
+					ta.style.height = '';
+					ta.style.overflowY = '';
+				}
+				return;
+			}
+			const grow = () => {
+				ta.style.height = 'auto';
+				// Cap the autogrow so a long document does not stretch the block
+				// past the viewport and push the mode tabs far above the edit
+				// point. Beyond the cap the textarea scrolls internally. The
+				// floor matches the CSS min-height (18em); full screen gets more
+				// room since that mode is for focused, long-form editing.
+				const cap = Math.max( 288, ( fullscreen ? 0.85 : 0.6 ) * window.innerHeight );
+				const full = ta.scrollHeight + 2;
+				ta.style.height = Math.min( full, cap ) + 'px';
+				ta.style.overflowY = full > cap ? 'auto' : 'hidden';
+			};
+			grow();
+			// Recompute against the current viewport height on resize.
+			window.addEventListener( 'resize', grow );
+			return () => window.removeEventListener( 'resize', grow );
+		}, [ source, mode, fullscreen ] );
 
 		// In Split mode, scrolling the source scrolls the preview proportionally.
 		function syncScroll() {

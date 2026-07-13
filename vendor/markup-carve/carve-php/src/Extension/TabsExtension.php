@@ -285,11 +285,11 @@ class TabsExtension implements ResettableExtensionInterface, StaticRenderExtensi
         $html = '<div' . $attrs . ">\n";
         foreach ($tabs as $tab) {
             $body = rtrim($tab['content'], "\n");
-            $html .= '<section class="' . StringUtil::escapeHtml($this->tabClass) . "\">\n"
-                . '<p class="' . StringUtil::escapeHtml($this->labelClass) . '">'
-                . StringUtil::escapeHtml($tab['label']) . "</p>\n"
+            $html .= '  <section class="' . StringUtil::escapeHtml($this->tabClass) . "\">\n"
+                . '  <h3 class="' . StringUtil::escapeHtml($this->labelClass) . '">'
+                . StringUtil::escapeHtml($tab['label']) . "</h3>\n"
                 . ($body !== '' ? $body . "\n" : '')
-                . "</section>\n";
+                . "  </section>\n";
         }
         $html .= "</div>\n";
 
@@ -380,6 +380,15 @@ class TabsExtension implements ResettableExtensionInterface, StaticRenderExtensi
         $skipFirstHeading = !$hasExplicitLabel;
         $skippedHeading = false;
         $html = '';
+
+        // The quoted opener title is CONTENT, not the tab name (that is the
+        // [label]'s job): it stays inside the panel as the same
+        // admonition-title line core would emit. Without this the title
+        // vanished from the output.
+        $header = $tab->getHeader();
+        if ($header !== null) {
+            $html .= '<p class="admonition-title">' . $renderer->renderInlineNodesFragment($tab->getHeaderNodes()) . "</p>\n";
+        }
 
         foreach ($tab->getChildren() as $child) {
             // Skip the first heading if we're using it as the label
@@ -597,9 +606,18 @@ class TabsExtension implements ResettableExtensionInterface, StaticRenderExtensi
                 $inner .= $content . "\n";
             }
 
+            // The opener metadata must survive the round-trip: the quoted
+            // title (content, cannot contain a `"` per the grammar) and the
+            // canonical opener `[label]`. A `{label="..."}` attribute is
+            // re-emitted by the attribute block instead.
+            $header = $node->getHeader();
+            $titlePart = $header === null ? '' : ' "' . $header . '"';
+            $openerLabel = $node->getLabel() ?? '';
+            $labelPart = $openerLabel === '' ? '' : ' [' . $openerLabel . ']';
+
             $tabFence = $this->colonFenceFor($inner);
             $tabBlocks .= $this->renderDjotAttributeBlock($node, skipAttrs: $skipAttrs, skipClasses: ['tab']);
-            $tabBlocks .= $tabFence . " tab\n" . $inner . $tabFence . "\n";
+            $tabBlocks .= $tabFence . ' tab' . $titlePart . $labelPart . "\n" . $inner . $tabFence . "\n";
         }
 
         $tabsFence = $this->colonFenceFor($tabBlocks);

@@ -10,6 +10,8 @@ if (!defined('ABSPATH')) {
 
 use WP_CLI;
 use WP_Post;
+use WP_Query;
+use WpCarve\Admin\BulkMigrate;
 use WpCarve\Admin\ImportExport;
 use WpCarve\Admin\PostEditor;
 use WpCarve\Admin\PostMode;
@@ -40,6 +42,7 @@ class Plugin
         // --- Rendering surfaces ---
         if (!empty($settings['enable_shortcode'])) {
             add_shortcode('carve', [$this, 'renderShortcode']);
+            add_filter('no_texturize_shortcodes', [$this, 'excludeShortcodeFromTexturize']);
         }
 
         if (!empty($settings['enable_comments'])) {
@@ -79,8 +82,10 @@ class Plugin
             // instead of the rich-text/block editor.
             (new PostEditor($this->converter))->register();
             (new ImportExport())->register();
+            (new BulkMigrate())->register();
         }
         add_action('enqueue_block_editor_assets', [$this, 'enqueueEditorAssets']);
+        add_action('enqueue_block_assets', [$this, 'enqueueEditorCanvasStyles']);
         add_action('wp_enqueue_scripts', [$this, 'enqueueFrontendAssets']);
         add_filter('script_loader_tag', [$this, 'deferFrontendScripts'], 10, 2);
         add_action('wp_head', [$this, 'autoOgImage'], 5);
@@ -97,11 +102,70 @@ class Plugin
         if ($content === null) {
             return '';
         }
-        // Shortcode content arrives texturized/auto-paragraphed; undo that.
-        $raw = html_entity_decode(wp_strip_all_tags($content, false), ENT_QUOTES, 'UTF-8');
+        $raw = self::restoreShortcodeSource($content);
         $safe = self::safeForAuthor((int)get_post_field('post_author', get_the_ID()));
 
         return $this->wrap($this->converter->toHtml($raw, 'post', null, $safe));
+    }
+
+    /**
+     * wptexturize runs on the_content at priority 10, before shortcodes
+     * execute at 11 - without this exclusion it curls the straight quotes of
+     * a fence title (`::: tab "Overview"`), the line stops being a fence, and
+     * the whole block degrades to a literal paragraph.
+     *
+     * @param array<string> $shortcodes
+     *
+     * @return array<string>
+     */
+    public function excludeShortcodeFromTexturize(array $shortcodes): array
+    {
+        $shortcodes[] = 'carve';
+
+        return $shortcodes;
+    }
+
+    /**
+     * Undo what the_content filters did to `[carve]` shortcode content before
+     * the shortcode ran: wpautop's tags, entity encoding, and - on fence
+     * opener lines only - typographic quotes. The no_texturize_shortcodes
+     * exclusion prevents the curling on this site, but content can still
+     * arrive pre-curled (widgets calling do_shortcode on texturized text, or
+     * quotes pasted from a word processor); on a `:::` line a typographic
+     * quote is never intended, so straightening is lossless there.
+     */
+    public static function restoreShortcodeSource(string $content): string
+    {
+        $raw = html_entity_decode(wp_strip_all_tags($content, false), ENT_QUOTES, 'UTF-8');
+
+        // Straighten quotes on `:::` lines outside fenced code blocks only -
+        // a code sample documenting a curly-quoted fence line must stay
+        // verbatim.
+        $lines = explode("\n", $raw);
+        $codeFence = null;
+        foreach ($lines as $i => $line) {
+            if ($codeFence !== null) {
+                if (
+                    preg_match('/^[ \t]*(`{3,}|~{3,})[ \t]*$/', $line, $m) === 1
+                    && $m[1][0] === $codeFence[0]
+                    && strlen($m[1]) >= strlen($codeFence)
+                ) {
+                    $codeFence = null;
+                }
+
+                continue;
+            }
+            if (preg_match('/^[ \t]*(`{3,}|~{3,})/', $line, $m) === 1) {
+                $codeFence = $m[1];
+
+                continue;
+            }
+            if (preg_match('/^[ \t]*:{3,}/', $line) === 1) {
+                $lines[$i] = str_replace(['“', '”', '„'], '"', $line);
+            }
+        }
+
+        return implode("\n", $lines);
     }
 
     /**
@@ -196,6 +260,21 @@ class Plugin
         return $this->wrap($rendered);
     }
 
+    /**
+     * Styles that must exist INSIDE the editor-canvas iframe. Styles from
+     * enqueue_block_editor_assets land in the parent admin document only;
+     * without KaTeX's stylesheet in the iframe the MathML fallback renders
+     * visibly next to the typeset math in the preview pane.
+     */
+    public function enqueueEditorCanvasStyles(): void
+    {
+        if (!is_admin()) {
+            return;
+        }
+        $katexBase = rtrim((string)apply_filters('wpcarve_katex_base', WPCARVE_URL . 'assets/js/vendor/katex'), '/');
+        wp_enqueue_style('wpcarve-katex', esc_url_raw($katexBase . '/katex.min.css'), [], WPCARVE_VERSION);
+    }
+
     public function enqueueEditorAssets(): void
     {
         $asset = WPCARVE_DIR . 'assets/blocks/carve/index.asset.php';
@@ -206,6 +285,35 @@ class Plugin
             $deps = $data['dependencies'] ?? $deps;
             $ver = $data['version'] ?? $ver;
         }
+        // Cache-bust on file changes: the hand-maintained asset version only
+        // moves on releases, which strands editors on stale block JS during
+        // development and after in-place updates.
+        $ver .= '-' . $this->assetVersion('assets/blocks/carve/index.js');
+        // The preview pane shows the full display render, so it needs the same
+        // client renderers as the front end: KaTeX for math and the enabled
+        // diagram libraries (Chart.js, Mermaid, ...). Content is dynamic in the
+        // editor, so enabled types load unconditionally; the preview effect in
+        // index.js re-runs the initializers after each render.
+        $katexBase = rtrim((string)apply_filters('wpcarve_katex_base', WPCARVE_URL . 'assets/js/vendor/katex'), '/');
+        wp_enqueue_script('wpcarve-katex', esc_url_raw($katexBase . '/katex.min.js'), [], WPCARVE_VERSION, true);
+        wp_enqueue_script('wpcarve-katex-auto', esc_url_raw($katexBase . '/contrib/auto-render.min.js'), ['wpcarve-katex'], WPCARVE_VERSION, true);
+        $needDiagrams = false;
+        foreach (Diagrams::all() as $name => $diagram) {
+            if (!Settings::get(Diagrams::settingKey($name))) {
+                continue;
+            }
+            $needDiagrams = true;
+            $i = 0;
+            foreach ((array)($diagram['libs'] ?? []) as $lib) {
+                $src = (string)apply_filters('wpcarve_diagram_src', WPCARVE_URL . 'assets/js/vendor/' . $lib, $name, $lib);
+                wp_enqueue_script('wpcarve-diagram-' . $name . '-' . $i, esc_url_raw($src), [], WPCARVE_VERSION, true);
+                $i++;
+            }
+        }
+        if ($needDiagrams) {
+            wp_enqueue_script('wpcarve-diagrams', WPCARVE_URL . 'assets/js/diagrams.js', [], $this->assetVersion('assets/js/diagrams.js'), true);
+        }
+
         // Optional in-browser Carve engine (innovation A). Built by `npm run
         // build` into assets/js/vendor/carve.js (sets window.wpCarveEngine). When
         // absent, the editor falls back to the REST render endpoint.
@@ -357,9 +465,75 @@ class Plugin
         return $mtime ? (string)$mtime : WPCARVE_VERSION;
     }
 
+    /**
+     * Whether the current front-end view renders any Carve, so the stylesheet
+     * is worth loading. Filterable via `wpcarve_enqueue_styles` for surfaces the
+     * detection cannot see (e.g. a `[carve]` shortcode injected by a widget or
+     * page builder outside the queried post content).
+     */
+    private function shouldEnqueueStyles(): bool
+    {
+        return (bool)apply_filters('wpcarve_enqueue_styles', $this->pageUsesCarve());
+    }
+
+    private function pageUsesCarve(): bool
+    {
+        // Comment Carve needs the stylesheet on any singular page that either
+        // shows the toolbar (comments open, its preview renders into `.wpcarve`)
+        // or already displays stored Carve comments (rendered via comment_text
+        // even after the thread is closed) - independent of whether the post
+        // itself is Carve.
+        if (is_singular() && Settings::get('enable_comments') && (comments_open() || (int)get_comments_number() > 0)) {
+            return true;
+        }
+
+        $shortcode = (bool)Settings::get('enable_shortcode');
+        foreach ($this->queriedPosts() as $post) {
+            if (
+                get_post_meta($post->ID, '_wpcarve_enabled', true)
+                || has_block('carve/markup', $post)
+                || has_block('carve/slides', $post)
+            ) {
+                return true;
+            }
+            if ($shortcode && has_shortcode((string)$post->post_content, 'carve')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The posts the current request will display: the single queried post on a
+     * singular view, or the main query's loop on an archive/home listing (so a
+     * `[carve]` shortcode inside any listed post is detected).
+     *
+     * @return array<int, \WP_Post>
+     */
+    private function queriedPosts(): array
+    {
+        if (is_singular()) {
+            $post = get_post();
+
+            return $post instanceof WP_Post ? [$post] : [];
+        }
+
+        $query = $GLOBALS['wp_query'] ?? null;
+        $posts = $query instanceof WP_Query ? $query->posts : [];
+
+        return array_values(array_filter($posts, static fn ($post): bool => $post instanceof WP_Post));
+    }
+
     public function enqueueFrontendAssets(): void
     {
-        wp_enqueue_style('wpcarve', WPCARVE_URL . 'assets/css/carve.css', [], $this->assetVersion('assets/css/carve.css'));
+        // The stylesheet used to load on every front-end view. Only enqueue it
+        // where Carve is actually rendered (a Carve post/block, a `[carve]`
+        // shortcode in the queried content, or a comment preview) so non-Carve
+        // pages ship no extra CSS.
+        if ($this->shouldEnqueueStyles()) {
+            wp_enqueue_style('wpcarve', WPCARVE_URL . 'assets/css/carve.css', [], $this->assetVersion('assets/css/carve.css'));
+        }
 
         if (!is_singular()) {
             return;
@@ -368,6 +542,14 @@ class Plugin
         // Comment toolbar (independent of whether the post itself is Carve).
         if (Settings::get('enable_comments') && comments_open()) {
             wp_enqueue_script('wpcarve-comment-toolbar', WPCARVE_URL . 'assets/js/comment-toolbar.js', [], $this->assetVersion('assets/js/comment-toolbar.js'), true);
+            wp_localize_script('wpcarve-comment-toolbar', 'wpCarveComment', [
+                'previewUrl' => rest_url('carve/v1/preview-comment'),
+                'previewLabel' => __('Preview', 'carve-markup'),
+                'writeLabel' => __('Write', 'carve-markup'),
+                'emptyText' => __('Nothing to preview yet.', 'carve-markup'),
+                'loadingText' => __('Rendering preview…', 'carve-markup'),
+                'errorText' => __('Preview failed - please try again.', 'carve-markup'),
+            ]);
         }
 
         $post = get_post();
@@ -440,6 +622,14 @@ class Plugin
         }
         if ($needDiagrams) {
             wp_enqueue_script('wpcarve-diagrams', WPCARVE_URL . 'assets/js/diagrams.js', [], WPCARVE_VERSION, true);
+            // Config + labels for the hover copy/download controls on rendered
+            // diagrams. `export` gates the controls (off by default).
+            wp_localize_script('wpcarve-diagrams', 'wpCarveDiagramsL10n', [
+                'export' => (bool)Settings::get('diagram_export'),
+                'download' => __('Download', 'carve-markup'),
+                'copy' => __('Copy SVG', 'carve-markup'),
+                'copied' => __('Copied', 'carve-markup'),
+            ]);
             foreach ($diagramInits as $handle => $inits) {
                 foreach ($inits as $init) {
                     wp_add_inline_script($handle, $init);

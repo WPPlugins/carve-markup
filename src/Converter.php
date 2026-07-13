@@ -14,6 +14,7 @@ use MarkupCarve\Carve\Extension\DetailsExtension;
 use MarkupCarve\Carve\Extension\FencedRenderExtension;
 use MarkupCarve\Carve\Extension\HeadingLevelShiftExtension;
 use MarkupCarve\Carve\Extension\HeadingPermalinksExtension;
+use MarkupCarve\Carve\Extension\ListTableExtension;
 use MarkupCarve\Carve\Extension\SemanticSpanExtension;
 use MarkupCarve\Carve\Extension\SmartQuotesExtension;
 use MarkupCarve\Carve\Extension\SpoilerExtension;
@@ -81,6 +82,26 @@ class Converter
         $abbrevDefs = $context === 'editor' ? '' : $this->abbreviationDefs();
         $html = $this->converterFor($context, $profileOverride, $safe)->convert($abbrevDefs . $carve);
 
+        // JSON diagram configs (chart, vega-lite) ship in a script tag the
+        // engine emits - but wp_kses strips every script tag, and wptexturize
+        // then curls the quotes of the leftover text, so the config could
+        // never reach the front-end JS intact. Move it into a data attribute:
+        // kses allows data-* globally and texturize ignores attributes.
+        // Chart.js configs additionally get their dataset appended as a plain
+        // table - readable without JS, indexable, and screen-reader friendly.
+        $html = (string)preg_replace_callback(
+            '/<div class="([^"]*)">\s*<script type="application\/json">(.*?)<\/script>\s*<\/div>/s',
+            static function (array $m): string {
+                $out = '<div class="' . $m[1] . '" data-carve-json="' . esc_attr($m[2]) . '"></div>';
+                if (preg_match('/(^| )chart( |$)/', $m[1]) === 1) {
+                    $out .= self::chartDataTable($m[2]);
+                }
+
+                return $out;
+            },
+            $html,
+        );
+
         // Rendering is always sanitized: the engine escapes raw HTML and strips
         // event handlers, and the generated markup additionally passes through
         // wp_kses so only allowlisted tags/attributes ever reach output. There is
@@ -95,6 +116,49 @@ class Converter
          * @param string $context 'post', 'comment', or 'editor'.
          */
         return (string)apply_filters('wpcarve_rendered_html', $html, $carve, $context);
+    }
+
+    /**
+     * A collapsed data table for a Chart.js config: rows per label, one column
+     * per dataset. The chart itself needs JS; this fallback is always in the
+     * DOM, so the numbers stay accessible, indexable and copyable. Returns ''
+     * for configs without a labels/datasets shape (Vega specs etc.).
+     */
+    public static function chartDataTable(string $json): string
+    {
+        $config = json_decode($json, true);
+        if (!is_array($config)) {
+            return '';
+        }
+        $labels = $config['data']['labels'] ?? null;
+        $datasets = $config['data']['datasets'] ?? null;
+        if (!is_array($labels) || $labels === [] || !is_array($datasets) || $datasets === []) {
+            return '';
+        }
+
+        $head = '<th scope="col"></th>';
+        foreach ($datasets as $i => $set) {
+            $name = is_array($set) && isset($set['label']) && is_scalar($set['label'])
+                ? (string)$set['label']
+                /* translators: %d: 1-based index of an unnamed chart data series. */
+                : sprintf(__('Series %d', 'carve-markup'), $i + 1);
+            $head .= '<th scope="col">' . esc_html($name) . '</th>';
+        }
+
+        $rows = '';
+        foreach (array_values($labels) as $r => $label) {
+            $rows .= '<tr><th scope="row">' . esc_html(is_scalar($label) ? (string)$label : '') . '</th>';
+            foreach ($datasets as $set) {
+                $value = is_array($set) && isset($set['data'][$r]) && is_scalar($set['data'][$r])
+                    ? (string)$set['data'][$r]
+                    : '';
+                $rows .= '<td>' . esc_html($value) . '</td>';
+            }
+            $rows .= '</tr>';
+        }
+
+        return '<details class="wpcarve-chart-data"><summary>' . esc_html__('Chart data', 'carve-markup') . '</summary>'
+            . '<table><thead><tr>' . $head . '</tr></thead><tbody>' . $rows . '</tbody></table></details>';
     }
 
     /**
@@ -302,6 +366,7 @@ class Converter
             $converter->addExtension(new TabsExtension());
             $converter->addExtension(new DetailsExtension());
             $converter->addExtension(new SpoilerExtension());
+            $converter->addExtension(new ListTableExtension());
         }
 
         $shift = (int)($s['heading_shift'] ?? 0);
@@ -324,7 +389,7 @@ class Converter
         }
 
         if (!empty($s['permalinks_enabled']) && !$forEditor) {
-            $converter->addExtension(new HeadingPermalinksExtension());
+            $converter->addExtension(new HeadingPermalinksExtension(showOnHover: true));
         }
 
         if (!empty($s['smart_quotes'])) {
@@ -360,7 +425,11 @@ class Converter
             $converter->addExtension(new MediaEmbedExtension());
         }
 
-        if (!empty($s['torchlight_enabled']) && class_exists(TorchlightExtension::class)) {
+        // Torchlight rewrites <pre> blocks into highlighted line spans that the
+        // visual editor cannot fold back into a code block - the whole fence
+        // degrades to inline-code lines on round-trip. Editor ingest needs the
+        // plain fence, like the other display-only extensions above.
+        if (!empty($s['torchlight_enabled']) && !$forEditor && class_exists(TorchlightExtension::class)) {
             $converter->addExtension(new TorchlightExtension(
                 (string)($s['torchlight_theme'] ?? 'github-light'),
                 (bool)($s['torchlight_line_numbers'] ?? false),

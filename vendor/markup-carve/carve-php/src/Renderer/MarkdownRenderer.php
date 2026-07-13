@@ -483,13 +483,13 @@ class MarkdownRenderer implements RendererInterface
     protected function renderDiv(Div $node): string
     {
         // Divs/admonitions don't exist in Markdown; render the content. An
-        // admonition's quoted title is stored as the `title` attribute (PART 9
-        // §12) and would otherwise be lost — preserve it as a leading bold line.
+        // admonition's quoted opener header would otherwise be lost; preserve
+        // it as a leading bold line.
         $body = $this->renderChildren($node);
         $prefix = '';
-        $title = $node->getAttribute('title');
-        if (is_string($title) && $title !== '') {
-            $prefix .= '**' . $this->escapeText($this->stripControls($title)) . "**\n\n";
+        $title = $node->getHeader();
+        if (is_string($title)) {
+            $prefix .= '**' . $this->renderTitleInlineNodes($node->getHeaderNodes()) . "**\n\n";
         }
         // PROPOSAL (graceful degradation): a grouping `[label]` (grammar PART 9
         // §12) is normally consumed by a group extension (e.g. tabs). When no
@@ -502,6 +502,28 @@ class MarkdownRenderer implements RendererInterface
         }
 
         return $prefix . $body;
+    }
+
+    /**
+     * @param array<\MarkupCarve\Carve\Node\Node> $nodes
+     */
+    protected function renderTitleInlineNodes(array $nodes): string
+    {
+        $output = '';
+        foreach ($nodes as $node) {
+            $output .= $this->renderTitleInlineNode($node);
+        }
+
+        return $output;
+    }
+
+    protected function renderTitleInlineNode(Node $node): string
+    {
+        if ($node instanceof Strong) {
+            return $this->renderTitleInlineNodes($node->getChildren());
+        }
+
+        return $this->renderNode($node);
     }
 
     protected function renderTable(Table $node): string
@@ -745,10 +767,21 @@ class MarkdownRenderer implements RendererInterface
      */
     protected function renderFigure(Figure $node): string
     {
+        $target = null;
+        foreach ($node->getChildren() as $child) {
+            if (!$child instanceof Caption) {
+                $target = $child;
+            }
+        }
+        // The caption sits on its own line directly under the figure (`\n`),
+        // matching carve-js / carve-rs; a blockquote target keeps the
+        // blank-line separation.
+        $sep = $target instanceof BlockQuote ? "\n\n" : "\n";
+
         $output = '';
         foreach ($node->getChildren() as $child) {
             if ($child instanceof Caption) {
-                $output = rtrim($output) . "\n\n" . $this->renderCaption($child);
+                $output = rtrim($output) . $sep . $this->renderCaption($child);
             } else {
                 $output .= $this->renderNode($child);
             }

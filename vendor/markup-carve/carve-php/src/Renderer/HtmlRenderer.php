@@ -505,6 +505,25 @@ class HtmlRenderer implements RendererInterface
     }
 
     /**
+     * Render inline nodes with the current renderer configuration.
+     *
+     * @param list<\MarkupCarve\Carve\Node\Node> $nodes
+     */
+    public function renderInlineNodesFragment(array $nodes): string
+    {
+        return $this->restoreSoftBreakGuardsIfTopLevel(
+            $this->withFragmentContext(function () use ($nodes): string {
+                $html = '';
+                foreach ($nodes as $node) {
+                    $html .= $this->renderNode($node);
+                }
+
+                return $html;
+            }),
+        );
+    }
+
+    /**
      * Render a document fragment without resetting active render state.
      *
      * This is intended for extensions that need block-level rendering for a
@@ -750,6 +769,24 @@ class HtmlRenderer implements RendererInterface
         return $html;
     }
 
+    /**
+     * A paragraph that renders as a bare block image (no attributes, a single
+     * Image child). Such a paragraph emits a block-level <img> with no <p>
+     * wrapper, so a container holding only it uses the expanded (indented)
+     * layout rather than the single-paragraph compact form.
+     */
+    protected function isBlockImageParagraph(Node $node): bool
+    {
+        if (!$node instanceof Paragraph) {
+            return false;
+        }
+        $children = $node->getChildren();
+
+        return $this->renderAttributes($node) === ''
+            && count($children) === 1
+            && $children[0] instanceof Image;
+    }
+
     protected function renderParagraph(Paragraph $node): string
     {
         $attrs = $this->renderAttributes($node);
@@ -757,13 +794,22 @@ class HtmlRenderer implements RendererInterface
         // A paragraph whose only content is a single image renders the
         // image as a bare block element (no <p> wrapper), per Carve.
         $children = $node->getChildren();
-        if ($attrs === '' && count($children) === 1 && $children[0] instanceof Image) {
+        if ($attrs === '' && $this->isBlockImageParagraph($node)) {
             // Route through renderNode so render-time extensions
             // (e.g. DefaultAttributesExtension) still fire on the image.
             return rtrim($this->renderNode($children[0]), "\n") . "\n";
         }
 
-        $content = rtrim($this->renderChildren($node), " \t");
+        $content = $this->renderChildren($node);
+
+        // Trailing line-end whitespace is trimmed (corpus 102) - but not when
+        // the paragraph ends in a raw-format span that dropped from this
+        // output format: the space before it is interior in the source, and
+        // carve-js / carve-rs keep it (a17).
+        $last = $children === [] ? null : $children[count($children) - 1];
+        if (!($last instanceof RawInline && strtolower($last->getFormat()) !== 'html')) {
+            $content = rtrim($content, " \t");
+        }
 
         return '<p' . $attrs . '>' . $content . "</p>\n";
     }
@@ -923,7 +969,14 @@ class HtmlRenderer implements RendererInterface
         // A blockquote of a single paragraph is compact (one line);
         // anything else (lists, headings, multiple blocks) is expanded
         // with two-space indentation. Matches the carve-js reference.
-        if (count($children) === 1 && $children[0] instanceof Paragraph) {
+        // A single-image paragraph renders as a bare block <img>, a
+        // block-level element, so it takes the expanded form too (matching
+        // carve-js / carve-rs and this renderer's own div/heading handling).
+        if (
+            count($children) === 1
+            && $children[0] instanceof Paragraph
+            && !$this->isBlockImageParagraph($children[0])
+        ) {
             return '<blockquote' . $attrs . '>' . $inner . "</blockquote>\n";
         }
 
@@ -1033,7 +1086,7 @@ class HtmlRenderer implements RendererInterface
         if (preg_match('/^<p>(.*?)<\/p>(?:\n(.*))?$/s', $content, $m)) {
             $lead = $tight ? $m[1] : '<p>' . $m[1] . '</p>';
             $rest = isset($m[2]) ? trim($m[2], "\n") : '';
-        } elseif (preg_match('/^<(?:blockquote|table|pre|ul|ol|div|aside|details|figure|hr|dl|h[1-6])\b/', $content)) {
+        } elseif (preg_match('/^<(?:blockquote|table|pre|ul|ol|div|aside|details|figure|hr|dl|img|h[1-6])\b/', $content)) {
             // A block-only item (no inline lead, e.g. the `- +` first-block
             // form) puts the block on its own indented line, matching the
             // lead+block layout and carve-js, instead of inlining it on the
@@ -1123,13 +1176,13 @@ class HtmlRenderer implements RendererInterface
         }
         $types = array_values(array_intersect($classes, self::ADMONITION_TYPES));
 
-        // A quoted title (PART 9 §12) is stored as the `title` attribute;
-        // it renders as <p class="admonition-title"> and is excluded from
-        // the wrapper's HTML attributes. Applies to both tiers.
-        $titleAttr = $node->getAttribute('title');
+        // A quoted opener header (PART 9 §12) renders as
+        // <p class="admonition-title">. A `title` attribute remains a normal
+        // HTML attribute on the wrapper. Applies to both tiers.
+        $titleAttr = $node->getHeader();
         $titleLine = '';
         if (is_string($titleAttr)) {
-            $titleLine = '  <p class="admonition-title">' . $this->escape($titleAttr) . "</p>\n";
+            $titleLine = '  <p class="admonition-title">' . $this->renderInlineNodesFragment($node->getHeaderNodes()) . "</p>\n";
         }
 
         // PROPOSAL (graceful degradation): a grouping `[label]` (grammar PART 9
@@ -1146,15 +1199,15 @@ class HtmlRenderer implements RendererInterface
 
         // Tier 1: a canonical admonition type renders as a semantic
         // <aside class="admonition …">. Any extra classes and all other
-        // node attributes (id, data-*, …) are preserved; `title` and
-        // `class` are rebuilt/excluded.
+        // node attributes (id, data-*, title, …) are preserved; `class` is
+        // rebuilt/excluded.
         if ($types !== []) {
             $others = array_values(array_filter(
                 $classes,
                 static fn (string $c): bool => $c !== 'admonition'
                     && !in_array($c, self::ADMONITION_TYPES, true),
             ));
-            $attrs = $this->getRenderableAttributes($node, ['title']);
+            $attrs = $this->getRenderableAttributes($node);
             $attrs['class'] = trim('admonition ' . implode(' ', array_merge($types, $others)));
             $body = rtrim($titleLine . $this->indentBlock(rtrim($this->renderChildren($node), "\n"), 2), "\n");
 
@@ -1171,7 +1224,7 @@ class HtmlRenderer implements RendererInterface
 
         // Tier 2: a custom type renders as a generic <div class="{type}">,
         // the fenced-div primitive the block-extension mechanism builds on.
-        $attrs = $this->renderAttributeArray($this->getRenderableAttributes($node, ['title']));
+        $attrs = $this->renderAttributeArray($this->getRenderableAttributes($node));
         $body = rtrim($titleLine . $this->indentBlock(rtrim($this->renderChildren($node), "\n"), 2), "\n");
 
         if ($body === '') {
