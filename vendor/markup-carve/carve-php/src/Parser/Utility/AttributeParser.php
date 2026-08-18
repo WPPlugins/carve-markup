@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Parser\Utility;
 
 use MarkupCarve\Carve\Node\Node;
+use MarkupCarve\Carve\Util\StringUtil;
 
 /**
  * Shared utility for parsing djot attribute strings.
@@ -31,80 +32,7 @@ class AttributeParser
      */
     public static function parse(string $attrStr): array
     {
-        // Remove comments before parsing
-        $attrStr = self::removeComments($attrStr);
-
-        $attributes = [];
-
-        // Strip quoted values and unquoted key=value pairs before matching .class and #id
-        // to avoid matching dots/hashes inside attribute values like key="file.txt"
-        // or partial matches from invalid unquoted values like key=foo/bar
-        $strippedForShorthand = preg_replace('/"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"/', '', $attrStr) ?? $attrStr;
-        $strippedForShorthand = preg_replace("/'[^'\\\\]*(?:\\\\.[^'\\\\]*)*'/", '', $strippedForShorthand) ?? $strippedForShorthand;
-        // Strip unquoted key=value tokens entirely (up to whitespace) to prevent
-        // invalid chars like slashes from being misinterpreted as shorthand
-        $strippedForShorthand = preg_replace('/[a-zA-Z][a-zA-Z0-9_:-]*=[^\s]+/', '', $strippedForShorthand) ?? $strippedForShorthand;
-
-        // Parse .class -- the class name is a grammar identifier and may not
-        // start with a digit (a `class="123"` is also invalid CSS), so a
-        // digit-first `.123` is not matched. The whole block then yields no
-        // attribute and stays literal (§14).
-        if (preg_match_all('/\.([a-zA-Z_][a-zA-Z0-9_:-]*)/', $strippedForShorthand, $classMatches)) {
-            $attributes['class'] = implode(' ', $classMatches[1]);
-        }
-
-        // Parse #id -- the id is a grammar identifier (no leading digit).
-        if (preg_match('/#([a-zA-Z_][a-zA-Z0-9_:-]*)/', $strippedForShorthand, $idMatch)) {
-            $attributes['id'] = $idMatch[1];
-        }
-
-        // Parse key="double quoted value", key='single quoted value', or key=unquoted
-        // The regex uses the unrolled form [^"\\]*(?:\\.[^"\\]*)* to match
-        // content with escaped characters in linear time (the naive
-        // ([^"\\]|\\.)* shape is catastrophic and trips the PCRE JIT
-        // stacklimit on long values, see the engine-error guards below).
-        // Per carve-js, unquoted values may contain any non-whitespace byte
-        // except quotes and braces.
-        // Unquoted values must be followed by whitespace or } to be valid.
-        // Keys can contain letters, digits, underscore, hyphen, colon (permissive like JS reference)
-        // The key is a grammar identifier and may not start with a digit, so
-        // a digit-first key (`123=v`) is not matched -- the block then yields
-        // no attribute and stays literal (§14). This also avoids a numeric
-        // string key being cast to int when used as an array key.
-        $kvPattern = '/(?:(?<=\s)|^)([a-zA-Z_][a-zA-Z0-9_:-]*)="([^"\\\\]*(?:\\\\.[^"\\\\]*)*)"|'
-            . '(?:(?<=\s)|^)([a-zA-Z_][a-zA-Z0-9_:-]*)=\'([^\'\\\\]*(?:\\\\.[^\'\\\\]*)*)\''
-            . '|(?:(?<=\s)|^)([a-zA-Z_][a-zA-Z0-9_:-]*)=([^\s"\'{}]+)(?=\s|}|$)/';
-
-        $kvMatches = [];
-        if (self::safeMatchAll($kvPattern, $attrStr, $kvMatches)) {
-            foreach ($kvMatches as $match) {
-                if (($match[1] ?? '') !== '') {
-                    // key="double quoted value"
-                    $attributes[$match[1]] = self::processEscapes($match[2] ?? '');
-                } elseif (($match[3] ?? '') !== '') {
-                    // key='single quoted value'
-                    $attributes[$match[3]] = self::processEscapes($match[4] ?? '');
-                } elseif (($match[5] ?? '') !== '') {
-                    // key=unquoted
-                    $attributes[$match[5]] = $match[6] ?? '';
-                }
-            }
-        }
-
-        // Parse boolean attributes (bare words like "reversed", "hidden")
-        // First, strip out quoted values and key=value pairs to avoid matching words inside them
-        $strippedAttr = preg_replace('/(?:(?<=\s)|^)[a-zA-Z0-9_:-]+="[^"\\\\]*(?:\\\\.[^"\\\\]*)*"/', '', $attrStr) ?? $attrStr;
-        $strippedAttr = preg_replace("/(?:(?<=\s)|^)[a-zA-Z0-9_:-]+='[^'\\\\]*(?:\\\\.[^'\\\\]*)*'/", '', $strippedAttr) ?? $strippedAttr;
-        $strippedAttr = preg_replace('/(?:(?<=\s)|^)[a-zA-Z0-9_:-]+=[^\s"\'{}]+/', '', $strippedAttr) ?? $strippedAttr;
-
-        // Now match bare words (must not start with . or #)
-        if (preg_match_all('/(?:^|\s)([a-zA-Z][a-zA-Z0-9_-]*)(?=\s|$)/', $strippedAttr, $boolMatches)) {
-            foreach ($boolMatches[1] as $boolAttr) {
-                $attributes[$boolAttr] = '';
-            }
-        }
-
-        return $attributes;
+        return self::parseOrderedWithSlots($attrStr)['attributes'];
     }
 
     /**
@@ -141,19 +69,21 @@ class AttributeParser
         // the block yields no such attribute and stays literal (§14).
         $pattern = '/'
             // Group 1,2: key="double quoted value"
-            . '(?:(?<=\s)|^)([a-zA-Z_][a-zA-Z0-9_:-]*)="([^"\\\\]*(?:\\\\.[^"\\\\]*)*)"|'
+            . '(?:(?<=[ \t\r\n])|^)([a-zA-Z_][a-zA-Z0-9_-]*)="([^"\\\\]*(?:\\\\.[^"\\\\]*)*)"|'
             // Group 3,4: key='single quoted value'
-            . '(?:(?<=\s)|^)([a-zA-Z_][a-zA-Z0-9_:-]*)=\'([^\'\\\\]*(?:\\\\.[^\'\\\\]*)*)\'|'
+            . '(?:(?<=[ \t\r\n])|^)([a-zA-Z_][a-zA-Z0-9_-]*)=\'([^\'\\\\]*(?:\\\\.[^\'\\\\]*)*)\'|'
             // Group 5,6: key=unquoted (must end at whitespace/}/end, not invalid chars)
-            . '(?:(?<=\s)|^)([a-zA-Z_][a-zA-Z0-9_:-]*)=([^\s"\'{}]+)(?=\s|}|$)|'
+            . '(?:(?<=[ \t\r\n])|^)([a-zA-Z_][a-zA-Z0-9_-]*)=([^ \t\r\n"\'{}]+)(?=[ \t\r\n]|}|$)|'
             // Skip invalid unquoted values (e.g. key=foo/bar, 1=v) - consume but don't capture
-            . '(?:(?<=\s)|^)[a-zA-Z0-9_:-]+=[^\s}]+|'
+            . '(?:(?<=[ \t\r\n])|^)[a-zA-Z0-9_:-]+=[^ \t\r\n}]+|'
             // Group 7: .class shorthand
-            . '\.([a-zA-Z_][a-zA-Z0-9_:-]*)|'
+            . '\.([a-zA-Z_][a-zA-Z0-9_-]*+)(?!:)|'
             // Group 8: #id shorthand
-            . '#([a-zA-Z_][a-zA-Z0-9_:-]*)|'
+            . '#([a-zA-Z_][a-zA-Z0-9_-]*+)(?!:)|'
             // Group 9: boolean attribute (bareword)
-            . '(?:^|\s)([a-zA-Z][a-zA-Z0-9_-]*)(?=\s|}|$)'
+            . '(?:^|[ \t\r\n])([a-zA-Z][a-zA-Z0-9_-]*)(?=[ \t\r\n]|}|$)|'
+            // Named groups: semantic language shorthand (the tag may be empty)
+            . '(?:(?<=[ \t\r\n])|^)(?<lang_sigil>:)(?<lang_tag>[a-zA-Z0-9]{1,8}(?:-[a-zA-Z0-9]{1,8})*)?(?=[ \t\r\n]|$)'
             . '/';
 
         $matches = [];
@@ -185,6 +115,9 @@ class AttributeParser
                 // boolean attribute
                 $attributes[$match[9]] = '';
                 $order[] = $match[9];
+            } elseif (($match['lang_sigil'] ?? '') === ':') {
+                $attributes['lang'] = $match['lang_tag'] ?? '';
+                $order[] = 'lang';
             }
         }
 
@@ -236,20 +169,21 @@ class AttributeParser
         // also prevents a numeric key being cast to int and crashing escape().
         $pattern = '/'
             // Group 1,2: key="double quoted value"
-            . '(?:(?<=\s)|^)([a-zA-Z_][a-zA-Z0-9_:-]*)="([^"\\\\]*(?:\\\\.[^"\\\\]*)*)"|'
+            . '(?:(?<=[ \t\r\n])|^)([a-zA-Z_][a-zA-Z0-9_-]*)="([^"\\\\]*(?:\\\\.[^"\\\\]*)*)"|'
             // Group 3,4: key='single quoted value'
-            . '(?:(?<=\s)|^)([a-zA-Z_][a-zA-Z0-9_:-]*)=\'([^\'\\\\]*(?:\\\\.[^\'\\\\]*)*)\'|'
+            . '(?:(?<=[ \t\r\n])|^)([a-zA-Z_][a-zA-Z0-9_-]*)=\'([^\'\\\\]*(?:\\\\.[^\'\\\\]*)*)\'|'
             // Group 5,6: key=unquoted (must end at whitespace/}/end, not invalid chars)
-            . '(?:(?<=\s)|^)([a-zA-Z_][a-zA-Z0-9_:-]*)=([^\s"\'{}]+)(?=\s|}|$)|'
+            . '(?:(?<=[ \t\r\n])|^)([a-zA-Z_][a-zA-Z0-9_-]*)=([^ \t\r\n"\'{}]+)(?=[ \t\r\n]|}|$)|'
             // Skip invalid unquoted values (e.g. key=foo/bar, 1=v) - consume but don't capture
             // This prevents .bar from being matched as a class
-            . '(?:(?<=\s)|^)[a-zA-Z0-9_:-]+=[^\s}]+|'
+            . '(?:(?<=[ \t\r\n])|^)[a-zA-Z0-9_:-]+=[^ \t\r\n}]+|'
             // Group 7: .class shorthand
-            . '\.([a-zA-Z_][a-zA-Z0-9_:-]*)|'
+            . '\.([a-zA-Z_][a-zA-Z0-9_-]*+)(?!:)|'
             // Group 8: #id shorthand
-            . '#([a-zA-Z_][a-zA-Z0-9_:-]*)|'
+            . '#([a-zA-Z_][a-zA-Z0-9_-]*+)(?!:)|'
             // Group 9: boolean attribute (bareword)
-            . '(?:^|\s)([a-zA-Z][a-zA-Z0-9_-]*)(?=\s|}|$)'
+            . '(?:^|[ \t\r\n])([a-zA-Z][a-zA-Z0-9_-]*)(?=[ \t\r\n]|}|$)|'
+            . '(?:(?<=[ \t\r\n])|^)(?<lang_sigil>:)(?<lang_tag>[a-zA-Z0-9]{1,8}(?:-[a-zA-Z0-9]{1,8})*)?(?=[ \t\r\n]|$)'
             . '/';
 
         $matches = [];
@@ -274,6 +208,8 @@ class AttributeParser
             } elseif (($match[9] ?? '') !== '') {
                 // boolean attribute
                 $node->setAttribute($match[9], '');
+            } elseif (($match['lang_sigil'] ?? '') === ':') {
+                $node->setAttribute('lang', $match['lang_tag'] ?? '');
             }
         }
     }
@@ -284,34 +220,123 @@ class AttributeParser
      * Strips every recognized token (quoted key=value, comments, unquoted
      * key=value, .class, #id, boolean); if anything non-whitespace remains the
      * block is invalid and must stay literal (§14). A name (key/class/id) is a
-     * grammar identifier (letter/`_` first), so a digit-first or hyphen-first
-     * name invalidates the whole block even mixed with valid tokens -- matching
-     * carve-js / carve-rs and the inline attribute rule.
+     * grammar `identifier` -- letter/`_` first, then letters, digits, `_` or
+     * `-` -- so a digit-first, hyphen-first or COLON-bearing name invalidates
+     * the whole block even mixed with valid tokens, matching carve-js /
+     * carve-rs and the inline attribute rule. A colon is still legal inside an
+     * unquoted VALUE (`{k=a:b}`), which `unquoted_value` admits.
      */
+
+    /**
+     * PART 4: THE INLINE INTERIOR IS SPACE-ONLY (markup-carve/carve#906).
+     *
+     * Every whitespace slot of the INLINE attribute block is spelled `space`,
+     * which is one character: the run after `{`, the run between two
+     * attributes, the run before `}`, the boundary after an UNQUOTED value, and
+     * the blessed empty block `{ }`. All five sit AFTER the first non-whitespace
+     * character of their line, which is where PART 7's rule already says a tab
+     * is not syntax. A tab at any of them makes the block unrecognized, and its
+     * braces show.
+     *
+     * THE BLOCK-ATTRIBUTE LINE IS NOT NARROWED, and that distinction is the
+     * ruling rather than an omission: it is the one construct whose interior can
+     * hold a leading indentation run, because after a `continuation` the next
+     * line's leading whitespace IS indentation. So this is a separate test with
+     * its own name, applied at the inline call sites only - a fix that narrowed
+     * both surfaces at once fails on corpus category 273.
+     *
+     * INSIDE A QUOTED VALUE a tab is CONTENT and does not move, so the scan
+     * tracks quoting rather than looking for a byte.
+     *
+     * SPACE-ONLY, not tab-only. `whitespace` in the grammar is `' ' | '\t'` and
+     * `space` is `' '`, so a vertical tab or a form feed was never a separator
+     * under either spelling - this engine accepted them because PHP's `\s` did.
+     * Narrowing the slot to one character answers both at once.
+     */
+    public static function inlineInteriorIsSpaceOnly(string $attrStr): bool
+    {
+        $length = strlen($attrStr);
+        $quote = null;
+        for ($i = 0; $i < $length; $i++) {
+            $char = $attrStr[$i];
+            if ($quote !== null) {
+                // A backslash escape inside a quoted value takes the next
+                // character with it, so a quote it protects does not close.
+                if ($char === '\\') {
+                    $i++;
+
+                    continue;
+                }
+                if ($char === $quote) {
+                    $quote = null;
+                }
+
+                continue;
+            }
+            if ($char === '"' || $char === "'") {
+                $quote = $char;
+
+                continue;
+            }
+            // PART 7's four characters. `ctype_space()` also takes a VERTICAL TAB
+            // and a FORM FEED, so `{k=v<VT>w}` was read as TWO attributes where
+            // `{k=v!w}` is one (markup-carve/carve#963).
+            if ($char !== ' ' && StringUtil::isWhitespaceChar($char)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * `isValidPayload()` plus PART 4's space-only interior.
+     *
+     * FIVE PRODUCTIONS ALIAS THE INLINE BLOCK, not one. The clause is written
+     * about "the inline attribute block", and `attributes` is also what
+     * `item_attributes`, `row_attributes`, `cell_attributes` and a reference
+     * definition's trailing slot resolve to. A tab-bearing block glued to a
+     * list marker, to a cell's opening pipe, to a row's closing pipe, or
+     * following a reference definition's destination reads the tab as a
+     * separator too, and all four are narrowed by this.
+     *
+     * A SEPARATE METHOD rather than a flag on `isValidPayload()`, so a call
+     * site added later has to say which surface it is on: `block_attributes`
+     * keeps `whitespace` at all three of its slots, and a fix that narrowed
+     * both at once fails on corpus category 273.
+     */
+    public static function isValidInlinePayload(string $attrStr): bool
+    {
+        return self::inlineInteriorIsSpaceOnly($attrStr) && self::isValidPayload($attrStr);
+    }
+
     public static function isValidPayload(string $attrStr): bool
     {
         // Quoted key=values first, so dots/braces/% inside quotes are protected.
         $rest = preg_replace(
-            '/(?:(?<=\s)|^)[a-zA-Z_][a-zA-Z0-9_:-]*=(?:"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"|\'[^\'\\\\]*(?:\\\\.[^\'\\\\]*)*\')/',
+            '/(?:(?<=[ \t\r\n])|^)[a-zA-Z_][a-zA-Z0-9_-]*=(?:"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"|\'[^\'\\\\]*(?:\\\\.[^\'\\\\]*)*\')/',
             ' ',
             $attrStr,
         ) ?? $attrStr;
         $rest = self::removeComments($rest);
-        if (trim($rest) === '') {
+        // See isValidAttrPayload(): PART 7's four characters, not PHP's default
+        // trim charlist (markup-carve/carve#963).
+        if (trim($rest, StringUtil::WHITESPACE_CHARS) === '') {
             return true;
         }
         $patterns = [
-            '/(?:(?<=\s)|^)[a-zA-Z_][a-zA-Z0-9_:-]*=[^\s"\'{}]+/',
-            '/\.[a-zA-Z_][a-zA-Z0-9_:-]*/',
-            '/#[a-zA-Z_][a-zA-Z0-9_:-]*/',
-            '/(?:(?<=\s)|^)[a-zA-Z][a-zA-Z0-9_-]*(?=\s|$)/',
-            '/\s+/',
+            '/(?:(?<=[ \t\r\n])|^):(?:[a-zA-Z0-9]{1,8}(?:-[a-zA-Z0-9]{1,8})*)?(?=[ \t\r\n]|$)/',
+            '/(?:(?<=[ \t\r\n])|^)[a-zA-Z_][a-zA-Z0-9_-]*=[^ \t\r\n"\'{}]+/',
+            '/\.[a-zA-Z_][a-zA-Z0-9_-]*+(?!:)/',
+            '/#[a-zA-Z_][a-zA-Z0-9_-]*+(?!:)/',
+            '/(?:(?<=[ \t\r\n])|^)[a-zA-Z][a-zA-Z0-9_-]*(?=[ \t\r\n]|$)/',
+            '/[ \t\r\n]+/',
         ];
         foreach ($patterns as $pattern) {
             $rest = preg_replace($pattern, ' ', $rest) ?? $rest;
         }
 
-        return trim($rest) === '';
+        return trim($rest, StringUtil::WHITESPACE_CHARS) === '';
     }
 
     /**

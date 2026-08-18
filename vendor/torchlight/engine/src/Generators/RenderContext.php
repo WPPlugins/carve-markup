@@ -12,11 +12,26 @@ class RenderContext
      * @param  array<string, ParsedTheme>  $themes
      */
     public function __construct(
-        public readonly Options $options,
-        public readonly array $themes,
-        public readonly string $grammarName,
-        private readonly ThemeStyleResolver $themeResolver,
-        private readonly HtmlGenerator $generator,
+        /**
+         * @readonly
+         */
+        public Options $options,
+        /**
+         * @readonly
+         */
+        public array $themes,
+        /**
+         * @readonly
+         */
+        public string $grammarName,
+        /**
+         * @readonly
+         */
+        private ThemeStyleResolver $themeResolver,
+        /**
+         * @readonly
+         */
+        private HtmlGenerator $generator,
     ) {}
 
     /**

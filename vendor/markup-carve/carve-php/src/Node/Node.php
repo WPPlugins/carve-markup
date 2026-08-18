@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Node;
 
+use MarkupCarve\Carve\Ast\SourceSpan;
+
 /**
  * Base class for all AST nodes
  */
@@ -28,6 +30,25 @@ abstract class Node
      */
     protected array $attributeOrder = [];
 
+    /**
+     * Where this node came from, when the parser recorded it.
+     *
+     * Null is a real answer, not a placeholder: PART 12 §4 forbids emitting a
+     * span with invented values, so a node the parser could not place honestly
+     * carries none and the serializer omits `pos` for it.
+     */
+    protected ?SourceSpan $pos = null;
+
+    public function getPos(): ?SourceSpan
+    {
+        return $this->pos;
+    }
+
+    public function setPos(?SourceSpan $pos): void
+    {
+        $this->pos = $pos;
+    }
+
     public function appendChild(Node $child): void
     {
         $child->parent = $this;
@@ -46,6 +67,24 @@ abstract class Node
     public function getChildren(): array
     {
         return $this->children;
+    }
+
+    /**
+     * Replaces the whole child list in one assignment.
+     *
+     * Exists because rebuilding a list by repeated `removeChildAt` is
+     * quadratic: each removal shifts every later element, so a node with a
+     * 50,000-element run costs 50,000 shifts of up to 50,000 entries. The
+     * PART 12 §1a coalescing pass hit exactly that shape.
+     *
+     * @param array<\MarkupCarve\Carve\Node\Node> $children
+     */
+    public function setChildren(array $children): void
+    {
+        foreach ($children as $child) {
+            $child->parent = $this;
+        }
+        $this->children = array_values($children);
     }
 
     public function getParent(): ?Node
@@ -142,6 +181,24 @@ abstract class Node
         $this->recordAttributeSlot($key === 'id' ? '#id' : ($key === 'class' ? '.class' : $key));
     }
 
+    /**
+     * Set an attribute the SOURCE did not write in an attribute block.
+     *
+     * `attrs.order` is the source-appearance order of the slots in a
+     * `{#id .class key=value}` block - the schema says exactly that - so a value
+     * synthesized from other syntax has no slot to record. A code fence's title
+     * is written as fence metadata (``` ``` rust "Example" ```), and recording
+     * it as a slot claimed a position in a block the author never wrote
+     * (carve#785).
+     *
+     * The attribute itself is unaffected: it reaches the wire and the renderer
+     * emits it. Only the order claim is dropped.
+     */
+    public function setSynthesizedAttribute(string $key, string $value): void
+    {
+        $this->attributes[$key] = $value;
+    }
+
     public function getAttribute(string $key): ?string
     {
         return $this->attributes[$key] ?? null;
@@ -185,6 +242,56 @@ abstract class Node
     public function getAttributeOrder(): array
     {
         return $this->attributeOrder;
+    }
+
+    /**
+     * Override the recorded source order of attribute slots.
+     *
+     * Storage order and source order can legitimately differ: a typed div
+     * stores `class` first (the structural type class leads, which the core
+     * renderer emits), while extensions and fmt want the author's SOURCE order
+     * (an authored `#id` before a class stays first, issue #304). Building the
+     * div appends the type class first, polluting the recorded order, so the
+     * parser sets the author's order explicitly afterwards.
+     *
+     * @param list<string> $order
+     */
+    public function setAttributeOrder(array $order): void
+    {
+        $this->attributeOrder = $order;
+    }
+
+    /**
+     * Merge a preceding block-attribute line's attributes as LEADING attributes
+     * (§15): the leading classes come first and its slots are ordered BEFORE the
+     * node's own, while the node's OWN attributes win on id/key conflict. Used
+     * when a `{#id}` line precedes a single-image paragraph, so the id lands on
+     * the promoted bare `<img>` (matching carve-js / carve-rs).
+     *
+     * @param array<string, string> $attributes
+     * @param list<string> $order
+     */
+    public function mergeLeadingAttributes(array $attributes, array $order): void
+    {
+        if ($attributes === []) {
+            return;
+        }
+        $own = $this->attributes;
+        $ownOrder = $this->attributeOrder;
+        // Classes accumulate leading-then-own.
+        if (isset($attributes['class'], $own['class'])) {
+            $own['class'] = trim($attributes['class'] . ' ' . $own['class']);
+        }
+        // Leading provides values the node lacks; the node's own win on conflict.
+        $this->attributes = array_merge($attributes, $own);
+        // Order: leading slots first, then the node's own not-yet-present slots.
+        $merged = $order;
+        foreach ($ownOrder as $slot) {
+            if (!in_array($slot, $merged, true)) {
+                $merged[] = $slot;
+            }
+        }
+        $this->attributeOrder = $merged;
     }
 
     public function hasAttribute(string $key): bool
@@ -241,7 +348,15 @@ abstract class Node
         if ($slot === 'class') {
             $slot = '.class';
         }
-        if (($slot === '.class' || $slot === '#id') && in_array($slot, $this->attributeOrder, true)) {
+        // EVERY slot is recorded once, at its first appearance. `keyValues`
+        // holds one entry per key, so a key listed twice made the two disagree
+        // about how many slots the source had - and a formatter walking `order`
+        // to rebuild the block emitted the key twice from a document that has
+        // one (carve-php#878). The guard covered `#id` and `.class` only, which
+        // is why a repeated id or class was already correct.
+        //
+        // The LAST value still wins; that is `$attributes`, not this list.
+        if (in_array($slot, $this->attributeOrder, true)) {
             return;
         }
         $this->attributeOrder[] = $slot;

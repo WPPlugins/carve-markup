@@ -131,7 +131,7 @@ class TreeConnectorGrid
 
         /** @var array<int, list<int|string>> $normalizedRows */
         $normalizedRows = array_map(
-            array_values(...),
+            \Closure::fromCallable('array_values'),
             $rows
         );
 

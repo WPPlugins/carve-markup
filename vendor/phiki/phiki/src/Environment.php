@@ -11,9 +11,15 @@ use Psr\SimpleCache\CacheInterface;
 
 class Environment
 {
-    public readonly GrammarRepository $grammars;
+    /**
+     * @readonly
+     */
+    public GrammarRepository $grammars;
 
-    public readonly ThemeRepository $themes;
+    /**
+     * @readonly
+     */
+    public ThemeRepository $themes;
 
     public ?CacheInterface $cache = null;
 

@@ -35,16 +35,33 @@ class IndentationHelper
      * nesting: a space advances one column, a tab advances to the next tab stop.
      * For space-only indentation both helpers return the same value.
      *
+     * `$cap` bounds the walk. The result is min(realColumns, $cap), so a caller
+     * that only compares the answer against a threshold can stop the scan there
+     * instead of walking an indentation run whose length it does not care about.
+     * Every nesting level re-measures the same run, so an unbounded walk costs
+     * O(depth) per line per level - half the character work of parsing a deep
+     * container (markup-carve/carve#752). Pick `$cap` by the comparison:
+     *
+     * - `>= t` and `< t` take `$cap = t`;
+     * - `=== t`, `<= t` and `> t` take `$cap = t + 1`.
+     *
+     * Both are exact: min(real, cap) and real compare identically against any
+     * threshold strictly below cap, and a tab that overshoots cap only
+     * saturates a value the comparison had already decided. Leave `$cap` null
+     * where the NUMBER itself is used rather than compared.
+     *
      * @param string $line The line to examine
+     * @param int|null $cap Stop the walk once this column is reached
      *
      * @return int The visual column where the first non-whitespace character sits
      */
-    public static function getLeadingColumns(string $line): int
+    public static function getLeadingColumns(string $line, ?int $cap = null): int
     {
         $col = 0;
         $len = strlen($line);
+        $i = 0;
 
-        for ($i = 0; $i < $len; $i++) {
+        while ($i < $len && ($cap === null || $col < $cap)) {
             if ($line[$i] === ' ') {
                 $col++;
             } elseif ($line[$i] === "\t") {
@@ -52,9 +69,14 @@ class IndentationHelper
             } else {
                 break;
             }
+            $i++;
         }
 
-        return $col;
+        if (LayoutWork::$on) {
+            LayoutWork::$gate += $i;
+        }
+
+        return $cap !== null && $col > $cap ? $cap : $col;
     }
 
     /**
@@ -144,19 +166,59 @@ class IndentationHelper
             if ($line[$i] === ' ') {
                 $col++;
                 $i++;
-            } elseif ($line[$i] === "\t") {
-                $col += self::TAB_STOP - ($col % self::TAB_STOP);
-                $i++;
-            } else {
+
+                continue;
+            }
+            if ($line[$i] !== "\t") {
                 break;
             }
+            $next = $col + self::TAB_STOP - ($col % self::TAB_STOP);
+            $i++;
+            // A TAB THAT STRADDLES THE BOUNDARY still advances to its stop, so
+            // the columns past $amount are indentation this line keeps - they
+            // come back as spaces. Consuming the whole tab silently dropped
+            // them: dedenting `<SPACE><TAB>- c` by 2 gave `- c` where four
+            // spaces gave `  - c`, so two markers written at the same column
+            // reached the nested parse at different ones and opened two lists
+            // (carve-php#890). PART 9 §24 C1 makes indentation a column claim,
+            // which a partial tab has to honor in both directions.
+            if ($next > $amount) {
+                if (LayoutWork::$on) {
+                    // The walk ($i) plus the copy ($len - $i): the whole line.
+                    LayoutWork::$strip += $len;
+                }
+
+                return str_repeat(' ', $next - $amount) . substr($line, $i);
+            }
+            $col = $next;
+        }
+
+        if (LayoutWork::$on) {
+            // The walk ($i) plus the copy ($len - $i): the whole line.
+            LayoutWork::$strip += $len;
         }
 
         return substr($line, $i);
     }
 
     /**
-     * Check if a line is blank (empty or whitespace only)
+     * Check if a line is blank.
+     *
+     * `blank_line = {whitespace}, newline` over `whitespace = ' ' | '\t'`
+     * (grammar.ebnf PART 2 and PART 7). SPACE and TAB, and nothing else: the
+     * production names two characters, so a line holding any third one is
+     * CONTENT however invisible that character renders.
+     *
+     * This was spelled `trim($line) === ''`, and PHP's default charlist is
+     * `" \t\n\r\0\x0B"` - it also admits U+000B LINE TABULATION and U+0000,
+     * neither of which appears in `whitespace`. A line holding only a vertical
+     * tab therefore ended a paragraph here while carve-rs read it as content
+     * (carve-php#963); the same charlist had already let a vertical tab through
+     * three other slots (carve-php#955). `\n` and `\r` cannot reach a line at
+     * all - the source is split on them first - and `\0` is replaced by U+FFFD
+     * before parsing, so U+000B is the one character the charlist actually
+     * moved. The rule is stated here rather than delegated, so the next
+     * character PHP decides to trim cannot move it again.
      *
      * @param string $line The line to check
      *
@@ -164,7 +226,48 @@ class IndentationHelper
      */
     public static function isBlankLine(string $line): bool
     {
-        return trim($line) === '';
+        return strspn($line, " \t") === strlen($line);
+    }
+
+    /**
+     * The same question asked from a byte OFFSET, without cutting the line.
+     *
+     * A walk that crosses a container prefix has to ask "is the rest of this
+     * line blank" once per level, and cutting the rest out to ask copies the
+     * tail every time - which is what made a line alternating a quote marker
+     * with a bullet cost the line length per level
+     * (markup-carve/carve-php#1437).
+     *
+     * NOT WRITTEN AS THE BODY OF `isBlankLine()`, and that is measured rather
+     * than tidy: `isBlankLine()` is asked on nearly every line the parser
+     * reads, and routing it through one more call cost about 5 percent on an
+     * ordinary document. The two are held together by
+     * `OffsetHeadsAgreeWithTheirParsersTest`, which asserts
+     * `isBlankLine($l) === isBlankFrom($l, 0)` over every byte, so the pair
+     * cannot drift without a test saying so.
+     */
+    public static function isBlankFrom(string $line, int $at): bool
+    {
+        return strspn($line, " \t", $at) === strlen($line) - $at;
+    }
+
+    /**
+     * The offset one past the last byte that `rtrim($line, " \t")` keeps.
+     *
+     * A walk carrying an offset needs the line's trimmed END as a number,
+     * because the end does NOT move as the offset advances: it is a property of
+     * the line and is computed once for a whole walk rather than once per
+     * level. `rtrim($line, " \t") === substr($line, 0, self::trimmedEnd($line))`
+     * is the identity this is written from.
+     */
+    public static function trimmedEnd(string $line): int
+    {
+        $length = strlen($line);
+        while ($length > 0 && ($line[$length - 1] === ' ' || $line[$length - 1] === "\t")) {
+            $length--;
+        }
+
+        return $length;
     }
 
     /**

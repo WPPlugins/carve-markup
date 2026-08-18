@@ -58,35 +58,146 @@ export function carveMediaDirective(src) {
 // them must be longer than theirs.
 const FENCE_CONTAINERS = new Set(['carveDiv', 'carveTabSet', 'carveTab']);
 
-function carveDivFenceLength(node) {
-    let maxInner = 0;
-    const scan = (n) => {
-        if (!n || typeof n !== 'object') return;
-        for (const child of n.content || []) {
-            if (FENCE_CONTAINERS.has(child?.type)) {
-                // The child's own fence length already covers its whole subtree,
-                // so recurse via carveDivFenceLength and don't descend again here.
-                maxInner = Math.max(maxInner, carveDivFenceLength(child));
-            } else {
-                scan(child);
-            }
-        }
-    };
-    scan(node);
+// Colon-fence width is LOCAL DEPTH: three at the top, one more per level
+// (carve#439, PART 9 section 12). A closer matches its opener's length exactly,
+// so nesting only needs the lengths to differ - and widening inward is what
+// `carve fmt` emits in every engine, so a document serialized here matches the
+// canonical form byte for byte.
+//
+// This used to scan a container's whole subtree and make the outer fence longer
+// than the deepest inner one, because an equal-or-greater closer meant an outer
+// container had to outrank everything below it. That is no longer true, and it
+// was never cheap: a container's width could not be known until its entire
+// subtree had been walked, which is the property that made a canonical writer
+// need to know its own maximum depth before it could emit its opening line.
+const CARVE_MIN_FENCE = 3;
 
-    return maxInner ? maxInner + 1 : 3;
+function carveDivFenceLength(depth) {
+    return CARVE_MIN_FENCE + depth;
 }
 
+// The ordered-marker TOKEN for one item: `1`, `a`, `iv`. `olType` is the style
+// the author used (`a`/`A` alphabetic, `i`/`I` roman, absent = decimal) and
+// `num` is that item's ordinal.
+//
+// The two styles OVERLAP on single letters, and the parser resolves the overlap
+// by looking at the following markers: `v.` alone is alphabetic 22, while
+// `v.` + `vi.` is roman 5, and `i.` + `j.` is alphabetic 9 where `i.` + `ii.` is
+// roman 1. So an ambiguous token is safe in a list of two or more items - the
+// next token always disambiguates - and unwritable in a ONE-item list, which
+// falls back to the decimal token: that changes the marker style but keeps the
+// ORDINAL, and a wrong number would be the worse of the two.
+function orderedToken(num, olType, itemCount) {
+    if (olType === 'a' || olType === 'A') {
+        if (num >= 1 && num <= 26 && (num !== 9 || itemCount > 1)) {
+            const letter = String.fromCharCode(96 + num);
+            return olType === 'A' ? letter.toUpperCase() : letter;
+        }
+        return String(num);
+    }
+    if (olType === 'i' || olType === 'I') {
+        const roman = toRoman(num);
+        if (roman && (roman.length > 1 || roman === 'i' || itemCount > 1)) {
+            return olType === 'I' ? roman.toUpperCase() : roman;
+        }
+        return String(num);
+    }
+    return String(num);
+}
+
+const ROMAN = [
+    [1000, 'm'], [900, 'cm'], [500, 'd'], [400, 'cd'], [100, 'c'], [90, 'xc'],
+    [50, 'l'], [40, 'xl'], [10, 'x'], [9, 'ix'], [5, 'v'], [4, 'iv'], [1, 'i'],
+];
+
+function toRoman(num) {
+    if (!Number.isInteger(num) || num < 1 || num > 3999) return null;
+    let rest = num, out = '';
+    for (const [value, token] of ROMAN) {
+        while (rest >= value) {
+            out += token;
+            rest -= value;
+        }
+    }
+    return out;
+}
+
+// Tiptap's Link extension FILLS IN `target` and `rel` on every link mark it
+// parses from HTML, so a document that went through an editor carries them
+// whether or not the author wrote anything. Writing them back turned every
+// ordinary `[t](/u)` into `[t](/u){target="_blank" rel="noopener noreferrer
+// nofollow"}` - attributes nobody authored, on the round trip that matters most.
+//
+// Only the stock DEFAULTS are dropped: a link that really does carry
+// `rel="me"` keeps it, and a Carve-authored `{target="x"}` arrives in
+// `carveKeyValues` rather than here, so it is never affected either way.
+const TIPTAP_LINK_DEFAULTS = { target: '_blank', rel: 'noopener noreferrer nofollow' };
+
+function linkAttrRun(attrs) {
+    if (!attrs) return attrs;
+    const out = { ...attrs };
+    for (const [key, value] of Object.entries(TIPTAP_LINK_DEFAULTS)) {
+        if (out[key] === value) delete out[key];
+    }
+    return out;
+}
+
+// `String.prototype.trim` strips U+00A0 - it is whitespace to JavaScript and
+// CONTENT to Carve, so trimming a serialized document with it silently deleted a
+// no-break space at either edge (the engine's own writer keeps it). Only ASCII
+// layout whitespace is structural here.
+const ASCII_EDGE_WS = /^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g;
+
+function trimSource(text) {
+    return text.replace(ASCII_EDGE_WS, '');
+}
+
+// Attributes of a `carveLinkRefDef` that ARE the definition line rather than an
+// authored attribute run on it.
+const LINK_REF_DEF_ATTR_KEYS = ['label', 'href', 'title'];
+
+// The same distinction for a `carveCitationDefinition`: `key` IS the definition
+// line, not part of the authored `{author= year=}` run that leads the entry.
+const CITATION_DEF_ATTR_KEYS = ['key'];
+
 export function serializeToCarve(doc) {
+    const preservedSource = doc?.attrs?.carveSource;
+    const preservedFingerprint = doc?.attrs?.carveFingerprint;
+    if (typeof preservedSource === 'string' && typeof preservedFingerprint === 'string') {
+        const clean = { ...doc };
+        delete clean.attrs;
+        if (pmFingerprint(clean) === preservedFingerprint) return preservedSource;
+    }
+    // A whole-document fallback is already exact Carve source. Sending it
+    // through the normal block joiner and edge trimmer would corrupt precisely
+    // the whitespace-sensitive documents for which the fallback exists.
+    if (doc?.type === 'doc' && doc.content?.length === 1 && doc.content[0]?.type === 'carveUnsupported') {
+        return doc.content[0].attrs?.carveSource || '';
+    }
+
     let output = '';
 
-    function serializeNode(node, depth = 0) {
+    // Reference links write their LABEL, so the definitions they point at have
+    // to be written too - otherwise the round trip turns a link into literal
+    // text, which is worse than the inline rewrite it replaces. Collected while
+    // serializing and emitted once at the end (carve-grammars#101).
+    //
+    // Position is not preserved: the author may have written the definition
+    // anywhere, and a definition is document-level metadata that renders
+    // nothing wherever it sits. What IS preserved is the reference FORM, which
+    // is what PART 12 section 3a keeps in the tree.
+    const referenceDefs = new Map();
+
+    // `indent` is the literal whitespace prefix (a string, not a depth counter)
+    // at which this node's own lines start - the width of the marker prefix
+    // actually written.
+    function serializeNode(node, indent = '', fenceDepth = 0) {
         if (!node) return;
 
         switch (node.type) {
             case 'doc':
                 (node.content || []).forEach((child, i) => {
-                    serializeNode(child, depth);
+                    serializeNode(child, indent, fenceDepth);
                     if (i < (node.content || []).length - 1) {
                         const curr = child.type;
                         const next = node.content[i + 1]?.type;
@@ -99,9 +210,12 @@ export function serializeToCarve(doc) {
                 });
                 break;
 
-            case 'paragraph':
-                output += serializeInline(node.content) + '\n';
+            case 'paragraph': {
+                const paragraphAttrs = serializeAttributes(node.attrs);
+                if (paragraphAttrs) output += paragraphAttrs + '\n';
+                output += serializeParagraphText(node.content) + '\n';
                 break;
+            }
 
             case 'heading': {
                 // Strict djot: block attributes live on the preceding line, never
@@ -117,29 +231,61 @@ export function serializeToCarve(doc) {
             case 'bulletList':
             case 'orderedList':
             case 'taskList':
+                const listAttrs = serializeAttributes(node.attrs, ['start', 'type', 'carveOlType', 'carveDelim', 'carveBareMarker', 'carveTight']);
+                if (listAttrs) output += listAttrs + '\n';
                 // A list is "loose" when an item holds more than one
                 // paragraph-level block. A nested sub-list does NOT count - an
                 // item of `paragraph + sublist` is still tight, so don't let it
                 // force blank lines that would turn the whole list loose.
-                const isLoose = (node.content || []).some((item) => {
+                // `carveTight` is what the author WROTE, and it decides where it
+                // is present: a list whose items hold one paragraph each is
+                // loose or tight purely by the blank lines between them, which
+                // no amount of looking at the items can recover.
+                const isLoose = node.attrs?.carveTight === false || (node.content || []).some((item) => {
                     const blocks = (item.content || []).filter(
                         (b) => !['bulletList', 'orderedList', 'taskList'].includes(b.type),
                     );
                     return blocks.length > 1;
                 });
                 let num = node.attrs?.start || 1;
+                // `carveOlType` carries the style from the Carve AST; `type` is what Tiptap's own
+                // OrderedList records when the editor is seeded from rendered
+                // HTML (`<ol type="a">`). Reading only the first lost every
+                // alphabetic and roman list on the WYSIWYG path.
+                const htmlType = /^[aAiI]$/.test(String(node.attrs?.type ?? '')) ? node.attrs.type : null;
+                const olType = node.attrs?.carveOlType || htmlType;
+                const delim = node.attrs?.carveDelim === ')' ? ')' : '.';
                 (node.content || []).forEach((item, i) => {
-                    const indent = '  '.repeat(depth);
-                    if (node.type === 'bulletList') {
-                        output += indent + '- ';
-                    } else if (node.type === 'orderedList') {
-                        output += indent + num + '. ';
+                    // The marker splits in two around the attribute slot: a
+                    // marker attribute goes directly after the marker CHARACTER
+                    // and before the separating space, so a task item is
+                    // `-{.c} [ ] text` and never `- [ ]{.c} text` - the latter
+                    // makes the brace run an inline span on the item's text.
+                    let marker, taskBox = '';
+                    if (node.type === 'orderedList') {
+                        marker = (node.attrs?.carveBareMarker ? '' : orderedToken(num, olType, (node.content || []).length)) + delim;
                         num++;
                     } else if (node.type === 'taskList') {
-                        const checked = item.attrs?.checked ? 'x' : ' ';
-                        output += indent + '- [' + checked + '] ';
+                        marker = '-';
+                        taskBox = '[' + (item.attrs?.checked ? 'x' : ' ') + '] ';
+                    } else {
+                        marker = '-';
                     }
-                    serializeListItem(item, depth);
+                    // Written with NO space before the brace. A SPACE there
+                    // (`- {.c} item`) is a different document: the brace is then
+                    // content, either literal text or a block-attribute line for
+                    // what follows (corpus 90-list-item-attributes-7, 172).
+                    const markerAttrs = serializeAttributes(item.attrs, ['checked']);
+                    const prefix = marker + markerAttrs + ' ';
+                    output += indent + prefix + taskBox;
+                    // The content column is measured from the prefix ACTUALLY
+                    // written, attributes included - that is how the engine this
+                    // round trip is checked against reads it back, and indenting
+                    // a continuation to the bare marker width would dedent the
+                    // block out of an attributed item. Which reading is correct
+                    // is open (markup-carve/carve#711); the task checkbox is
+                    // content either way, so it never counts.
+                    serializeListItem(item, indent + ' '.repeat(prefix.length));
                     // Add blank line between items in loose lists
                     if (isLoose && i < (node.content || []).length - 1) {
                         output += '\n';
@@ -148,6 +294,8 @@ export function serializeToCarve(doc) {
                 break;
 
             case 'blockquote':
+                const quoteAttrs = serializeAttributes(node.attrs);
+                if (quoteAttrs) output += quoteAttrs + '\n';
                 // Serialize each child block with proper blank line separation
                 (node.content || []).forEach((child, i) => {
                     const childText = serializeNodeToString(child);
@@ -168,11 +316,32 @@ export function serializeToCarve(doc) {
                 // Strip one trailing newline from the code text (carve-php renders
                 // <code>…\n</code>) so we don't emit a blank line before the fence.
                 const code = (node.content || []).map(c => c.text || '').join('').replace(/\n$/, '');
-                output += '```' + lang + '\n' + code + '\n```\n';
+                const longest = (code.match(/`+/g) || []).reduce((max, run) => Math.max(max, run.length), 0);
+                const fence = '`'.repeat(Math.max(3, longest + 1));
+                const header = node.attrs?.carveHeader != null ? ` "${String(node.attrs.carveHeader).replace(/"/g, '\\"')}"` : '';
+                const label = node.attrs?.carveLabel != null ? ` [${String(node.attrs.carveLabel).replace(/]/g, '\\]')}]` : '';
+                // A fence title reaches the loader TWICE: as `header` and, derived
+                // from it, as a `title` key. Written from both, the round trip
+                // grew an attribute line the author never wrote - `` ```php "T" ``
+                // came back as `{title="T"}` above the same fence. It went
+                // unnoticed because the reparsed key/values matched either way;
+                // the run's authored ORDER is what made it visible
+                // (markup-carve/carve-grammars#240).
+                const runAttrs = { ...node.attrs };
+                if (node.attrs?.carveHeader != null
+                    && runAttrs.carveKeyValues?.title === node.attrs.carveHeader) {
+                    const { title, ...rest } = runAttrs.carveKeyValues;
+                    runAttrs.carveKeyValues = Object.keys(rest).length ? rest : null;
+                }
+                const blockAttrs = serializeAttributes(runAttrs, ['language', 'carveLanguageRaw', 'carveHeader', 'carveLabel']);
+                if (blockAttrs) output += blockAttrs + '\n';
+                output += fence + lang + header + label + '\n' + code + '\n' + fence + '\n';
                 break;
             }
 
             case 'horizontalRule':
+                const ruleAttrs = serializeAttributes(node.attrs);
+                if (ruleAttrs) output += ruleAttrs + '\n';
                 output += '---\n';
                 break;
 
@@ -205,6 +374,7 @@ export function serializeToCarve(doc) {
                 // text survives losslessly. An empty title is meaningful, and
                 // a bare ::: cannot carry a title.
                 const rawDivTitle = node.attrs?.title;
+                const rawDivLabel = node.attrs?.label;
                 let divTitle = '';
                 if (divClass && rawDivTitle != null) {
                     const t = String(rawDivTitle);
@@ -214,11 +384,33 @@ export function serializeToCarve(doc) {
                         divTitle = ' "' + t + '"';
                     }
                 }
-                const divFence = ':'.repeat(carveDivFenceLength(node));
-                output += divFence + (divClass ? ' ' + divClass : '') + divTitle + '\n';
+                const divFence = ':'.repeat(carveDivFenceLength(fenceDepth));
+                const divLabel = rawDivLabel != null && rawDivLabel !== ''
+                    ? ' [' + String(rawDivLabel).replace(/]/g, '\\]') + ']'
+                    : '';
+                // `carveTyped` is how the class was WRITTEN: as the kind word on
+                // the opener, or in an attribute run above a bare fence. Both
+                // are `carveDiv`, and guessing from the class rewrote every
+                // attributed div as a typed one - a different document.
+                const divTyped = node.attrs?.carveTyped !== false;
+                // Everything the opener does not carry goes on the attribute
+                // line, id and key/values included. Nothing wrote them at all
+                // before, so `{#s}` above a container was dropped in silence.
+                // The opener carries the KIND, which is the first class; any
+                // further class the author wrote in an attribute run goes back
+                // on the attribute line, where it came from.
+                const divClasses = String(divClass).split(/\s+/).filter(Boolean);
+                const divKind = divTyped ? (divClasses[0] || '') : '';
+                const divRestClasses = divTyped ? divClasses.slice(1) : divClasses;
+                const divAttrLine = serializeAttributes(
+                    { ...node.attrs, class: divRestClasses.join(' ') },
+                    ['title', 'label', 'carveTyped'],
+                );
+                if (divAttrLine) output += divAttrLine + '\n';
+                output += divFence + (divKind ? ' ' + divKind : '') + divTitle + divLabel + '\n';
                 // Serialize children with blank line separation (like doc level)
                 (node.content || []).forEach((child, i) => {
-                    serializeNode(child, depth);
+                    serializeNode(child, indent, fenceDepth + 1);
                     if (i < (node.content || []).length - 1) {
                         const curr = child.type;
                         const next = node.content[i + 1]?.type;
@@ -233,10 +425,10 @@ export function serializeToCarve(doc) {
                 break;
 
             case 'carveTabSet': {
-                const setFence = ':'.repeat(carveDivFenceLength(node));
+                const setFence = ':'.repeat(carveDivFenceLength(fenceDepth));
                 output += setFence + ' tabs\n';
                 (node.content || []).forEach((child, i) => {
-                    serializeNode(child, depth);
+                    serializeNode(child, indent, fenceDepth + 1);
                     // Tabs are always distinct-type siblings, so separate them
                     // with a blank line (matching authored `::: tab` blocks).
                     if (i < (node.content || []).length - 1) output += '\n';
@@ -254,16 +446,16 @@ export function serializeToCarve(doc) {
                 const label = node.attrs?.label != null ? String(node.attrs.label) : null;
                 if (label !== null && label !== '' && !label.includes(']') && !label.includes('\n')) {
                     opener += ' [' + label + ']';
-                } else if (label !== null) {
+                } else if (label !== null && label !== '') {
                     const l = label.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
                     tabAttrs.push('label="' + l + '"');
                 }
                 if (node.attrs?.selected) tabAttrs.push('selected');
                 if (tabAttrs.length) output += '{' + tabAttrs.join(' ') + '}\n';
-                const tabFence = ':'.repeat(carveDivFenceLength(node));
+                const tabFence = ':'.repeat(carveDivFenceLength(fenceDepth));
                 output += tabFence + opener + '\n';
                 (node.content || []).forEach((child, i) => {
-                    serializeNode(child, depth);
+                    serializeNode(child, indent, fenceDepth + 1);
                     if (i < (node.content || []).length - 1) {
                         const curr = child.type;
                         const next = node.content[i + 1]?.type;
@@ -287,13 +479,182 @@ export function serializeToCarve(doc) {
                 break;
             }
 
+            case 'carveUnsupported': {
+                output += node.attrs?.carveSource || '';
+                if (output && !output.endsWith('\n')) output += '\n';
+                break;
+            }
+
+            case 'carveFigure': {
+                const figureAttrs = serializeAttributes(node.attrs);
+                if (figureAttrs) output += figureAttrs + '\n';
+                const content = node.content || [];
+                for (const child of content) serializeNode(child, indent, fenceDepth);
+                break;
+            }
+
+            case 'carveFigureGroup': {
+                // A composite figure (PART 9 §4c). The opener is BARE - fence,
+                // separator, the kind word - or it is not this production at
+                // all: `::: figure "T"` and `::: figure [g]` parse as generic
+                // containers, so a title or a label written here would not come
+                // back as a group. Group attributes ride the preceding
+                // attribute line, exactly as they do on a div.
+                const groupAttrs = serializeAttributes(node.attrs);
+                if (groupAttrs) output += groupAttrs + '\n';
+                const groupContent = node.content || [];
+                // The trailing carveCaption is the GROUP caption and belongs
+                // below the closer - the one thing that makes this container
+                // different from every other `:::` in this file. Nothing else
+                // can be a bare caption here: a `^ ` line inside the body
+                // attaches to its local host or is an ordinary paragraph.
+                const last = groupContent[groupContent.length - 1];
+                const groupCaption = last?.type === 'carveCaption' ? last : null;
+                const panels = groupCaption ? groupContent.slice(0, -1) : groupContent;
+                const groupFence = ':'.repeat(carveDivFenceLength(fenceDepth));
+                output += groupFence + ' figure\n';
+                panels.forEach((child, i) => {
+                    serializeNode(child, indent, fenceDepth + 1);
+                    // Panels are captioned blocks; without the blank line the
+                    // next panel's first line continues the previous caption.
+                    if (i < panels.length - 1) output += '\n';
+                });
+                output += groupFence + '\n';
+                if (groupCaption) serializeNode(groupCaption, indent, fenceDepth);
+                break;
+            }
+
+            case 'carveSection': {
+                // A wrapper that writes nothing of its own, so its children need
+                // the same blank line between them that they would get at the
+                // top level - without it a section's heading and body came back
+                // glued together.
+                const children = node.content || [];
+                children.forEach((child, i) => {
+                    serializeNode(child, indent, fenceDepth);
+                    if (i < children.length - 1) output += '\n';
+                });
+                break;
+            }
+
+            case 'carveFrontmatter': {
+                const format = node.attrs?.format || 'yaml';
+                const opener = format === 'yaml' ? '---' : `---${format}`;
+                const content = node.attrs?.content || '';
+                output += `${opener}\n${content}${content.endsWith('\n') ? '' : '\n'}---\n`;
+                break;
+            }
+
+            case 'carveLinkRefDef': {
+                const label = node.attrs?.label || '';
+                const title = node.attrs?.title != null ? ` "${escapeTitle(String(node.attrs.title))}"` : '';
+                const attributes = serializeAttributes(node.attrs, LINK_REF_DEF_ATTR_KEYS);
+                output += `[${label}]: ${node.attrs?.href || ''}${title}`
+                    + (attributes ? ` ${attributes}` : '') + '\n';
+                // The definition is written HERE, where the author put it, so
+                // the collector that re-derives definitions from the references
+                // resolving them must not append a second copy at the end.
+                referenceDefs.set(label, null);
+                break;
+            }
+
+            case 'carveCitationDefinition': {
+                // `[@key]: {metadata} entry`. The metadata block LEADS the
+                // entry text here, unlike the link reference definition above
+                // where the authored run trails the destination.
+                const attributes = serializeAttributes(node.attrs, CITATION_DEF_ATTR_KEYS);
+                const entry = serializeInline(node.content);
+                output += `[@${node.attrs?.key || ''}]:`
+                    + (attributes ? ` ${attributes}` : '')
+                    + (entry ? ` ${entry}` : '') + '\n';
+                break;
+            }
+
+            case 'carveCaption':
+                if (node.attrs?.short) break;
+                output += '^ ' + serializeInline(node.content) + '\n';
+                break;
+
+            case 'carveRawBlock': {
+                const raw = (node.content || []).map(child => child.text || '').join('').replace(/\n$/, '');
+                const longest = (raw.match(/`+/g) || []).reduce((max, run) => Math.max(max, run.length), 0);
+                const fence = '`'.repeat(Math.max(3, longest + 1));
+                output += `${fence}=${node.attrs?.format || ''}\n${raw}\n${fence}\n`;
+                break;
+            }
+
+            case 'carveComment': {
+                const comment = (node.content || []).map(child => child.text || '').join('');
+                if (!node.attrs?.block && !comment.includes('\n')) {
+                    output += `%%${comment ? ` ${comment}` : ''}\n`;
+                    break;
+                }
+                // A comment closes on a percent fence at least as wide as its
+                // opener. Widen past every run in the body so edited content
+                // can never terminate the block early.
+                const longest = (comment.match(/%+/g) || []).reduce((max, run) => Math.max(max, run.length), 0);
+                const fence = '%'.repeat(Math.max(3, longest + 1));
+                output += `${fence}\n${comment}${comment.endsWith('\n') || !comment ? '' : '\n'}${fence}\n`;
+                break;
+            }
+
+            case 'carveLineBlock': {
+                const mode = node.attrs?.mode === '\\' ? '\\' : '|';
+                output += `::: ${mode}\n`;
+                for (const [childIndex, child] of (node.content || []).entries()) {
+                    if (childIndex > 0) output += '\n';
+                    if (child.type === 'paragraph') {
+                        let line = '';
+                        for (const inline of child.content || []) {
+                            if (inline.type === 'hardBreak') {
+                                line += '\n';
+                            } else {
+                                line += serializeInline([inline]);
+                            }
+                        }
+                        output += line + '\n';
+                    } else {
+                        serializeNode(child, indent, fenceDepth + 1);
+                    }
+                }
+                output += ':::\n';
+                break;
+            }
+
             case 'carveFootnoteDefinition': {
                 const fnLabel = node.attrs?.label || 'note';
-                const paras = (node.content || []).map(b => serializeInline(b.content || []));
-                // First paragraph on the marker line; further paragraphs are
-                // indented continuation lines.
-                output += '[^' + fnLabel + ']: ' + (paras.shift() || '') + '\n';
-                paras.forEach(p => { output += '  ' + p + '\n'; });
+                const content = node.content || [];
+                // The body's own continuation column, fixed regardless of the
+                // label's width or the source's original indentation (verified
+                // against carve-js's own writer, which canonicalizes on 3).
+                const bodyIndent = '   ';
+                // The lead paragraph sits on the marker line itself; any block
+                // after it - a second paragraph, a table, a list, anything
+                // `serializeNodeToString` can render - is serialized standalone
+                // and indented to the body column, the same pattern
+                // `serializeListItem` uses for a list item's own non-lead
+                // blocks. A body whose first block ISN'T a plain paragraph (no
+                // faithful "marker line" text) still opens the marker line, just
+                // with nothing on it.
+                let startIndex = 0;
+                if (content.length === 0) {
+                    // A bare `[^label]:` is paragraph text, not a footnote
+                    // definition. PART 11 §7b gives the empty AST body this
+                    // explicit spelling so the definition survives reparsing.
+                    output += '[^' + fnLabel + ']: {empty}\n';
+                } else if (content[0]?.type === 'paragraph') {
+                    output += '[^' + fnLabel + ']: ' + serializeParagraphText(content[0].content) + '\n';
+                    startIndex = 1;
+                } else {
+                    output += '[^' + fnLabel + ']:\n';
+                }
+                for (let i = startIndex; i < content.length; i++) {
+                    output += '\n';
+                    const blockText = serializeNodeToString(content[i]);
+                    blockText.split('\n').forEach((line) => {
+                        output += (line ? bodyIndent + line : '') + '\n';
+                    });
+                }
                 break;
             }
 
@@ -357,17 +718,36 @@ export function serializeToCarve(doc) {
                 }
                 if (ci >= cells.length) break;
                 const cell = cells[ci++];
+                if (cell.attrs?.carveSpanMarker) {
+                    out.push({ header: Boolean(cell.type === 'tableHeader'), content: cell.attrs.carveSpanMarker });
+                    col++;
+                    continue;
+                }
                 const colspan = cell.attrs?.colspan || 1;
                 const rowspan = cell.attrs?.rowspan || 1;
                 const header = cell.type === 'tableHeader';
                 const content = (cell.content || [])
-                    .map(p => serializeInline(p.content))
+                    .map(p => (p.content || []).map(inline => {
+                        let rendered = serializeInline([inline]);
+                        // Pipes inside code spans are literal already: escaping
+                        // one there adds a real backslash to the code payload.
+                        // Every other inline form still needs table-delimiter
+                        // protection.
+                        const isCode = inline.type === 'text'
+                            && (inline.marks || []).some(mark => mark.type === 'code');
+                        // Bare superscript-looking text (`^2^`) is literal in
+                        // Carve; only the braced `{^2^}` form is a mark. The
+                        // generic prose escaper is intentionally conservative,
+                        // but retaining that escape changes the parsed AST.
+                        if (inline.type === 'text' && !(inline.marks || []).length) {
+                            rendered = rendered.replace(/\\\^/g, '^');
+                        }
+                        return isCode ? rendered : rendered.replace(/\|/g, '\\|');
+                    }).join(''))
                     .join(' ')
-                    // A cell is one line; fold newlines and escape pipes so a `|`
-                    // in the text is not read as a column separator.
-                    .replace(/\n/g, ' ')
-                    .replace(/\|/g, '\\|');
-                out.push({ header, content });
+                    // A table cell occupies one physical line.
+                    .replace(/\n/g, ' ');
+                out.push({ header, content, align: cell.attrs?.textAlign || null, attrs: cell.attrs });
                 if (rowspan > 1) rowspanCarry[col] = rowspan - 1;
                 col++;
                 for (let k = 1; k < colspan; k++) {
@@ -378,9 +758,15 @@ export function serializeToCarve(doc) {
             }
             let line = '';
             for (const c of out) {
-                line += (c.header ? '|= ' : '| ') + c.content + ' ';
+                const align = c.align === 'left' ? '<' : c.align === 'right' ? '>' : c.align === 'center' ? '~' : '';
+                const cellAttrs = serializeAttributes(c.attrs, ['colspan', 'rowspan', 'colwidth', 'textAlign', 'carveSpanMarker']);
+                // A cell attribute run sits immediately after `|`, before the
+                // header/alignment marker: `|{.hot}= value`. Putting it after
+                // `=` makes the braces literal cell text.
+                line += '|' + cellAttrs + (c.header ? '=' : '') + align + ' ' + c.content + ' ';
             }
-            output += line + '|\n';
+            const rowAttrs = serializeAttributes(row.attrs, ['textAlign']);
+            output += line + '|' + rowAttrs + '\n';
         });
     }
 
@@ -390,47 +776,268 @@ export function serializeToCarve(doc) {
         serializeNode(node);
         const result = output;
         output = oldOutput;
-        return result.trim();
+        return trimSource(result);
     }
 
-    function serializeListItem(item, depth) {
+    function serializeListItem(item, contentIndent) {
         const content = item.content || [];
+        // `contentIndent` is this item's content column: the marker (`- ` /
+        // `1. ` / `- [ ] `) was already emitted by the caller, which measured
+        // its width. Every FOLLOWING block must be indented to that column to
+        // stay in the item; a shallower block dedents out of the list, and a
+        // block type not recognized here (code, quote, div, table) was dropped
+        // entirely.
+        const isList = (type) => ['bulletList', 'orderedList', 'taskList'].includes(type);
         content.forEach((child, i) => {
-            if (child.type === 'paragraph') {
-                output += serializeInline(child.content) + '\n';
-                // Blank line before a following *paragraph-level* block (loose
-                // item), but NOT before a nested list - that stays tight
-                // (`- b` directly followed by `  - c`).
-                const next = content[i + 1];
-                if (next && !['bulletList', 'orderedList', 'taskList'].includes(next.type)) {
-                    output += '\n';
-                }
-            } else if (['bulletList', 'orderedList', 'taskList'].includes(child.type)) {
-                serializeNode(child, depth + 1);
-                // Add blank line after nested list if followed by more content
-                if (i < content.length - 1) {
-                    output += '\n';
-                }
+            if (i === 0 && child.type === 'paragraph') {
+                // Lead paragraph sits on the marker line already emitted - but
+                // only its FIRST line does. A soft break puts every later line
+                // at column 0, where a block opener stops being text
+                // (carve-grammars#145).
+                output += escapeContinuationOpeners(serializeInline(child.content)) + '\n';
+            } else if (isList(child.type)) {
+                // A nested list opens at the parent's content column, so its
+                // own markers are emitted at that indent.
+                serializeNode(child, contentIndent);
+            } else {
+                // Any other block (a second+ paragraph, code block, quote,
+                // div, table, ...) is serialized standalone and indented to
+                // the content column so it stays inside the item.
+                const blockText = serializeNodeToString(child);
+                blockText.split('\n').forEach(line => {
+                    output += (line ? contentIndent + line : '') + '\n';
+                });
+            }
+            // Separate blocks with a blank line (loose item), EXCEPT keep a
+            // nested list tight directly under its lead - Carve nests a
+            // content-column sublist marker without a blank line, and adding
+            // one would render the list loose.
+            const next = content[i + 1];
+            if (next && !isList(next.type)) {
+                output += '\n';
             }
         });
     }
 
-    function serializeInline(content) {
+    // A block-level paragraph is always written flush at column 0 (or right
+    // after a container's own marker/prefix, which itself occupies column 0),
+    // so its escaped text is exactly where a `[label]:` / `[^label]:` shaped
+    // run would also be read as a document- or footnote-level DEFINITION.
+    // `escapeStructural` guards that by escaping the opening `[`, but the
+    // backslash reparses into an `escaped_text` + `text` pair where the
+    // original (typically written with no backslash at all, just enough
+    // indentation to not be column 0) held a single plain `text` node - so a
+    // strict AST comparison sees a difference that isn't really there
+    // (carve-grammars#121). A single leading space defeats the same column-0
+    // read without the escape machinery, and reparses to the original shape.
+    // Only the colon-suffixed (definition) shape needs this: the other
+    // bracket shapes `\[text](`, `\[text][`, `\[text]{` are ordinary INLINE
+    // link/reference/span syntax, recognized at any column, so they still
+    // need the real escape.
+    //
+    // The literal space can't always be written directly: when this
+    // paragraph ends up being the very first thing in the whole document,
+    // `trimSource`'s final edge trim (below) strips exactly that leading
+    // space back off before it ever reaches the parser - so only THAT one
+    // position needs a stand-in. The stand-in is a long, deliberately
+    // unlikely string so a real document's own text is never mistaken for
+    // it, and it is only ever swapped back at the exact front of the
+    // output (never a global replace), so an authored occurrence of the
+    // same text anywhere else in the document is left untouched.
+    const LEADING_DEFINITION_ESCAPE = /^\\\[[^\]\n]*\]:/;
+    const LEADING_SPACE_SENTINEL = 'carve-grammars#121-leading-space';
+
+    // A BLOCK OPENER at the start of a paragraph line has to be escaped, or the
+    // line stops being part of the paragraph.
+    //
+    // Every line of a serialized paragraph lands at column 0 - the first after
+    // whatever container prefix precedes it, the rest after a soft break with
+    // nothing at all. So a line beginning `> ` or `# ` reparses as a block
+    // quote or a heading, and the text that was INSIDE the paragraph is gone
+    // from it: `1. a` + four spaces + `> quote` came back as `1. a` / `> quote`,
+    // which is a list item and a block quote beside it rather than one item
+    // holding a soft break (carve-grammars#145).
+    //
+    // Re-emitting the original indentation is not the fix, and measuring says
+    // so: the source's four spaces reach column 4, one PAST the item's content
+    // column of 3, and writing three spaces instead makes the line a nested
+    // quote - a different document again. The ProseMirror doc does not record
+    // the column either. Escaping is what states "this is text", at any column.
+    //
+    // Only the openers that actually take a line at column 0 are escaped. A
+    // bullet or an ordered marker is deliberately NOT here: §10 says a list
+    // marker does not interrupt a paragraph, so `- b` on a soft-break line is
+    // already text and escaping it would add a backslash the reader sees.
+    // Scoped to a LIST ITEM's lead paragraph, and to lines after a soft break
+    // within it. Both halves of that scope are measured, not assumed:
+    //
+    //   - the first line sits on the marker line the caller already emitted, so
+    //     its position is that caller's business;
+    //   - a paragraph inside a BLOCK QUOTE is not at column 0 either, because
+    //     the quote prefixes every line with `> ` - corpus 210 (`> ok` /
+    //     `>bad`) turns `>bad` into `> \>bad` under a blanket rule, which is a
+    //     backslash the reader sees and a document that no longer reparses to
+    //     itself.
+    //
+    // A list item's continuation line is the case where nothing precedes it.
+    // `>` and `#` ONLY, and the set is measured rather than reasoned:
+    //
+    //   - `^` is the caption marker, and escaping it is the defect that kept
+    //     207/209/231 out of coverage in the first place - a caption is its own
+    //     block and the caller that emits it owns the marker;
+    //   - `|`, `~`, `:::`, `%%`, `---` and `===` produced no round-trip that
+    //     was broken without them, so escaping them would only add backslashes
+    //     a reader sees.
+    //
+    // Widening this set is a measurement, not a judgement: add a case that
+    // loses its paragraph without the escape, then add the character.
+    const CONTINUATION_BLOCK_OPENER = /\n([>#])/g;
+
+    function escapeContinuationOpeners(text) {
+        // A single SPACE, not a backslash. Both keep the line as text - the
+        // engines render `1. a` + ` > quote` and `1. a` + `\> quote`
+        // identically - but a backslash reparses into an `escaped_text` node
+        // beside a `text` one where the source held a single `text`, so a
+        // strict AST comparison reports a difference that is not one. That is
+        // the same trade carve-grammars#121 made for a leading `[label]:`, and
+        // for the same reason.
+        //
+        // One space is below every item's content column (the shallowest is 2,
+        // for `- `), so the line stays a lazy continuation rather than becoming
+        // the block it would be at that column.
+        return text.replace(CONTINUATION_BLOCK_OPENER, (match, opener) => '\n ' + opener);
+    }
+
+    function serializeParagraphText(content) {
+        const text = serializeInline(content);
+        if (LEADING_DEFINITION_ESCAPE.test(text)) {
+            // A real leading space is safe here UNLESS this paragraph is
+            // about to be the first thing written to `output` at all - only
+            // then can the final edge trim reach it.
+            return (output === '' ? LEADING_SPACE_SENTINEL : ' ') + text.slice(1);
+        }
+        return text;
+    }
+
+    function serializeInline(rawContent) {
+        // An inline ATOM inside a MARK - `[see </#H>](/u)`, `*:rocket:*` - carries
+        // that mark like any other inline node, but only the text branch below
+        // knows how to write a mark's delimiters. So the atom was written after
+        // the link instead of inside it (`[see ](/u)</#H>`), and an emphasis
+        // around one was dropped entirely (`*:rocket:*` -> `:rocket:`). Spell
+        // each such atom on its own (no marks, so this recursion terminates) and
+        // hand the result to the text path as a verbatim run that still carries
+        // the marks.
+        const content = (rawContent || []).map((node) => (
+            node && node.type !== 'text' && (node.marks || []).length
+                ? {
+                    type: 'text',
+                    text: serializeInline([{ ...node, marks: [] }]),
+                    marks: node.marks,
+                    carveVerbatim: true,
+                }
+                : node
+        ));
         if (!content) return '';
         let result = '';
 
+        const referenceLinkAt = (index) => {
+            const candidate = content[index];
+            if (candidate?.type !== 'text') return null;
+            const mark = (candidate.marks || []).find((item) => item.type === 'link');
+            return typeof mark?.attrs?.carveRef === 'string' && mark.attrs.carveRef !== '' ? mark : null;
+        };
+        const markAt = (index, type) => {
+            const candidate = content[index];
+            return candidate?.type === 'text'
+                ? (candidate.marks || []).find((item) => item.type === type) || null
+                : null;
+        };
+        const sameMark = (left, right) => Boolean(left && right
+            && pmFingerprint(left.attrs || {}) === pmFingerprint(right.attrs || {}));
+        const sameReferenceLink = (left, right) => {
+            if (!left || !right) return false;
+            const keys = ['href', 'title', 'carveRef', 'carveRawRef', 'carveReferenceDefinition'];
+            return keys.every((key) => (left.attrs?.[key] ?? '') === (right.attrs?.[key] ?? ''));
+        };
+
         content.forEach((node, idx) => {
+            if (node.type === 'carveInlineNote') {
+                // A note's content recognizes NO note (carve corpus 309), so a
+                // `[^label]` inside the body is literal text there and the
+                // structural escaper's `\\[^` is not only unnecessary but
+                // wrong - it re-spells text the author wrote plain.
+                const body = serializeInline(node.content).replace(/\\\[(?=\^)/g, '[');
+                result += '^[' + body + ']' + serializeAttributes(node.attrs, []);
+                return;
+            }
+            if (node.type === 'carveRawInline') {
+                const raw = node.attrs?.content || '';
+                const longest = (raw.match(/`+/g) || []).reduce((m, run) => Math.max(m, run.length), 0);
+                const fence = '`'.repeat(longest + 1);
+                result += `${fence}${raw}${fence}{=${node.attrs?.format || ''}}`
+                    + serializeAttributes(node.attrs, ['content', 'format']);
+                return;
+            }
+            if (node.type === 'carveLiteral') {
+                const literal = node.attrs?.content || '';
+                const longest = (literal.match(/`+/g) || []).reduce((m, run) => Math.max(m, run.length), 0);
+                const fence = '`'.repeat(longest + 1);
+                result += `!${fence}${literal}${fence}` + serializeAttributes(node.attrs, ['content']);
+                return;
+            }
+            if (node.type === 'carveSubstitution') {
+                result += `{~${node.attrs?.oldText || ''}~>${node.attrs?.newText || ''}~}`
+                    + serializeAttributes(node.attrs, ['oldText', 'newText']);
+                return;
+            }
+            if (node.type === 'carveInlineExtension') {
+                result += `:${node.attrs?.name || ''}[${serializeInline(node.content)}]`
+                    + serializeAttributes(node.attrs, ['name']);
+                return;
+            }
+            if (node.type === 'carveSymbol') {
+                result += `:${node.attrs?.name || ''}:` + serializeAttributes(node.attrs, ['name']);
+                return;
+            }
+            if (node.type === 'carveCitation') {
+                result += (node.attrs?.raw || '')
+                    + serializeAttributes(node.attrs, ['raw', 'integral', 'items']);
+                return;
+            }
+            if (node.type === 'carveCrossref') {
+                result += `</#${node.attrs?.target || ''}>` + serializeAttributes(node.attrs, ['target']);
+                return;
+            }
+            if (node.type === 'carveCommentInline') {
+                // Inline comments require a separating space. Without it,
+                // mounting `text %% note` and serializing produced
+                // `text%% note`, which reparses as visible paragraph text.
+                if (result && !/\s$/.test(result)) result += ' ';
+                result += `%%${node.attrs?.content ? ` ${node.attrs.content}` : ''}`;
+                return;
+            }
+            if (node.type === 'carveUnsupportedInline') {
+                result += node.attrs?.carveSource || '';
+                return;
+            }
+            if (node.type === 'carveEmptyMark') {
+                result += emptyMarkSource(node.attrs);
+                return;
+            }
             if (node.type === 'text') {
                 let text = node.text || '';
                 const marks = node.marks || [];
 
                 // Check each mark type
-                const hasCode = marks.some(m => m.type === 'code');
+                const codeMark = marks.find(m => m.type === 'code');
+                const hasCode = !!codeMark;
                 const hasBold = marks.some(m => m.type === 'bold');
                 const hasItalic = marks.some(m => m.type === 'italic');
                 const hasHighlight = marks.some(m => m.type === 'highlight');
                 const hasDelete = marks.some(m => m.type === 'carveDelete');
                 const hasInsert = marks.some(m => m.type === 'carveInsert');
+                const hasCriticComment = marks.some(m => m.type === 'carveCriticComment');
                 const hasSup = marks.some(m => m.type === 'superscript');
                 const hasSub = marks.some(m => m.type === 'subscript');
                 const hasStrike = marks.some(m => m.type === 'strike');
@@ -440,13 +1047,41 @@ export function serializeToCarve(doc) {
                 const abbr = marks.find(m => m.type === 'carveAbbreviation');
 
                 // Apply marks from innermost to outermost.
-                // Tokens target carve-php's PARSER (the contract): `code`, ,,sub,,,
-                // ^sup^, {+ins+}, {-del-}, ~strike~ -> <s>, ==mark==, _underline_,
-                // /em/, *strong*.
+                // Tokens target carve-php's PARSER (the contract): `code`,
+                // braced {,sub,} / {^sup^}, {+ins+}, {-del-}, ~strike~ -> <s>,
+                // =mark=, _underline_, /em/, *strong*.
                 const isEmphasized = hasBold || hasItalic || hasUnderline || hasStrike
                     || hasHighlight || hasSup || hasSub;
+
+                // An AUTOLINK is its own text and its content is LITERAL, so its
+                // form is decided BEFORE any escaping or mark wrapper is applied:
+                // the escaped label would no longer match the target (`<…/a*b*>`),
+                // and wrapping has to happen OUTSIDE the angle brackets so
+                // `*<https://e.com>*` keeps its emphasis.
+                const autoRaw = node.text || '';
+                const autoTarget = link?.attrs?.href || '';
+                const writeAutolink = !!link?.attrs?.carveAutolink
+                    && !link.attrs?.title
+                    && (autoRaw === autoTarget || 'mailto:' + autoRaw === autoTarget)
+                    // `>` would close the form early and whitespace ends it.
+                    && autoRaw !== '' && !/[>\s]/.test(autoRaw);
                 let t;
-                if (hasCode) {
+                if (writeAutolink) {
+                    t = '<' + autoRaw + '>';
+                } else if (node.carveVerbatim) {
+                    // An inline ATOM that sits inside a link: already written in
+                    // its own spelling by the pre-pass below, and re-escaping it
+                    // would spell the construct as prose.
+                    t = text;
+                } else if (hasCriticComment) {
+                    // An editorial comment's content is LITERAL - nothing inside
+                    // it is markup - so it is emitted raw. Escaping it the way
+                    // prose is escaped would put real backslashes in the
+                    // comment, since the parser does not resolve escapes there.
+                    // Carve has no escape for `#}`, so content containing that
+                    // cannot round-trip; same limitation as {+ +} and {- -}.
+                    t = text;
+                } else if (hasCode) {
                     // Code content is raw (no escaping inside code), so a literal
                     // backtick is handled by widening the fence to one more than
                     // the longest internal backtick run, padding if it touches an
@@ -454,17 +1089,28 @@ export function serializeToCarve(doc) {
                     const longest = (text.match(/`+/g) || []).reduce((m, r) => Math.max(m, r.length), 0);
                     const fence = '`'.repeat(longest + 1);
                     const pad = (text.startsWith('`') || text.endsWith('`') || text === '') ? ' ' : '';
-                    t = fence + pad + text + pad + fence;
+                    // The attribute run belongs to the code span itself, so it
+                    // goes on directly after the closing fence and inside any
+                    // mark that wraps this run.
+                    t = fence + pad + text + pad + fence + serializeAttributes(codeMark?.attrs);
                 } else if (isEmphasized) {
+                    // NOT trailing-safe, whatever follows this run: the
+                    // mark's own closing delimiter comes next, and a
+                    // RESOLVED space before it kills the span - `*a\ *`
+                    // parses as literal text where `*a<U+00A0>*` is still
+                    // strong. So a trailing sentinel inside a marked run
+                    // is written as a real no-break space.
                     // Inside an emphasis span ANY literal delimiter closes it
                     // early (`*a*b*`), so escape every emphasis delimiter char.
-                    // (Bare `=x=` / `,x,` ARE single-char delimiters at word
-                    // boundaries; doubled `==` / `,,` stay literal, and the
-                    // braced `{= =}` / `{, ,}` forms work intraword.)
+                    // (Bare `=x=` IS a single-char delimiter at a word
+                    // boundary; a bare `^` / `,` is literal text - sup/sub are
+                    // the braced `{^ ^}` / `{, ,}` forms only.)
                     t = escapeStructural(text).replace(/[*/_~^]/g, '\\$&');
                 } else {
                     // Plain text: structural + pair-aware emphasis-opener escaping.
-                    t = escapeCarve(text);
+                    // More inline content after this run means a trailing
+                    // escaped space still has something to attach to.
+                    t = escapeCarve(text, idx < content.length - 1);
                     // A lone emphasis delimiter at this run's edge can pair with
                     // one in an adjacent inline node across the mark boundary
                     // (`*` + linked `bold` + `*` -> `*[bold](u)*`). Escape an
@@ -477,7 +1123,20 @@ export function serializeToCarve(doc) {
                 // before mark wrapping adds its own brackets - so a `]` in the
                 // content does not terminate the label, without touching the
                 // brackets of an inner already-serialized mark.
-                if ((link || carveSpan || abbr) && !hasCode) {
+                // An editorial comment is excluded alongside code because its
+                // content is LITERAL: the parser resolves no escapes inside
+                // `{# ... #}`, so a `\]` written here is not an escaped bracket,
+                // it is a backslash in the comment text.
+                //
+                // Neither answer is whole for `]` inside a linked comment.
+                // Escaping keeps the link and silently corrupts the comment;
+                // not escaping keeps the comment and the label ends early, so
+                // the link renders as literal text. Content integrity wins:
+                // broken output is visible, altered text is not. Code has no
+                // such dilemma - the engines skip code spans when scanning for
+                // a label's closing bracket, and skipping editorial comments
+                // the same way is the real fix (markup-carve/carve#403).
+                if ((link || carveSpan || abbr) && !hasCode && !hasCriticComment && !writeAutolink) {
                     t = t.replace(/]/g, '\\]');
                 }
                 const bareable = (delim) => {
@@ -487,7 +1146,7 @@ export function serializeToCarve(doc) {
                     const alone = !hasBold && !hasItalic && !hasUnderline && !hasStrike
                         && !hasHighlight && !hasSub && !hasSup && !hasInsert && !hasDelete
                         && !link && !carveSpan && !abbr
-                        || (delim === '=' && hasHighlight) || (delim === ',' && hasSub);
+                        || (delim === '=' && hasHighlight);
                     const soleMark = marks.length === 1;
                     const before = result.slice(-1);
                     const after = (content[idx + 1] && content[idx + 1].text) ? content[idx + 1].text[0] : '';
@@ -497,20 +1156,13 @@ export function serializeToCarve(doc) {
                         && t.length > 0 && !t.includes(delim) && !t.includes('\n')
                         && !/^\s|\s$/.test(t);
                 };
-                if (hasSub) t = bareable(',') ? ',' + t + ',' : '{,' + t + ',}';
-                if (hasSup) {
-                    // `^x^` only forms a superscript when flanked by a boundary;
-                    // intraword (`mc^2^`) is literal and needs the braced `{^x^}`.
-                    // Emit the clean bare form when this run is alone and flanked,
-                    // matching how strike (`~x~`) already serializes.
-                    const supAlone = !hasBold && !hasItalic && !hasUnderline && !hasStrike
-                        && !hasHighlight && !hasInsert && !hasDelete && !link && !carveSpan && !abbr;
-                    const before = result.slice(-1);
-                    const after = (content[idx + 1] && content[idx + 1].text) ? content[idx + 1].text[0] : '';
-                    const flanked = (!before || /[\s([{<"']/.test(before))
-                        && (!after || /[\s)\]}>"'.,;:!?]/.test(after));
-                    t = (supAlone && flanked) ? '^' + t + '^' : '{^' + t + '^}';
-                }
+                // Superscript and subscript have NO bare form: a bare `^` or `,`
+                // is literal text, so both always serialize braced.
+                // Innermost, because the content is literal: any other mark
+                // has to wrap the whole `{# ... #}`, never sit inside it.
+                if (hasCriticComment) t = '{#' + t + '#}';
+                if (hasSub) t = '{,' + t + ',}';
+                if (hasSup) t = '{^' + t + '^}';
                 // NOTE: Carve has no escape for a CriticMarkup closing delimiter,
                 // so insert/delete content that literally contains `+}` / `-}`
                 // cannot round-trip - a Carve limitation, not fixable here.
@@ -522,13 +1174,91 @@ export function serializeToCarve(doc) {
                 if (hasItalic) t = '/' + t + '/';
                 if (hasBold) t = '*' + t + '*';
                 if (link) {
+                    let replayedReferenceSource = false;
                     const title = link.attrs?.title ? ' "' + escapeTitle(link.attrs.title) + '"' : '';
-                    t = '[' + t + '](' + link.attrs.href + title + ')';
+                    const ref = link.attrs?.carveRef;
+                    const referenceContinuesNext = typeof ref === 'string' && ref !== ''
+                        && sameReferenceLink(link, referenceLinkAt(idx + 1));
+                    if (writeAutolink) {
+                        // Already written in its own form above, brackets and
+                        // all; only the attribute run is still owed.
+                    } else if (typeof ref === 'string' && ref !== '') {
+                        const continuesPrevious = sameReferenceLink(link, referenceLinkAt(idx - 1));
+                        const continuesNext = referenceContinuesNext;
+                        // COLLAPSED (`[text][]`) where the label is the link's
+                        // own text, FULL (`[text][label]`) otherwise - the two
+                        // forms the language has. `carveRawRef` records which one was
+                        // written; the text may have been edited since, so the
+                        // label is compared rather than the raw string replayed.
+                        //
+                        // ProseMirror splits one link into adjacent text nodes
+                        // whenever an inner mark starts or ends. Open the label
+                        // on the first run and close it on the last; wrapping
+                        // every run independently turned `[*bold* heading][]`
+                        // into two unrelated references.
+                        if (!continuesPrevious) t = '[' + t;
+                        if (!continuesNext) {
+                            const rawRef = link.attrs?.carveRawRef || '';
+                            if (!continuesPrevious && rawRef.startsWith(t + ']')) {
+                                t = rawRef;
+                                replayedReferenceSource = true;
+                            } else {
+                                const collapsed = rawRef.endsWith('[]')
+                                    || ref.toLowerCase() === t.trim().toLowerCase();
+                                t += ']' + (collapsed ? '[]' : '[' + ref + ']');
+                            }
+                        }
+                        // Only where there IS a destination. An UNRESOLVED
+                        // reference carries an empty one, and writing
+                        // `[label]: ` back invents a definition the author never
+                        // had - one that turns literal text into a link to the
+                        // empty string on the next parse.
+                        if (link.attrs.href && !referenceDefs.has(ref)) {
+                            referenceDefs.set(ref, link.attrs.carveReferenceDefinition
+                                || '[' + ref + ']: ' + link.attrs.href + title);
+                        }
+                    } else {
+                        // ProseMirror splits one marked range whenever an inner
+                        // mark begins or ends. Keep those pieces inside one link
+                        // instead of emitting adjacent `<a>` elements.
+                        const continuesPrevious = sameMark(link, markAt(idx - 1, 'link'));
+                        const continuesNext = sameMark(link, markAt(idx + 1, 'link'));
+                        if (!continuesPrevious) t = '[' + t;
+                        if (!continuesNext) t += '](' + link.attrs.href + title + ')';
+                    }
+                    // An attribute RUN on the link, which is not the same thing
+                    // as the destination or the reference label - and was
+                    // dropped in silence before, taking the author's id and
+                    // classes with it.
+                    // Attributes belong after the complete link, not between
+                    // adjacent text runs that make up one marked label.
+                    const linkContinuesNext = sameMark(link, markAt(idx + 1, 'link'));
+                    if (!referenceContinuesNext && !linkContinuesNext && !replayedReferenceSource) {
+                        t += serializeAttributes(linkAttrRun(link.attrs), ['href', 'title', 'carveRef', 'carveRawRef', 'carveReferenceDefinition', 'carveAutolink']);
+                    }
                 }
                 if (carveSpan) {
-                    const spanAttrs = serializeAttributes(carveSpan.attrs)
-                        || ('{.' + (carveSpan.attrs?.class || 'class') + '}');
-                    t = '[' + t + ']' + spanAttrs;
+                    // A span mark has to write SOMETHING after `[text]`: bare
+                    // `[x]` is not a span on the next parse, it is literal
+                    // brackets (or a reference link). With no attributes to
+                    // write, that something is the blessed empty block `{}` -
+                    // valid Carve, and the explicit "make this a span" hook
+                    // (corpus 39-inline-span-2). It used to be `{.class}`, a
+                    // class named "class" that the document never had; unlike a
+                    // dropped attribute, an invented one cannot be recognized as
+                    // invented by anything downstream.
+                    //
+                    // An explicit `custom` class still writes `{.custom}`. The
+                    // schema default is null, so an empty authored span remains
+                    // distinguishable from that real class after mounting.
+                    const continuesPrevious = sameMark(carveSpan, markAt(idx - 1, 'carveSpan'));
+                    const continuesNext = sameMark(carveSpan, markAt(idx + 1, 'carveSpan'));
+                    if (!continuesPrevious) t = '[' + t;
+                    if (!continuesNext) {
+                        const spanAttrs = serializeAttributes(carveSpan.attrs, [], true)
+                            || (carveSpan.attrs?.class ? '{.' + carveSpan.attrs.class + '}' : '{}');
+                        t += ']' + spanAttrs;
+                    }
                 }
                 // `[text]{abbr="…"}` is carve/djot-php's SemanticSpanExtension
                 // syntax: with that extension enabled the `abbr` attribute is
@@ -543,15 +1273,31 @@ export function serializeToCarve(doc) {
                 const alt = node.attrs?.alt || '';
                 const src = node.attrs?.src || '';
                 const title = node.attrs?.title ? ' "' + escapeTitle(node.attrs.title) + '"' : '';
-                const imgAttrs = serializeAttributes(node.attrs, ['alt', 'src', 'title']);
-                result += '![' + alt + '](' + src + title + ')' + imgAttrs;
+                const imgAttrs = serializeAttributes(node.attrs, ['alt', 'src', 'title', 'carveRef', 'carveRawRef']);
+                const ref = node.attrs?.carveRef;
+                if (typeof ref === 'string' && ref !== '') {
+                    // Collapsed where the label IS the alt text, full otherwise -
+                    // the same two forms the link path writes, and the definition
+                    // is emitted with the others at the end.
+                    const collapsed = ref.toLowerCase() === alt.trim().toLowerCase();
+                    result += '![' + alt + ']' + (collapsed ? '[]' : '[' + ref + ']') + imgAttrs;
+                    if (src && !referenceDefs.has(ref)) {
+                        referenceDefs.set(ref, '[' + ref + ']: ' + src + title);
+                    }
+                } else {
+                    result += '![' + alt + '](' + src + title + ')' + imgAttrs;
+                }
             } else if (node.type === 'carveMention') {
                 result += '@' + (node.attrs?.id || '');
             } else if (node.type === 'carveTag') {
                 result += '#' + (node.attrs?.id || '');
             } else if (node.type === 'carveFootnote') {
-                const label = node.attrs?.label || 'note';
-                result += '[^' + label + ']';
+                if (node.attrs?.carveSource) {
+                    result += node.attrs.carveSource;
+                } else {
+                    const label = node.attrs?.label || 'note';
+                    result += '[^' + label + ']';
+                }
             } else if (node.type === 'carveMath') {
                 // Math source is raw; widen the backtick fence past any internal
                 // run and pad if it touches an edge. Inline $`x`, display $$`x`
@@ -562,6 +1308,7 @@ export function serializeToCarve(doc) {
                 const pad = (mathSrc.startsWith('`') || mathSrc.endsWith('`') || mathSrc === '') ? ' ' : '';
                 const dollars = node.attrs?.display ? '$$' : '$';
                 result += dollars + fence + pad + mathSrc + pad + fence;
+                result += serializeAttributes(node.attrs, ['src', 'display']);
             }
         });
 
@@ -569,7 +1316,21 @@ export function serializeToCarve(doc) {
     }
 
     serializeNode(doc);
-    return output.trim();
+    let result = trimSource(output);
+    // Swap the sentinel back to the real space it stands in for, now that the
+    // edge trim above can no longer eat it (see LEADING_SPACE_SENTINEL). Only
+    // the exact front of the document is ever touched - never a global
+    // replace - so authored text elsewhere that happens to contain this
+    // string is left exactly as written.
+    if (result.startsWith(LEADING_SPACE_SENTINEL)) {
+        result = ' ' + result.slice(LEADING_SPACE_SENTINEL.length);
+    }
+    // A `null` value is a label a `carveLinkRefDef` node already wrote in place.
+    const defs = [...referenceDefs.values()].filter((line) => line != null);
+    if (defs.length > 0) {
+        result += '\n\n' + defs.join('\n');
+    }
+    return result;
 }
 
 /**
@@ -584,8 +1345,8 @@ export function serializeToCarve(doc) {
  * - mentions `@name`, tags `#tag` (nodes; escaped here for literal prose),
  *   emoji `:name:` (not modeled by CarveKit)
  */
-function escapeStructural(text) {
-    return text
+function escapeStructural(text, trailingSafe = false) {
+    return resolvedSpaces(text, trailingSafe)
         // A backslash that would otherwise escape a following escapable char.
         .replace(/\\(?=[\\`*_/~^=,{}[\]()<>@#%!|.+-])/g, '\\\\')
         .replace(/`/g, '\\`')
@@ -594,7 +1355,10 @@ function escapeStructural(text) {
         .replace(/\{(?=[+\-~#=%])/g, '\\{')
         .replace(/(^|[^\w.])@(?=[A-Za-z0-9_])/g, '$1\\@')
         .replace(/(^|[^\w])#(?=[A-Za-z0-9_])/g, '$1\\#')
-        .replace(/:(?=[A-Za-z0-9_+-]+:)/g, '\\:');
+        // A `:name:` symbol only opens at a word boundary, and its name starts
+        // with a letter, digit, `+` or `-` (never `_`). Escape the opening `:`
+        // only where a symbol would actually form, so plain text round-trips.
+        .replace(/(^|[^\w]):(?=[A-Za-z0-9+-][\w+-]*:)/g, '$1\\:');
 }
 
 /**
@@ -626,7 +1390,11 @@ function escapeLeadingDelimiter(s) {
     return s
         .replace(/^\*(?!\*)/, '\\*')
         .replace(/^~(?!~)/, '\\~')
-        .replace(/^\^(?!\^)/, '\\^')
+        // A lone `^` is LITERAL text - sup is the braced `{^ ^}` form only - so
+        // the only leading caret that needs an escape is the one that would open
+        // an inline note against a following `[`. Escaping every caret spelled
+        // `[^1]{.k}` back as `[\\^1]{.k}`.
+        .replace(/^\^(?=\[)/, '\\^')
         .replace(/^\/(?!\/)/, '\\/')
         .replace(/^_(?!_)/, '\\_');
 }
@@ -650,8 +1418,87 @@ function escapeTrailingDelimiter(s) {
  * @param {string} text - Plain text to escape.
  * @returns {string} Text safe to emit as a Carve inline run.
  */
-export function escapeCarve(text) {
-    return escapeEmphasisOpeners(escapeStructural(text));
+export function escapeCarve(text, trailingSafe = false) {
+    return escapeEmphasisOpeners(escapeStructural(text, trailingSafe));
+}
+
+/**
+ * Spell the engines' resolved-no-break-space SENTINEL (U+E000) as the escape the
+ * author wrote, `\ `.
+ *
+ * The sentinel is not a character anyone typed: it marks a no-break space the
+ * parser resolved from `\ ` or from preserved line-block indentation, and
+ * `carve fmt` writes it back as that escape. Emitting it verbatim put a
+ * private-use codepoint into Carve source and a tofu box in the editor, and the
+ * round trip could not see it - `\ ` parses back to the same sentinel, so both
+ * sides of the AST comparison held it (markup-carve/carve#721). A literal U+00A0
+ * the author typed is published as itself, which is the distinction the sentinel
+ * exists to keep.
+ *
+ * `\ ` needs something after it: a trailing backslash at the END of a block is a
+ * HARD BREAK, so the escape has no spelling in that one position. `trailingSafe`
+ * says whether more inline content follows in this block - anywhere else,
+ * including before a space, before a sibling span and before a soft break, the
+ * escape is what the engines parse back. Where it is not available a real U+00A0
+ * goes out: the rendered document is then right and only the resolved-vs-typed
+ * distinction is lost, which is much the cheaper failure.
+ *
+ * @param {string} text
+ * @param {boolean} trailingSafe
+ * @returns {string}
+ */
+function resolvedSpaces(text, trailingSafe) {
+    if (!text.includes('\uE000')) return text;
+    const last = text.length - 1;
+    let out = '';
+    for (let i = 0; i < text.length; i++) {
+        if (text[i] !== '\uE000') {
+            out += text[i];
+            continue;
+        }
+        out += (i < last || trailingSafe) ? '\\ ' : '\u00A0';
+    }
+    return out;
+}
+
+/**
+ * Write back a Carve mark whose content is EMPTY.
+ *
+ * `carveEmptyMark` is the atom the loader produces where a mark has no text to
+ * attach to: `[](https://example.com)`, `[]{.a}`, `{++}` and `{--}` all parse to
+ * a mark-producing node with no children, and a ProseMirror mark cannot span
+ * zero characters. Each is written back in its own spelling, attribute run and
+ * all - not as a preserved blob of source (markup-carve/carve-grammars#240).
+ *
+ * @param {object} attrs - The atom's attributes.
+ * @returns {string} Carve source for the construct, or '' for a mark this
+ *   serializer has no empty spelling for.
+ */
+function emptyMarkSource(attrs) {
+    const markAttrs = attrs?.markAttrs || {};
+    switch (attrs?.markType) {
+        case 'link': {
+            const title = markAttrs.title ? ' "' + escapeTitle(markAttrs.title) + '"' : '';
+            const run = serializeAttributes(
+                linkAttrRun(markAttrs),
+                ['href', 'title', 'carveRef', 'carveRawRef', 'carveReferenceDefinition', 'carveAutolink'],
+            );
+
+            return '[](' + (markAttrs.href || '') + title + ')' + run;
+        }
+        case 'carveSpan':
+            // `[]` on its own is literal brackets on the next parse, so the run
+            // - or the blessed empty `{}` - is what makes it a span.
+            return '[]' + (serializeAttributes(markAttrs, [], true) || '{}');
+        case 'carveAbbreviation':
+            return '[]{abbr="' + escapeTitle(markAttrs.title || '') + '"}';
+        case 'carveInsert':
+            return '{++}' + serializeAttributes(markAttrs);
+        case 'carveDelete':
+            return '{--}' + serializeAttributes(markAttrs);
+        default:
+            return '';
+    }
 }
 
 /**
@@ -666,28 +1513,95 @@ function escapeTitle(title) {
  * Build a Carve attribute block `{#id .class key="val"}` from node/mark attrs.
  * Emits `#id` and `.class` (space-separated classes each become a `.token`);
  * any remaining non-structural attrs are emitted as `key="val"`. Returns '' when
- * there is nothing to emit. The `class` default of `'custom'` (CarveSpan's
- * placeholder) is treated as absent.
+ * there is nothing to emit.
  *
  * @param {object} attrs
  * @param {string[]} [skip] - attribute keys to ignore (structural node attrs).
+ * @param {boolean} [placeholderClass] - treat a `class` of `'custom'` as absent.
+ *   CarveSpan's `class` attribute DEFAULTS to `'custom'`, so an unstyled span
+ *   would otherwise serialize as `{.custom}`. Every other node defaults to null,
+ *   where `.custom` can only be a class the author wrote - suppressing it there
+ *   loses it.
  * @returns {string}
  */
-function serializeAttributes(attrs, skip = []) {
+function serializeAttributes(attrs, skip = [], placeholderClass = false) {
     if (!attrs) return '';
-    const ignore = new Set(['id', 'class', ...skip]);
+    const ignore = new Set(['id', 'class', 'carveKeyValues', 'carveAttrOrder', ...skip]);
+    // Each entry is [slot, token]: the SLOT is the name `carveAttrOrder` uses
+    // (`#id`, `.class`, or the key), the token is what gets written. Collected
+    // in canonical order first, then replayed in the authored one where the
+    // document says what that was.
     const parts = [];
-    if (attrs.id) parts.push('#' + attrs.id);
-    if (attrs.class && attrs.class !== 'custom') {
+    if (attrs.id) parts.push(['#id', '#' + attrs.id]);
+    if (attrs.class && !(placeholderClass && attrs.class === 'custom')) {
         for (const c of String(attrs.class).split(/\s+/).filter(Boolean)) {
-            parts.push('.' + c);
+            parts.push(['.class', '.' + c]);
         }
     }
+    const pair = (k, v) => k + '="' + String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+    const language = (v) => {
+        const value = String(v);
+        return /^(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?$/.test(value)
+            ? ':' + value
+            : pair('lang', value);
+    };
     for (const [k, v] of Object.entries(attrs)) {
-        if (ignore.has(k) || v == null || v === false || v === '') continue;
-        parts.push(k + '="' + String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"');
+        if (ignore.has(k) || v == null || v === false) continue;
+        if (k === 'lang') parts.push([k, language(v)]);
+        else if (v !== '') parts.push([k, pair(k, v)]);
     }
-    return parts.length ? '{' + parts.join(' ') + '}' : '';
+    // A node that keeps authored key/values in one declared attribute - Tiptap
+    // needs every attribute declared, and `data-k=v` cannot be known upfront.
+    if (attrs.carveKeyValues && typeof attrs.carveKeyValues === 'object') {
+        for (const [k, v] of Object.entries(attrs.carveKeyValues)) {
+            if (v == null || v === false || (v === '' && k !== 'lang')) continue;
+            if (k === 'lang') {
+                if (attrs.lang == null) parts.push([k, language(v)]);
+            } else {
+                parts.push([k, pair(k, v)]);
+            }
+        }
+    }
+
+    return parts.length ? '{' + orderedTokens(parts, attrs.carveAttrOrder).join(' ') + '}' : '';
+}
+
+/**
+ * Replay an attribute run in the order it was WRITTEN.
+ *
+ * The three slots are an unordered ProseMirror attribute map, so without this
+ * `{key=c .a #b}` comes back `{#b .a key="c"}` - the same document under a
+ * different spelling, which is exactly what a formatter may not do. `order` is
+ * the AST's own record, carried across the wire as `carveAttrOrder`.
+ *
+ * Slots the run no longer has are skipped (an id deleted in the editor), and a
+ * slot the order does not name goes last (an attribute the editor added). All
+ * of a node's classes stay contiguous at the position of the first one, which is
+ * what the AST records: `{.a #i .b}` is written `{.a .b #i}`, and reparses to
+ * the same order and the same class list.
+ *
+ * @param {Array<[string, string]>} parts - [slot, token] in canonical order.
+ * @param {*} order - `carveAttrOrder`, when the document carries one.
+ * @returns {string[]} tokens, ready to join.
+ */
+function orderedTokens(parts, order) {
+    if (!Array.isArray(order) || order.length === 0) return parts.map(([, token]) => token);
+    const rank = new Map();
+    for (const slot of order) {
+        if (typeof slot === 'string' && !rank.has(slot)) rank.set(slot, rank.size);
+    }
+    // Stable, so parts sharing a slot keep their relative order and a part the
+    // order does not name keeps its canonical position among the others.
+    return parts
+        .map((part, index) => ({ part, index, rank: rank.has(part[0]) ? rank.get(part[0]) : rank.size }))
+        .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
+        .map(({ part }) => part[1]);
 }
 
 export default serializeToCarve;
+
+function pmFingerprint(value) {
+    if (Array.isArray(value)) return '[' + value.map(pmFingerprint).join(',') + ']';
+    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + pmFingerprint(value[key])).join(',') + '}';
+}

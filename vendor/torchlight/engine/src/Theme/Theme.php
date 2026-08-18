@@ -11,8 +11,14 @@ class Theme
      * @param  array<string, string>  $overrides
      */
     public function __construct(
-        public readonly string|PhikiTheme|ParsedTheme $base,
-        public readonly array $overrides = [],
+        /**
+         * @readonly
+         */
+        public string|PhikiTheme|ParsedTheme $base,
+        /**
+         * @readonly
+         */
+        public array $overrides = [],
     ) {}
 
     public static function fromFile(string $path, ?string $name = null): self

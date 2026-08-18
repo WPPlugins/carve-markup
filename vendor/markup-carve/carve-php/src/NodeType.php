@@ -66,6 +66,16 @@ final class NodeType
     public const DIV = 'div';
 
     /**
+     * A callout (`::: note`). Its own canonical name rather than a `div`
+     * carrying a class: profiles.md requires a profile that denies callouts
+     * while allowing generic containers to be able to say so, which it cannot
+     * if the kind lives in a class string (carve#362).
+     *
+     * @var string
+     */
+    public const ADMONITION = 'admonition';
+
+    /**
      * @var string
      */
     public const RAW_BLOCK = 'raw_block';
@@ -74,6 +84,11 @@ final class NodeType
      * @var string
      */
     public const FOOTNOTE = 'footnote';
+
+    /**
+     * @var string
+     */
+    public const FRONTMATTER = 'frontmatter';
 
     /**
      * @var string
@@ -108,7 +123,31 @@ final class NodeType
     /**
      * @var string
      */
+    public const ABBREVIATION_DEF = 'abbreviation_def';
+
+    /**
+     * @var string
+     */
+    public const LINK_REFERENCE_DEFINITION = 'link_reference_definition';
+
+    /**
+     * The `[@key]: {author= year=} entry` bibliography line (PART 12 §18).
+     *
+     * Tier-2: only a parse with the Citations extension enabled produces one.
+     *
+     * @var string
+     */
+    public const CITATION_DEFINITION = 'citation_definition';
+
+    /**
+     * @var string
+     */
     public const FIGURE = 'figure';
+
+    /**
+     * @var string
+     */
+    public const FIGURE_GROUP = 'figure_group';
 
     /**
      * @var string
@@ -162,6 +201,15 @@ final class NodeType
     public const LINK = 'link';
 
     /**
+     * An angle autolink (`<https://example.com>`). Its own canonical name rather
+     * than a `link`: folding it in loses the authored form a round trip has to
+     * restore (carve#362).
+     *
+     * @var string
+     */
+    public const AUTOLINK = 'autolink';
+
+    /**
      * @var string
      */
     public const IMAGE = 'image';
@@ -180,6 +228,13 @@ final class NodeType
      * @var string
      */
     public const RAW_INLINE = 'raw_inline';
+
+    /**
+     * Inline literal (Carve: `` !`content` ``, grammar PART 9 §27).
+     *
+     * @var string
+     */
+    public const LITERAL_INLINE = 'literal_inline';
 
     /**
      * @var string
@@ -202,6 +257,20 @@ final class NodeType
      * @var string
      */
     public const HEADING_REF = 'heading_ref';
+
+    /**
+     * A citation group (`[@key]`), delivered by the citations extension.
+     *
+     * @var string
+     */
+    public const CITATION_GROUP = 'citation_group';
+
+    /**
+     * The resolved number inside a numbered caption (`^ Figure #: ...`).
+     *
+     * @var string
+     */
+    public const CAPTION_NUMBER = 'caption_number';
 
     /**
      * @var string
@@ -236,6 +305,16 @@ final class NodeType
     /**
      * @var string
      */
+    public const SUBSTITUTION = 'substitution';
+
+    /**
+     * @var string
+     */
+    public const CRITIC_COMMENT = 'critic_comment';
+
+    /**
+     * @var string
+     */
     public const SYMBOL = 'symbol';
 
     /**
@@ -254,6 +333,7 @@ final class NodeType
     public static function allBlockTypes(): array
     {
         return [
+            self::ADMONITION,
             self::PARAGRAPH,
             self::HEADING,
             self::CODE_BLOCK,
@@ -267,6 +347,7 @@ final class NodeType
             self::DIV,
             self::RAW_BLOCK,
             self::FOOTNOTE,
+            self::FRONTMATTER,
             self::DEFINITION_LIST,
             self::DEFINITION_TERM,
             self::DEFINITION_DESCRIPTION,
@@ -274,7 +355,19 @@ final class NodeType
             self::LINE_BLOCK,
             self::COMMENT,
             self::FIGURE,
+            self::FIGURE_GROUP,
             self::CAPTION,
+            // Both definition kinds are in the normative Block vocabulary
+            // (carve#771, ruled by carve#826). Without them here,
+            // Profile::isTypeAllowed() takes the "outside the vocabulary"
+            // branch and answers true for a type the same profile denies
+            // through isNodeAllowed().
+            self::ABBREVIATION_DEF,
+            self::LINK_REFERENCE_DEFINITION,
+            // The third definition kind with a node of its own (PART 12 §18).
+            // Tier-2, exactly as `citation_group` below is: a profile names it
+            // whether or not the extension that produces it is enabled.
+            self::CITATION_DEFINITION,
         ];
     }
 
@@ -284,6 +377,7 @@ final class NodeType
     public static function allInlineTypes(): array
     {
         return [
+            self::AUTOLINK,
             self::TEXT,
             self::EMPHASIS,
             self::STRONG,
@@ -301,15 +395,22 @@ final class NodeType
             self::FOOTNOTE_REF,
             self::INLINE_FOOTNOTE,
             self::HEADING_REF,
+            self::CITATION_GROUP,
+            self::CAPTION_NUMBER,
             self::SPAN,
             self::SUPERSCRIPT,
             self::SUBSCRIPT,
             self::HIGHLIGHT,
             self::INSERT,
             self::DELETE,
+            self::SUBSTITUTION,
+            self::CRITIC_COMMENT,
             self::SYMBOL,
             self::MATH,
             self::ABBREVIATION,
+            // `literal_inline` is deliberately absent: Profile::trustClass() folds
+            // it to `code` before this list is consulted (profiles.md PART 9 §27),
+            // and the spec excludes it from the nameable vocabulary.
         ];
     }
 }

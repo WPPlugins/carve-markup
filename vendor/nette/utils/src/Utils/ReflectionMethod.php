@@ -16,8 +16,9 @@ use function explode, is_string, str_contains;
  */
 final class ReflectionMethod extends \ReflectionMethod
 {
-	/** @var \ReflectionClass<object> */
-	private readonly \ReflectionClass $originalClass;
+	/** @var \ReflectionClass<object>
+     * @readonly */
+    private \ReflectionClass $originalClass;
 
 
 	/** @param  class-string|object  $objectOrMethod */

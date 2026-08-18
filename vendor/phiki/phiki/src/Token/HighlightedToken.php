@@ -4,13 +4,19 @@ namespace Phiki\Token;
 
 use Phiki\Theme\TokenSettings;
 
-readonly class HighlightedToken
+class HighlightedToken
 {
     /**
      * @param  array<string, TokenSettings>  $settings
      */
     public function __construct(
+        /**
+         * @readonly
+         */
         public Token $token,
+        /**
+         * @readonly
+         */
         public array $settings,
     ) {}
 }

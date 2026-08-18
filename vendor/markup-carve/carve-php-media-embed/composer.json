@@ -16,7 +16,7 @@
     },
     "require": {
         "php": ">=8.2",
-        "markup-carve/carve-php": "*",
+        "markup-carve/carve-php": "^0.1.4",
         "dereuromark/media-embed": "^1.0"
     },
     "require-dev": {
@@ -42,7 +42,7 @@
         "cs-check": "phpcs",
         "cs-fix": "phpcbf"
     },
-    "minimum-stability": "dev",
+    "minimum-stability": "stable",
     "prefer-stable": true,
     "config": {
         "allow-plugins": {
@@ -51,7 +51,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-master": "1.0.x-dev"
+            "dev-main": "0.1.x-dev"
         }
     }
 }

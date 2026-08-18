@@ -5,10 +5,16 @@ namespace Torchlight\Engine;
 use Phiki\Grammar\Grammar;
 use Phiki\Grammar\ParsedGrammar;
 
-readonly class PreparedGrammar
+class PreparedGrammar
 {
     public function __construct(
+        /**
+         * @readonly
+         */
         public Grammar|ParsedGrammar|string $grammar,
+        /**
+         * @readonly
+         */
         public string $vanityLabel = '',
     ) {}
 

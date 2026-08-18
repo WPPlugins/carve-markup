@@ -18,9 +18,15 @@ class Extension implements ExtensionInterface
     /** @var Closure(): (Theme|TorchlightTheme|ParsedTheme|array<int|string, string|Theme|TorchlightTheme|ParsedTheme>|string|null)|null */
     protected static ?Closure $themeResolver = null;
 
-    private readonly Engine $engine;
+    /**
+     * @readonly
+     */
+    private Engine $engine;
 
-    private readonly CodeBlockRenderer $renderer;
+    /**
+     * @readonly
+     */
+    private CodeBlockRenderer $renderer;
 
     /** @param Closure(): (Theme|TorchlightTheme|ParsedTheme|array<int|string, string|Theme|TorchlightTheme|ParsedTheme>|string|null) $resolver */
     public static function setThemeResolver(Closure $resolver): void

@@ -12,8 +12,9 @@ class Scope
 
     /**
      * @param  array<string>  $scopes
+     * @return \Phiki\Theme\ScopeMatchResult|false
      */
-    public function matches(array $scopes): ScopeMatchResult|false
+    public function matches(array $scopes): ScopeMatchResult|bool
     {
         // We want to reverse the token scopes since we will need to check from right to left.
         $reversed = array_reverse($scopes);

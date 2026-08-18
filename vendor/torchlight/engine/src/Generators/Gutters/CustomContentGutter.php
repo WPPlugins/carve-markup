@@ -78,7 +78,7 @@ class CustomContentGutter extends AbstractGutter
         }
 
         $widths = array_map(
-            mb_strwidth(...),
+            \Closure::fromCallable('mb_strwidth'),
             $this->lineContent
         );
 

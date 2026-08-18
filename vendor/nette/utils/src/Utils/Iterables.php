@@ -192,10 +192,11 @@ final class Iterables
 	 */
 	public static function repeatable(callable $factory): \IteratorAggregate
 	{
-		return new class ($factory(...)) implements \IteratorAggregate {
+		return new class (\Closure::fromCallable($factory)) implements \IteratorAggregate {
 			public function __construct(
-				/** @var \Closure(): iterable<mixed, mixed> */
-				private \Closure $factory,
+				/** @var \Closure(): iterable<mixed, mixed>
+                 * @readonly */
+                private \Closure $factory,
 			) {
 			}
 
@@ -220,7 +221,10 @@ final class Iterables
 	{
 		return new class (self::toIterator($iterable)) implements \IteratorAggregate {
 			public function __construct(
-				private readonly \Iterator $iterator,
+				/**
+                 * @readonly
+                 */
+                private \Iterator $iterator,
 				/** @var array<array{mixed, mixed}> */
 				private array $cache = [],
 			) {

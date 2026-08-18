@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Parser\Block;
 
 use MarkupCarve\Carve\Node\Block\TableCell;
+use MarkupCarve\Carve\Parser\BlockParser;
 use MarkupCarve\Carve\Parser\Utility\AttributeParser;
+use MarkupCarve\Carve\Util\StringUtil;
 
 /**
  * Parser for table blocks.
@@ -52,8 +54,28 @@ class TableParser
             return false;
         }
 
-        // Verify the line truly ends with | outside of code spans
-        return $this->lineEndsWithPipeOutsideCodeSpan($lineWithoutRowAttrs);
+        // A single cell containing only padding is still an empty one-cell
+        // row, and therefore not a table. `|||` remains the distinct valid
+        // two-empty-cell spelling.
+        $interior = substr($lineWithoutRowAttrs, 1, -1);
+        if (!str_contains($interior, '|') && trim($interior, " \t") === '') {
+            return false;
+        }
+
+        // An UNTERMINATED verbatim run in a cell does not un-make the row. A row
+        // is split into cells at BLOCK level, before any inline parsing runs -
+        // which is what lets a separator row work at all - so a run that never
+        // closes is an inline fact reported inside a cell that already exists.
+        // Requiring the closing `|` to sit outside every run asked an inline
+        // question at block level, and answered it the one way no other
+        // malformed inline is answered anywhere in Carve: by dissolving the
+        // block. It also contradicted this same parser one line down, where the
+        // identical row under a header separator was a table
+        // (markup-carve/carve#1284).
+        //
+        // The closing pipe is a DELIMITER either way: splitCells() removes it
+        // before it scans for runs, so no code span can swallow it.
+        return true;
     }
 
     /**
@@ -71,9 +93,17 @@ class TableParser
             return $line;
         }
 
-        // Row attributes appear after final pipe: |...|{.class}
-        if (preg_match('/^(.*\|)\{([^{}]+)\}\s*$/', $line, $matches)) {
-            return $matches[1];
+        // Row attributes appear after final pipe: |...|{.class}. The payload
+        // must be a valid attribute block (§14): an unrecognized name -- a
+        // colon-bearing, digit-first or otherwise non-`identifier` one -- makes
+        // the whole `{...}` literal content, so the line no longer ends with
+        // `|` and is not a table row at all. carve-js and carve-rs leave such a
+        // line a paragraph; without this gate the block was stripped whatever
+        // it held and the row was built anyway.
+        if (preg_match('/^(.*\|)\{([^{}]+)\}[ \t]*$/', $line, $matches)) {
+            if (AttributeParser::isValidInlinePayload($matches[2])) {
+                return $matches[1];
+            }
         }
 
         return $line;
@@ -92,7 +122,19 @@ class TableParser
             return [];
         }
 
-        if (preg_match('/\|\{([^{}]+)\}\s*$/', $line, $matches)) {
+        if (preg_match('/\|\{([^{}]+)\}[ \t]*$/', $line, $matches)) {
+            // Same §14 gate as stripRowAttributes: an invalid payload is not a
+            // row-attribute block, so it contributes no attributes either.
+            //
+            // THE PAIR IS WHAT DECIDES. `stripRowAttributes` runs first, and a
+            // payload it refuses leaves the line not ending in `|` - so the
+            // line is not a row at all and this never runs. Mutating either
+            // gate alone therefore survives; mutating both fails. The pairing
+            // is the rule, and it is stated here so the survivor is explained.
+            if (!AttributeParser::isValidInlinePayload($matches[1])) {
+                return [];
+            }
+
             return AttributeParser::parse($matches[1]);
         }
 
@@ -125,7 +167,7 @@ class TableParser
             return false;
         }
         foreach ($cells as $cell) {
-            if (preg_match('/^\s*:?-+:?\s*$/', $cell) !== 1) {
+            if (preg_match('/^ *:?-+:? *$/', $cell) !== 1) {
                 return false;
             }
         }
@@ -146,7 +188,7 @@ class TableParser
         $cells = $this->parseTableCells($separatorLine);
 
         foreach ($cells as $cell) {
-            $cell = trim($cell);
+            $cell = trim($cell, ' ');
             if (str_starts_with($cell, ':') && str_ends_with($cell, ':')) {
                 $alignments[] = TableCell::ALIGN_CENTER;
             } elseif (str_ends_with($cell, ':')) {
@@ -186,31 +228,119 @@ class TableParser
      * Parse table cells from a row, respecting code spans and escaped pipes.
      *
      * @param string $line The table row line
+     * @param array<int, int> $openDelimiters Verbatim run width left open by the row above, by cell index.
      *
      * @return array<string> Array of cell contents
      */
-    public function parseTableCells(string $line): array
+    public function parseTableCells(string $line, array $openDelimiters = []): array
     {
-        // Strip row attributes first
-        $line = $this->stripRowAttributes($line);
+        return array_column($this->splitCells($line, $openDelimiters), 'content');
+    }
 
-        // Trailing whitespace after the closing pipe is insignificant.
+    /**
+     * Split a row into cells, each with where it began in the ORIGINAL line.
+     *
+     * The offset is what makes a table cell placeable (PART 12 §4). Locating a
+     * cell by searching the row for its text does NOT work and is actively
+     * dangerous: `| a | a |` has two cells with identical content, so a search
+     * returns the first for both - and a span that selects the right BYTES at
+     * the wrong place passes every verification a consumer could apply. The
+     * position has to come from the split itself, which is the only place that
+     * knows which cell is which.
+     *
+     * `verbatim` is false when the cell's content is not a byte-for-byte copy
+     * of that stretch of source - an escaped pipe collapses `\|` to `|`, so
+     * offsets inside it no longer line up. Those cells decline a position
+     * rather than carry a drifting one.
+     *
+     * @param string $line
+     * @param array<int, int> $openDelimiters Verbatim run width left open by the row above, by cell index.
+     *
+     * @return list<array{content: string, offset: int, verbatim: bool, rawLength: int, raw: string}>
+     */
+    public function splitCells(string $line, array $openDelimiters = []): array
+    {
+        // Row attributes and trailing whitespace are stripped from the END, and
+        // the leading `|` is one byte, so every offset below shifts by exactly
+        // that one byte to become an offset in the original line.
+        $line = $this->stripRowAttributes($line);
         $line = rtrim($line, " \t");
 
-        // Remove leading and trailing |
-        $line = substr($line, 1, -1);
+        // AN ESCAPED CLOSING PIPE IS CONTENT, NOT THE TERMINATOR
+        // (markup-carve/carve#1293). Chopping the last byte unconditionally
+        // assumed the row's final `|` was always a delimiter. On `| a b \|` it
+        // took the ESCAPED pipe as the terminator and left the backslash
+        // orphaned at the end of the cell, where the inline parser read it as a
+        // hard break - so the row rendered `a b <br>` and the literal pipe the
+        // author asked for was gone.
+        //
+        // The deciding fact is that this splitter was never escape-blind: the
+        // scan below already honors `\|` mid-cell, so `| a \| b | c |` has
+        // always given `a | b` + `c`. The escape was respected at every position
+        // except the last one, which is a position exception with nothing behind
+        // it. `\|` is also the only way to put a literal pipe in a cell, so
+        // under the terminator reading it stopped working in exactly the place
+        // an author most naturally reaches for it.
+        //
+        // PARITY, not "is the previous byte a backslash". A doubled `\\` is an
+        // escaped BACKSLASH, which leaves the `|` after it unescaped and
+        // therefore still the terminator: `| a b \\|` closes the row and the
+        // cell holds a single `\`. Only an ODD run of backslashes escapes the
+        // pipe. Counting the run is what tells the two apart.
+        //
+        // The row is still a table either way. `isTableRow()` asks whether the
+        // line ends with the `|` BYTE and an escaped pipe is one, which is why
+        // this stays a cell-splitting question and no row detection changes
+        // here; carve-js reaches a table by the same route.
+        $line = $this->closingPipeIsEscaped($line)
+            ? substr($line, 1)
+            : substr($line, 1, -1);
+        $shift = 1;
 
         // Fast path: with no code spans (backticks) and no escaped pipes, every
         // `|` is a delimiter, so a plain split is identical to the scan below.
-        if (!str_contains($line, '`') && !str_contains($line, '\\|')) {
-            return explode('|', $line);
+        // A run left OPEN by the row above disqualifies it: there is a verbatim
+        // span here even though this line carries no backtick of its own.
+        if ($openDelimiters === [] && !str_contains($line, '`') && !str_contains($line, '\\|')) {
+            $result = [];
+            $at = 0;
+            foreach (explode('|', $line) as $content) {
+                $result[] = [
+                    'content' => $content,
+                    'offset' => $at + $shift,
+                    'verbatim' => true,
+                    'rawLength' => strlen($content),
+                    'raw' => $content,
+                ];
+                $at += strlen($content) + 1;
+            }
+
+            return $result;
         }
 
         // Split by | but not \| and not | inside code spans
         $cells = [];
         $currentCell = '';
-        $inCode = false;
-        $codeDelimLength = 0;
+        $cellStart = 0;
+        $cellVerbatim = true;
+        $offsets = [];
+        $verbatims = [];
+        $rawLengths = [];
+        // A VERBATIM RUN LEFT OPEN BY THE ROW ABOVE REOPENS HERE, at the cell
+        // index that opened it. PART 9 §19 ends a run at its closing delimiter,
+        // and a row boundary is not one, so a `|` inside it is CONTENT and not
+        // a cell delimiter. This splitter started every row from a closed
+        // state, so `| a `b |` followed by `+ c | d` |` split the continuation
+        // at the pipe INSIDE the still-open span and one cell came back as two,
+        // the second holding an empty code element (corpus 333-4).
+        //
+        // Indexed by CELL rather than carried from the row's start, because the
+        // run belongs to the cell it was written in: `| x | a `b |` reopens at
+        // cell 1 and cell 0 of the continuation splits as usual (corpus 333-5).
+        // The WIDTH is carried too - only a run of the same length closes it.
+        $cellIndex = 0;
+        $codeDelimLength = $openDelimiters[0] ?? 0;
+        $inCode = $codeDelimLength > 0;
         $length = strlen($line);
 
         for ($i = 0; $i < $length; $i++) {
@@ -246,9 +376,16 @@ class TableParser
                 continue;
             }
 
-            // Check for escaped pipe
+            // Check for escaped pipe. The escape is KEPT rather than
+            // resolved: the inline parser turns it into an `escaped_text`
+            // node, which is what carve-js and carve-rs publish and what the
+            // vocabulary defines. Resolving it here produced a single `text`
+            // node holding a bare `|`, losing both the node and the author's
+            // intent - and, because the cell content was then no longer a
+            // verbatim run of the row, nothing in the cell could carry a
+            // position either (carve-php#579).
             if ($char === '\\' && $i + 1 < $length && $line[$i + 1] === '|') {
-                $currentCell .= '|';
+                $currentCell .= '\\|';
                 $i++; // Skip the |
 
                 continue;
@@ -257,7 +394,17 @@ class TableParser
             // Cell delimiter (unescaped | outside code span)
             if ($char === '|' && !$inCode) {
                 $cells[] = $currentCell;
+                $offsets[] = $cellStart + $shift;
+                $verbatims[] = $cellVerbatim;
+                $rawLengths[] = $i - $cellStart;
                 $currentCell = '';
+                $cellStart = $i + 1;
+                $cellVerbatim = true;
+                // The next cell inherits ITS OWN open run, not the one that
+                // ended here.
+                $cellIndex++;
+                $codeDelimLength = $openDelimiters[$cellIndex] ?? 0;
+                $inCode = $codeDelimLength > 0;
 
                 continue;
             }
@@ -267,46 +414,128 @@ class TableParser
 
         // Add the last cell
         $cells[] = $currentCell;
+        $offsets[] = $cellStart + $shift;
+        $verbatims[] = $cellVerbatim;
+        $rawLengths[] = $length - $cellStart;
 
-        return $cells;
+        $result = [];
+        foreach ($cells as $index => $content) {
+            $result[] = [
+                'content' => $content,
+                'offset' => $offsets[$index],
+                'verbatim' => $verbatims[$index],
+                // The exact source the cell occupied, so the TEXT inside it can
+                // be placed at its own offset rather than taking the cell's -
+                // which includes the padding around the content.
+                'raw' => substr($line, $offsets[$index] - $shift, $rawLengths[$index]),
+                // The bytes the cell occupied in the source, which differ from
+                // the content's length whenever an escape was collapsed. This
+                // is what lets a rewritten cell still be PLACED even though its
+                // text cannot be verified against the source.
+                'rawLength' => $rawLengths[$index],
+            ];
+        }
+
+        return $result;
+    }
+
+    /**
+     * Does this row's final `|` carry an escape, making it content?
+     *
+     * Counts the backslash run immediately before the closing pipe and reads its
+     * PARITY: an odd run escapes the pipe (`\|`, `\\\|`), an even one does not
+     * (`\\|`), because each pair is itself an escaped backslash. A test for "the
+     * previous byte is a backslash" would get `\\|` wrong in the direction that
+     * silently eats the row terminator.
+     *
+     * @param string $line The row, already stripped of row attributes and
+     *   trailing whitespace
+     */
+    private function closingPipeIsEscaped(string $line): bool
+    {
+        if (!str_ends_with($line, '|')) {
+            return false;
+        }
+
+        $backslashes = 0;
+        for ($i = strlen($line) - 2; $i >= 0 && $line[$i] === '\\'; $i--) {
+            $backslashes++;
+        }
+
+        return $backslashes % 2 === 1;
     }
 
     /**
      * Parse table cells with their attributes.
-     * Cell attributes appear at the start: |{.class} content |
+     *
+     * PART 9 §5 T10: the kind marker comes first, then the alignment marker,
+     * then the attribute block - `|={.x} h |`, `|=~{.x} h |`, `|>{.x} d |`,
+     * `|{.x} d |`. The block is GLUED to whatever precedes it: to the marker
+     * run where the cell has one, to the opening `|` where it has none.
+     *
+     * The marker run is only consumed HERE when a block actually follows it. A
+     * cell without one keeps its markers in `content` and is read downstream by
+     * `BlockParser::parseTableCellMarker()`, which is where a lone `<`/`^` is
+     * still allowed to be a span marker rather than an alignment sigil.
      *
      * @param string $line The table row line
      *
-     * @return array<array{content: string, attributes: string}> Array of cell data (attributes = raw `{...}` inner, empty when none)
+     * @return array<array{content: string, attributes: string, marker: string, offset: int, cellOffset: int, verbatim: bool, rawLength: int, raw: string}> Cell data:
+     *   attributes is the raw `{...}` inner (empty when none); marker is the
+     *   marker run this method already stripped off `content` (empty unless it
+     *   found a block); offset is where the content begins in the original
+     *   line, and verbatim says whether that stretch is a byte-for-byte copy of
+     *   it (see splitCells)
      */
     public function parseTableCellsWithAttributes(string $line): array
     {
-        $cells = $this->parseTableCells($line);
+        $cells = $this->splitCells($line);
         $result = [];
 
-        foreach ($cells as $cellContent) {
+        foreach ($cells as $cell) {
+            $cellContent = $cell['content'];
+            // Carried through so a cell can be placed in the source. A marker
+            // run and an attribute block both shift the content right within
+            // their own cell, so the offset is adjusted below rather than
+            // reused as-is.
+            $cellOffset = $cell['offset'];
+            $cellVerbatim = $cell['verbatim'];
+            $cellRawLength = $cell['rawLength'];
+            $cellRaw = $cell['raw'];
             // The attribute string (raw inner of the `{...}`), empty when the
             // cell has none; applied later in source order via applyToNode.
             $attributes = '';
+            $marker = '';
             $content = $cellContent;
 
-            // A `{...}` GLUED to the opening pipe (index 0, no leading space)
-            // is the cell's attribute block; the rest, after optional
-            // whitespace, is the content. A space before the brace is ordinary
-            // content. The closing brace is found quote-aware (so a quoted `}`
-            // in a value is kept), and the WHOLE payload must be valid
-            // attribute syntax (§15) -- otherwise the `{` stays literal content.
-            if (isset($cellContent[0]) && $cellContent[0] === '{') {
-                $end = $this->findCellAttrEnd($cellContent);
+            // A `{...}` GLUED to the marker run - or to the opening pipe where
+            // the cell has no markers - is the cell's attribute block; the
+            // rest, after optional whitespace, is the content. A space before
+            // the brace is ordinary content. The closing brace is found
+            // quote-aware (so a quoted `}` in a value is kept), and the WHOLE
+            // payload must be valid attribute syntax (§15) -- otherwise the `{`
+            // stays literal content.
+            $markerLength = $this->cellMarkerRunLength($cellContent);
+            if (($cellContent[$markerLength] ?? '') === '{') {
+                $afterMarker = substr($cellContent, $markerLength);
+                $end = $this->findCellAttrEnd($afterMarker);
                 if ($end !== null) {
-                    $inner = substr($cellContent, 1, $end - 1);
+                    $inner = substr($afterMarker, 1, $end - 1);
                     if (
                         $inner !== ''
                         && !$this->isInlineMarker($inner)
-                        && AttributeParser::isValidPayload($inner)
+                        && AttributeParser::isValidInlinePayload($inner)
                     ) {
                         $attributes = $inner;
-                        $content = ltrim(substr($cellContent, $end + 1));
+                        $marker = substr($cellContent, 0, $markerLength);
+                        $rest = substr($afterMarker, $end + 1);
+                        // The slot between a cell attribute block and the
+                        // cell content is `data_cell`'s own `{space}` run
+                        // (PART 7), not a fresh one - so it takes a space and
+                        // a tab after `{...}` is content, exactly as it is
+                        // after a bare `|`.
+                        $content = ltrim($rest, ' ');
+                        $cellOffset += $markerLength + $end + 1 + (strlen($rest) - strlen($content));
                     }
                 }
             }
@@ -314,10 +543,44 @@ class TableParser
             $result[] = [
                 'content' => $content,
                 'attributes' => $attributes,
+                'marker' => $marker,
+                'offset' => $cellOffset,
+                // Where the CELL starts, before the offset above was advanced
+                // past an attribute block. The two are the same for a plain
+                // cell and differ by the block's width for an attributed one,
+                // and `rawLength` measures from HERE - so a span built from the
+                // advanced offset slid right by that width, ending past the end
+                // of the line and overlapping the next cell (carve-php#889).
+                'cellOffset' => $cell['offset'],
+                'verbatim' => $cellVerbatim,
+                'rawLength' => $cellRawLength,
+                'raw' => $cellRaw,
             ];
         }
 
         return $result;
+    }
+
+    /**
+     * Length of the marker run glued to the start of a cell: an optional `=`
+     * (kind) and then an optional alignment sigil, in that order (PART 9 §5
+     * T10). Zero when the cell opens with neither.
+     *
+     * ONE SCAN, TWO READERS. `parseTableCellsWithAttributes()` needs the run's
+     * WIDTH to find the attribute block that binds after it, and
+     * `BlockParser::parseTableCellMarker()` needs the run's MEANING. Both read
+     * it from here, and the alignment sigils come off
+     * `BlockParser::TABLE_ALIGNMENT_MARKERS`, so the rule has one spelling
+     * rather than one per caller.
+     */
+    public function cellMarkerRunLength(string $cell): int
+    {
+        $length = ($cell[0] ?? '') === '=' ? 1 : 0;
+        if (isset(BlockParser::TABLE_ALIGNMENT_MARKERS[$cell[$length] ?? ''])) {
+            $length++;
+        }
+
+        return $length;
     }
 
     /**
@@ -395,9 +658,24 @@ class TableParser
      */
     public function hasUnclosedCodeSpan(string $line): bool
     {
+        return $this->openCodeSpanDelimiter($line) > 0;
+    }
+
+    /**
+     * The delimiter WIDTH of a verbatim run this line leaves open, or 0.
+     *
+     * The same walk `hasUnclosedCodeSpan()` used to make on its own, reporting
+     * the width instead of a boolean, because a continuation row has to REOPEN
+     * the run at the width that opened it: only a matching run of backticks
+     * closes it, and a `|` inside it is content rather than a cell delimiter.
+     *
+     * @param string $line
+     */
+    public function openCodeSpanDelimiter(string $line): int
+    {
         // Fast path: no backticks means no code spans at all
         if (!str_contains($line, '`')) {
-            return false;
+            return 0;
         }
 
         $length = strlen($line);
@@ -433,7 +711,7 @@ class TableParser
             }
         }
 
-        return $inCode;
+        return $inCode ? $codeDelimLength : 0;
     }
 
     /**
@@ -471,13 +749,16 @@ class TableParser
         $cells = [];
         $currentCell = '';
         $length = strlen($line);
-
         for ($i = 0; $i < $length; $i++) {
             $char = $line[$i];
 
-            // Check for escaped pipe
+            // Check for escaped pipe. RESOLVED here, unlike in splitCells:
+            // this path's cells do not go through the inline parser, so a
+            // kept escape would never become an `escaped_text` node and the
+            // pipe was dropped from the output entirely.
             if ($char === '\\' && $i + 1 < $length && $line[$i + 1] === '|') {
                 $currentCell .= '|';
+                $cellVerbatim = false;
                 $i++; // Skip the |
 
                 continue;
@@ -512,7 +793,7 @@ class TableParser
      */
     public function isPotentialTableRowWithUnclosedCodeSpan(string $line): bool
     {
-        $trimmed = trim($line);
+        $trimmed = trim($line, StringUtil::WHITESPACE_CHARS);
         if ($trimmed === '' || $trimmed[0] !== '|') {
             return false;
         }
@@ -572,7 +853,7 @@ class TableParser
      */
     public function isRowspanMarker(string $cellContent): bool
     {
-        return trim($cellContent) === '^';
+        return trim($cellContent, ' ') === '^';
     }
 
     /**
@@ -586,7 +867,7 @@ class TableParser
      */
     public function isColspanMarker(string $cellContent): bool
     {
-        return trim($cellContent) === '<';
+        return trim($cellContent, ' ') === '<';
     }
 
     /**
@@ -603,7 +884,7 @@ class TableParser
     public function isContinuationRow(string $line): bool
     {
         // Continuation rows start with + and end with |
-        $trimmed = ltrim($line);
+        $trimmed = ltrim($line, " \t");
 
         if (!str_starts_with($trimmed, '+')) {
             return false;
@@ -637,7 +918,10 @@ class TableParser
         }
 
         // Check if it ends with | (even if inside "code span")
-        $trimmed = rtrim($line);
+        // PHP's default charlist takes a VERTICAL TAB and not a FORM FEED, so a
+        // continuation row ending in one folded into the cell above while the same
+        // row ending in the other became a paragraph between two tables.
+        $trimmed = rtrim($line, StringUtil::WHITESPACE_CHARS);
 
         return str_ends_with($trimmed, '|');
     }
@@ -647,17 +931,18 @@ class TableParser
      * Continuation rows start with + instead of |.
      *
      * @param string $line The continuation row line (starting with +)
+     * @param array<int, int> $openDelimiters Verbatim run width left open by the row above, by cell index.
      *
      * @return array<string> Array of cell contents
      */
-    public function parseContinuationCells(string $line): array
+    public function parseContinuationCells(string $line, array $openDelimiters = []): array
     {
-        $trimmed = ltrim($line);
+        $trimmed = ltrim($line, " \t");
 
         // Replace leading + with | for parsing
         $normalizedLine = '|' . substr($trimmed, 1);
 
-        return $this->parseTableCells($normalizedLine);
+        return $this->parseTableCells($normalizedLine, $openDelimiters);
     }
 
     /**
@@ -675,8 +960,8 @@ class TableParser
         $count = max(count($baseCells), count($continuationCells));
 
         for ($i = 0; $i < $count; $i++) {
-            $base = trim($baseCells[$i] ?? '');
-            $continuation = trim($continuationCells[$i] ?? '');
+            $base = trim($baseCells[$i] ?? '', ' ');
+            $continuation = trim($continuationCells[$i] ?? '', ' ');
 
             if ($base !== '' && $continuation !== '') {
                 // Join with space (like soft breaks in paragraphs)
@@ -749,5 +1034,37 @@ class TableParser
 
         // The line ends with | outside code span if the last | is at the end
         return $lastPipeOutsideCode === $length - 1;
+    }
+
+    /**
+     * Whether a table ROW could start at `$at`, by the row's own first byte.
+     *
+     * A walk crossing a container prefix reads this at an offset rather than
+     * cutting the tail out to hand {@see self::isTableRow()}, which is the copy
+     * per level markup-carve/carve-php#1437 removed. *
+     * The parser's own fast exit spells the same byte test inline, because it
+     * runs on nearly every line the parser reads and one more call for it
+     * measured against an ordinary document. The two are held together by
+     * `OffsetHeadsAgreeWithTheirParsersTest`, which walks EVERY byte value and
+     * asserts the head accepts a line exactly where the parser can, so the pair
+     * cannot drift in silence - which is the failure
+     * markup-carve/carve-php#969 was.
+     */
+    public function isTableRowHead(string $line, int $at = 0): bool
+    {
+        return ($line[$at] ?? '') === '|';
+    }
+
+    /**
+     * Whether a CONTINUATION row could start at `$at`, by its own first byte.
+     *
+     * The continuation spelling tolerates leading whitespace where the standard
+     * one does not, so the head skips a blank run before it reads the `+`. The
+     * offset-side head for {@see self::isContinuationRow()}, pinned by the same
+     * test {@see self::isTableRowHead()} names.
+     */
+    public function isContinuationRowHead(string $line, int $at = 0): bool
+    {
+        return ($line[$at + strspn($line, " \t", $at)] ?? '') === '+';
     }
 }

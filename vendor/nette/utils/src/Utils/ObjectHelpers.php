@@ -68,6 +68,9 @@ final class ObjectHelpers
 
 		if (method_exists($class, $method)) { // insufficient visibility
 			$rm = new \ReflectionMethod($class, $method);
+            if (PHP_VERSION_ID < 80100) {
+                $rm->setAccessible(true);
+            }
 			$visibility = $rm->isPrivate()
 				? 'private '
 				: ($rm->isProtected() ? 'protected ' : '');
@@ -101,6 +104,9 @@ final class ObjectHelpers
 
 		if (method_exists($class, $method)) { // insufficient visibility
 			$rm = new \ReflectionMethod($class, $method);
+            if (PHP_VERSION_ID < 80100) {
+                $rm->setAccessible(true);
+            }
 			$visibility = $rm->isPrivate()
 				? 'private '
 				: ($rm->isProtected() ? 'protected ' : '');
@@ -217,10 +223,13 @@ final class ObjectHelpers
 			$prop = false;
 			try {
 				$rp = new \ReflectionProperty($class, $name);
+                if (PHP_VERSION_ID < 80100) {
+                    $rp->setAccessible(true);
+                }
 				if ($rp->isPublic() && !$rp->isStatic()) {
 					$prop = $name >= 'onA' && $name < 'on_' ? 'event' : true;
 				}
-			} catch (\ReflectionException $e) {
+			} catch (\ReflectionException) {
 			}
 		}
 

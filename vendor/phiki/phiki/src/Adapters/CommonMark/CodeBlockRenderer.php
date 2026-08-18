@@ -16,11 +16,10 @@ use Phiki\Transformers\Meta;
 
 class CodeBlockRenderer implements NodeRendererInterface
 {
-    public function __construct(
-        private string|array|Theme $theme,
-        private Phiki $phiki = new Phiki,
-        private bool $withGutter = false,
-    ) {}
+    public function __construct(private string|array|Theme $theme, private ?Phiki $phiki = null, private bool $withGutter = false)
+    {
+        $this->phiki = $phiki ?? new Phiki;
+    }
 
     public function render(Node $node, ChildNodeRendererInterface $childRenderer)
     {

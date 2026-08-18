@@ -2,11 +2,20 @@
 
 namespace Torchlight\Engine\Annotations\Ranges;
 
-readonly class ImpactedRange
+class ImpactedRange
 {
     public function __construct(
+        /**
+         * @readonly
+         */
         public bool $isSingleLine,
+        /**
+         * @readonly
+         */
         public int $startLine,
+        /**
+         * @readonly
+         */
         public int $endLine
     ) {}
 }

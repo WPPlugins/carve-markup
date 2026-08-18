@@ -23,7 +23,10 @@ class FileTreeTransformer implements TokenTransformer
         'punctuation.definition.comment.yaml',
     ];
 
-    public function __construct(protected TreeConnectorGrid $connectorGrid = new TreeConnectorGrid) {}
+    public function __construct(protected ?TreeConnectorGrid $connectorGrid = null)
+    {
+        $this->connectorGrid = $connectorGrid ?? new TreeConnectorGrid;
+    }
 
     public function setFileClassPrefix(string $prefix): static
     {

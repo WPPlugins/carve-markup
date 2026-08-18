@@ -25,9 +25,18 @@ class CodeBlockRenderer implements NodeRendererInterface
      * @param  string|Theme|TorchlightTheme|ParsedTheme|array<int|string, string|Theme|TorchlightTheme|ParsedTheme>  $theme
      */
     public function __construct(
-        private readonly string|array|Theme|TorchlightTheme|ParsedTheme $theme,
-        private readonly Engine $engine = new Engine,
-    ) {}
+        /**
+         * @readonly
+         */
+        private string|array|Theme|TorchlightTheme|ParsedTheme $theme,
+        /**
+         * @readonly
+         */
+        private ?Engine $engine = null
+    )
+    {
+        $this->engine = $engine ?? new Engine;
+    }
 
     /** @var list<Closure(string): string> */
     protected array $renderCallbacks = [];

@@ -7,6 +7,10 @@ namespace MarkupCarve\Carve;
 use Closure;
 use LengthException;
 use LogicException;
+use MarkupCarve\Carve\Ast\AstCodec;
+use MarkupCarve\Carve\Ast\SourceLayout;
+use MarkupCarve\Carve\Ast\TextRunCoalescer;
+use MarkupCarve\Carve\Extension\BeforeRenderContext;
 use MarkupCarve\Carve\Extension\BeforeRenderExtensionInterface;
 use MarkupCarve\Carve\Extension\ExtensionInterface;
 use MarkupCarve\Carve\Extension\FrontmatterExtension;
@@ -27,10 +31,12 @@ use MarkupCarve\Carve\Renderer\MarkdownRenderer;
 use MarkupCarve\Carve\Renderer\PlainTextRenderer;
 use MarkupCarve\Carve\Renderer\RendererInterface;
 use MarkupCarve\Carve\Renderer\RenderMode;
+use MarkupCarve\Carve\Renderer\SmartTypographyMode;
 use MarkupCarve\Carve\Renderer\SoftBreakMode;
 use MarkupCarve\Carve\Transform\RenderAwareTransformerInterface;
 use MarkupCarve\Carve\Transform\TransformerInterface;
 use RuntimeException;
+use WeakMap;
 
 /**
  * Main Djot to HTML converter
@@ -40,16 +46,27 @@ class CarveConverter
     /**
      * Carve specification version implemented by this library.
      *
+     * Written into a document by `carve fmt --stamp` and compared against an
+     * existing stamp when deciding whether a document needs review, so a stale
+     * value tells a reader their document is current when it is not. Checked
+     * against the vendored grammar's `Version:` field by ReleaseVersionTest.
+     *
      * @var string
      */
     public const SPEC_VERSION = '0.1';
 
     /**
-     * Library version. Keep in sync with releases.
+     * Library version - the release this build is.
+     *
+     * Printed by `carve --version`, written into the provenance stamp, and
+     * quoted by embedders in bug reports. It is not kept correct by hand on
+     * release: ReleaseVersionTest compares it against the newest cut CHANGELOG
+     * section on every run, and CliTest against the versions documented in the
+     * README.
      *
      * @var string
      */
-    public const LIB_VERSION = '0.1.0';
+    public const LIB_VERSION = '0.1.5';
 
     protected BlockParser $parser;
 
@@ -62,6 +79,21 @@ class CarveConverter
     protected ?Profile $profile = null;
 
     protected ?ProfileFilter $profileFilter = null;
+
+    /**
+     * Documents this converter has already filtered, so the render path does not
+     * filter one twice and reset its violations (carve-php#853).
+     *
+     * Keyed by object identity rather than by a flag on the Document, which
+     * would be transient state on a node type PART 12 pins the shape of.
+     *
+     * A weak-key map is essential here: a long-lived converter must not keep
+     * every document it has ever parsed alive merely to remember this
+     * transient fact.
+     *
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Document, true>
+     */
+    protected WeakMap $filteredDocuments;
 
     /**
      * Registered extensions
@@ -136,7 +168,16 @@ class CarveConverter
      */
     public static function carve(?BlockParser $parser = null): self
     {
-        return self::create($parser, new CarveRenderer());
+        // POSITIONS ON by default for this target. The writer emits collected
+        // definitions in the order the tree holds them (§7, PART 11 §6), and
+        // `orderCollectedDefinitions()` sorts by the spans §4 records - which
+        // are opt-in, so a parser without them left every definition reporting
+        // no span and the sort kept the collection order. Footnotes then came
+        // out before link definitions whatever the author wrote
+        // (carve-php#905).
+        //
+        // A caller that supplies its own parser keeps whatever it configured.
+        return self::create($parser ?? new BlockParser(false, false, false, true), new CarveRenderer());
     }
 
     /**
@@ -169,11 +210,14 @@ class CarveConverter
      * @param \MarkupCarve\Carve\SafeMode|bool|null $safeMode Enable safe mode (true for defaults, SafeMode instance for custom config)
      * @param \MarkupCarve\Carve\Profile|null $profile Profile for feature restriction (null = all features allowed)
      * @param \MarkupCarve\Carve\Renderer\SoftBreakMode|null $softBreakMode How to render soft breaks that remain inside a paragraph (HTML renderer only). For local visible line breaks, use `::: \` or a trailing backslash.
+     @param \MarkupCarve\Carve\Renderer\SmartTypographyMode|bool|null $smartTypography Whether smart typography resolves to glyphs. Passing false keeps the author's source runs, so two hyphens stay two hyphens; true and null are the default. Unlike the options above, this one is NOT HTML-only - it reaches a renderer passed in $renderer too.
      * @param bool $roundTripMode Add data attributes for Djot→HTML→Djot round-trips (HTML renderer only)
      * @param string $mode Render mode: RenderMode::INTERACTIVE (default) or RenderMode::STATIC (HTML renderer only)
      * @param array<string, \Closure(string): string> $renderers Build-time renderers for client-script extensions (math/mermaid/chart), source-to-string, used in static mode
+     * @param array<string, string> $symbols Trusted HTML replacements for `:name:` symbols (HTML renderer only)
      * @param \MarkupCarve\Carve\Parser\BlockParser|null $parser Pre-configured parser (ignores warnings/strict if set)
      * @param \MarkupCarve\Carve\Renderer\RendererInterface|null $renderer Pre-configured renderer (ignores xhtml/safeMode/softBreakMode/roundTripMode if set)
+     * @param bool $sourceLines Stamp block elements, li, dt, and dd with a `data-source-line` attribute (1-based source line). Opt-in, for editor scroll-sync; ignored when a pre-configured $parser is supplied.
      */
     public function __construct(
         bool $xhtml = false,
@@ -182,27 +226,31 @@ class CarveConverter
         SafeMode|bool|null $safeMode = null,
         ?Profile $profile = null,
         ?SoftBreakMode $softBreakMode = null,
+        SmartTypographyMode|bool|null $smartTypography = null,
         bool $roundTripMode = false,
         string $mode = RenderMode::INTERACTIVE,
         array $renderers = [],
+        array $symbols = [],
         ?BlockParser $parser = null,
         ?RendererInterface $renderer = null,
+        bool $sourceLines = false,
     ) {
         $this->collectWarnings = $warnings;
         $this->strictMode = $strict;
+        $this->filteredDocuments = new WeakMap();
 
         // Use provided parser or create one from parameters
         if ($parser !== null) {
             $this->parser = $parser;
         } else {
-            $this->parser = new BlockParser($warnings, $strict);
+            $this->parser = new BlockParser($warnings, $strict, $sourceLines);
         }
 
         // Use provided renderer or create one from parameters
         if ($renderer !== null) {
             $this->renderer = $renderer;
         } else {
-            $htmlRenderer = new HtmlRenderer($xhtml);
+            $htmlRenderer = new HtmlRenderer($xhtml, $symbols);
             $this->renderer = $htmlRenderer;
 
             // Configure safe mode
@@ -215,6 +263,28 @@ class CarveConverter
             // Configure round-trip mode
             if ($roundTripMode) {
                 $this->renderer->setRoundTripMode(true);
+            }
+        }
+
+        // SMART TYPOGRAPHY REACHES A RENDERER THE CALLER BUILT.
+        //
+        // The options above are documented as ignored when a renderer is
+        // passed, and that is right for them: xhtml, safeMode and
+        // softBreakMode all describe HTML. This one does not. Every renderer
+        // resolves the same node, and plain text and ANSI are reached in this
+        // engine ONLY by passing the renderer in - so ignoring it there would
+        // leave the documented option silently ineffective on exactly the
+        // targets it matters most for (carve#560).
+        //
+        // The boolean spelling is what the documentation shows and what
+        // carve-js takes; the enum is this engine's own vocabulary. Both are
+        // accepted, as safeMode beside it already accepts SafeMode or bool.
+        if ($smartTypography !== null) {
+            $typographyMode = $smartTypography instanceof SmartTypographyMode
+                ? $smartTypography
+                : ($smartTypography ? SmartTypographyMode::Glyph : SmartTypographyMode::Source);
+            if (method_exists($this->renderer, 'setSmartTypography')) {
+                $this->renderer->setSmartTypography($typographyMode);
             }
         }
 
@@ -418,7 +488,54 @@ class CarveConverter
             }
         }
 
+        // NO UNWRAP HERE. "Links never nest" is a RENDERING rule, so it binds
+        // the renderer and not the encoder (PART 12 §3a, A NESTED LINK AND AN
+        // AUTOLINK STAY NODES). A link or an autolink inside a link's label
+        // reaches the parsed tree as the node the author wrote, and each of the
+        // four render targets unwraps it at its own render seam - every one of
+        // them runs CrossReferenceResolver::resolve(), which is where
+        // enforceLinksNeverNest() lives - so rendered output is unaffected.
+        //
+        // This used to unwrap for every renderer but CarveRenderer, on the
+        // reading that the rule binds the document (carve-php#859). It is
+        // strictly lossier than the case §3a opens with: flattening drops the
+        // inner destination entirely, so `[[x](y)](z)` published a link to `z`
+        // whose only child was the text `x`, `fmt` on the parsed document wrote
+        // `[[x](y)](z)` back while `fmt` through the AST wrote `[x](z)`, and an
+        // autolink came back as a bare URL, which is a different document. HTML
+        // is byte-identical either way, which is why PART 11 §1's invariant held
+        // and nothing caught it (carve#817).
+
+        // A PROFILE FILTERS WHAT IS PUBLISHED, not only what is rendered.
+        // Filtering used to happen on the render path alone, so a host that
+        // denied a type and then serialized `parse()`'s result shipped the
+        // denied content in the tree - the HTML was right and the AST carried
+        // the code block the profile removed (carve-php#853). carve-js and
+        // carve-rs both filter before they serialize.
+        //
+        // Before the coalescer, not after: `to_text` degradation replaces nodes
+        // with Text, which can leave two runs adjacent, and §1a is about the
+        // tree that gets published.
+        $document = $this->applyProfile($document);
+        $this->filteredDocuments[$document] = true;
+
+        // Last, so it also covers runs an extension left behind. PART 12 §1a is
+        // about the tree that gets published, whoever produced it - and §6
+        // requires it to be part of parse(), not of serialization (#623).
+        TextRunCoalescer::apply($document);
+
         return $document;
+    }
+
+    /**
+     * @return array{ast: array<string, mixed>, layout: array<string, mixed>}
+     */
+    public function parseWithSourceLayout(string $source): array
+    {
+        $this->parser->enablePositionTracking();
+        $ast = (new AstCodec())->encode($this->parse($source));
+
+        return ['ast' => $ast, 'layout' => SourceLayout::build($source, $ast)];
     }
 
     /**
@@ -467,9 +584,19 @@ class CarveConverter
             }
         }
 
+        // ONE context for the whole phase, built from the renderer this render
+        // will run through. A hook runs before the render starts, so it has
+        // nothing to inherit: with the document alone in hand a hook that
+        // produces output of its own produces it with DEFAULTS, and a table-of-
+        // contents entry then disagrees with the heading it was cloned from as
+        // soon as a render option reaches inline rendering (carve#1007).
+        //
+        // It hands out VALUES, not this renderer: the renderer's setters are a
+        // write grant the clause withholds, and the guards run after the hooks.
+        $context = BeforeRenderContext::forRenderer($this->renderer);
         foreach ($this->extensions as $extension) {
             if ($extension instanceof BeforeRenderExtensionInterface) {
-                $document = $extension->beforeRender($document);
+                $document = $extension->beforeRender($document, $context);
             }
         }
 
@@ -735,6 +862,16 @@ class CarveConverter
             $this->profileFilter->clearViolations();
         }
 
+        // The carve target WRITES the document back; it does not render it, and
+        // a profile is a statement about what may be rendered (profiles.md,
+        // "The `carve` target does not apply a profile"; carve#759). Filtering
+        // here annotated links with the profile's link policy and replaced a
+        // denied image with `\[img: alt\]` - in the source, so the author got
+        // back a document they never wrote, and in the deny case lost content.
+        if ($this->renderer instanceof CarveRenderer) {
+            return $document;
+        }
+
         if ($this->profile !== null && $this->profileFilter !== null) {
             return $this->profileFilter->filter($document, $this->profile);
         }
@@ -749,6 +886,18 @@ class CarveConverter
         }
 
         if ($this->profile === null || $this->profileFilter === null) {
+            return $document;
+        }
+
+        // `parse()` already filtered this one. Filtering it again is not merely
+        // wasted work: `applyProfile()` clears the violation list first, and a
+        // second pass over an already-clean tree finds nothing to deny - so
+        // `getProfileViolations()` after `convert()` would come back empty and a
+        // host in collect mode would be told the document was fine.
+        //
+        // A document from anywhere ELSE - hand-built, decoded from JSON, handed
+        // straight to `render()` - has not been filtered, and still is.
+        if (isset($this->filteredDocuments[$document])) {
             return $document;
         }
 

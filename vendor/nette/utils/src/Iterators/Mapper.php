@@ -19,7 +19,7 @@ class Mapper extends \IteratorIterator
 	public function __construct(\Traversable $iterator, callable $callback)
 	{
 		parent::__construct($iterator);
-		$this->callback = $callback(...);
+		$this->callback = \Closure::fromCallable($callback);
 	}
 
 

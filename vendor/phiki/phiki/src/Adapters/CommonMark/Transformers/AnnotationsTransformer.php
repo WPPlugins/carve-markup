@@ -12,6 +12,7 @@ use Phiki\Grammar\Grammar;
 use Phiki\Phast\Element;
 use Phiki\Phast\Text;
 use Phiki\Support\Arr;
+use Phiki\Support\Styles;
 use Phiki\Theme\ThemeColorExtractor;
 use Phiki\Transformers\AbstractTransformer;
 use Phiki\Transformers\Concerns\RequiresGrammar;
@@ -59,7 +60,7 @@ class AnnotationsTransformer extends AbstractTransformer implements RequiresGram
      */
     public function preprocess(string $code): string
     {
-        $lines = preg_split('/\R/', $code);
+        $lines = preg_split('/\R/u', $code);
         $annotations = [];
         $unclosedAnnotationsStack = [];
         $processedAnnotationRegex = sprintf(self::ANNOTATION_REGEX, preg_quote($this->prefix, '/'), implode('|', array_map(fn (string $keyword) => preg_quote($keyword, '/'), array_merge(...array_map(fn (AnnotationType $type) => $type->keywords(), AnnotationType::cases())))));
@@ -306,9 +307,7 @@ class AnnotationsTransformer extends AbstractTransformer implements RequiresGram
         }
 
         if (! empty($cssVariables)) {
-            $newStyle = implode('; ', $cssVariables);
-            $style = $style ? "$style; $newStyle" : $newStyle;
-            $pre->properties->set('style', $style);
+            $pre->properties->set('style', Styles::join(array_merge([$style], $cssVariables)));
         }
     }
 }

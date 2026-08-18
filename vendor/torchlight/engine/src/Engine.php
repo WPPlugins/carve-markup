@@ -144,8 +144,9 @@ class Engine
 
     protected GeneratorFactory $generatorFactory;
 
-    public function __construct(protected Environment $environment = new Environment)
+    public function __construct(protected ?Environment $environment = null)
     {
+        $this->environment = $environment ?? new Environment;
         $this->torchlightOptions = Options::default();
         $this->state = new RenderState;
 

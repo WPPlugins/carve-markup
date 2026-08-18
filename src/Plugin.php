@@ -146,7 +146,7 @@ class Plugin
         foreach ($lines as $i => $line) {
             if ($codeFence !== null) {
                 if (
-                    preg_match('/^[ \t]*(`{3,}|~{3,})[ \t]*$/', $line, $m) === 1
+                    preg_match('/^[ \t]*(`{3,}|~{3,})[ \t\r]*$/', $line, $m) === 1
                     && $m[1][0] === $codeFence[0]
                     && strlen($m[1]) >= strlen($codeFence)
                 ) {
@@ -230,13 +230,59 @@ class Plugin
     public function maybeRenderExcerpt(string $excerpt): string
     {
         $post = get_post();
-        if (!$post || !get_post_meta($post->ID, '_wpcarve_enabled', true) || !$this->typeEnabled($post)) {
+        if (!$post || !$this->typeEnabled($post)) {
             return $excerpt;
         }
-        $src = trim((string)$post->post_excerpt) !== '' ? $post->post_excerpt : $post->post_content;
-        $html = $this->converter->toHtml($src, 'post', null, self::safeForAuthor((int)$post->post_author));
+        $src = '';
+        if (trim((string)$post->post_excerpt) !== '') {
+            // A hand-written excerpt is Carve too, so it keeps being rendered
+            // rather than shown with its markers.
+            $src = (string)$post->post_excerpt;
+        } elseif (get_post_meta($post->ID, '_wpcarve_enabled', true)) {
+            $src = (string)$post->post_content;
+        } elseif (has_block('carve/markup', $post)) {
+            // Block posts previously fell through to core, which drops the
+            // dynamic block entirely (empty excerpt) - or, when the comment
+            // delimiters are malformed (an unescaped --> inside the attribute
+            // JSON ends the comment early), leaks the raw serialized block
+            // into the excerpt. Build the excerpt from the carve source.
+            $src = self::carveFromBlocks((string)$post->post_content);
+        }
+        if (trim($src) === '') {
+            return $excerpt;
+        }
+        $text = $this->converter->toText($src, 'post');
+        // Plain-text blocks are deliberately separated by newlines. Collapse
+        // them here so archive excerpts remain a single readable line.
+        $text = trim((string)preg_replace('/\s+/u', ' ', $text));
 
-        return wp_trim_words(wp_strip_all_tags($html), 55);
+        return wp_trim_words($text, 55);
+    }
+
+    /**
+     * Extract the carve source from carve/markup blocks. parse_blocks() covers
+     * well-formed comments; a malformed one (raw `-->` inside the JSON) parses
+     * as freeform, so the attribute JSON string - which itself stays valid -
+     * is salvaged directly. Never returns serialized block markup.
+     */
+    public static function carveFromBlocks(string $content): string
+    {
+        $src = '';
+        foreach (parse_blocks($content) as $block) {
+            if (($block['blockName'] ?? '') === 'carve/markup') {
+                $src .= (string)($block['attrs']['carve'] ?? '') . "\n\n";
+            }
+        }
+        if (trim($src) === '' && preg_match_all('/"carve"\s*:\s*("(?:[^"\\\\]|\\\\.)*")/s', $content, $m)) {
+            foreach ($m[1] as $json) {
+                $decoded = json_decode($json);
+                if (is_string($decoded)) {
+                    $src .= $decoded . "\n\n";
+                }
+            }
+        }
+
+        return trim($src);
     }
 
     public function maybeRenderPost(string $content): string
@@ -312,6 +358,12 @@ class Plugin
         }
         if ($needDiagrams) {
             wp_enqueue_script('wpcarve-diagrams', WPCARVE_URL . 'assets/js/diagrams.js', [], $this->assetVersion('assets/js/diagrams.js'), true);
+            // Same Kroki server the front end uses, so an editor preview of a
+            // PlantUML block honors a self-hosted `wpcarve_kroki_server` too
+            // instead of falling back to the public kroki.io.
+            wp_localize_script('wpcarve-diagrams', 'wpCarveDiagramsL10n', [
+                'kroki' => esc_url_raw((string)apply_filters('wpcarve_kroki_server', 'https://kroki.io')),
+            ]);
         }
 
         // Optional in-browser Carve engine (innovation A). Built by `npm run
@@ -319,7 +371,7 @@ class Plugin
         // absent, the editor falls back to the REST render endpoint.
         $engine = WPCARVE_DIR . 'assets/js/vendor/carve.js';
         if (Settings::get('live_preview') && is_readable($engine)) {
-            wp_enqueue_script('wpcarve-engine', WPCARVE_URL . 'assets/js/vendor/carve.js', [], WPCARVE_VERSION, true);
+            wp_enqueue_script('wpcarve-engine', WPCARVE_URL . 'assets/js/vendor/carve.js', [], $this->assetVersion('assets/js/vendor/carve.js'), true);
             $deps[] = 'wpcarve-engine';
         }
 
@@ -346,7 +398,37 @@ class Plugin
                 : '',
             // Default mode when a Carve block is opened.
             'startMode' => Settings::get('visual_editor_mode') === 'enabled_default' ? 'visual' : 'write',
+            'savedCarveBlocks' => $this->savedCarveBlocks(),
         ]);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function savedCarveBlocks(): array
+    {
+        $postId = (int)get_the_ID();
+        if ($postId < 1) {
+            return [];
+        }
+        $post = get_post($postId);
+        if (!$post instanceof WP_Post) {
+            return [];
+        }
+        $sources = [];
+        $collect = static function (array $blocks) use (&$collect, &$sources): void {
+            foreach ($blocks as $block) {
+                if (($block['blockName'] ?? '') === 'carve/markup') {
+                    $sources[] = (string)($block['attrs']['carve'] ?? '');
+                }
+                if (!empty($block['innerBlocks']) && is_array($block['innerBlocks'])) {
+                    $collect($block['innerBlocks']);
+                }
+            }
+        };
+        $collect(parse_blocks((string)$post->post_content));
+
+        return $sources;
     }
 
     /**
@@ -493,6 +575,11 @@ class Plugin
                 get_post_meta($post->ID, '_wpcarve_enabled', true)
                 || has_block('carve/markup', $post)
                 || has_block('carve/slides', $post)
+                // A synced/reusable block (core/block) only stores a reference
+                // here; do_blocks() resolves the referenced block later, which
+                // may contain Carve. We cannot cheaply see inside, so enqueue
+                // conservatively when any reusable block is present.
+                || has_block('core/block', $post)
             ) {
                 return true;
             }
@@ -588,9 +675,20 @@ class Plugin
                 continue;
             }
             // $content is the raw Carve source, so match the fence word (which
-            // is also the rendered CSS class), not the rendered markup.
+            // is also the rendered CSS class), not the rendered markup. Some
+            // types accept alias fences too (e.g. `puml` for PlantUML), so
+            // check the class plus any registered aliases.
             $class = (string)($diagram['class'] ?? $name);
-            if (!str_contains($content, $class)) {
+            $tokens = array_merge([$class], (array)($diagram['aliases'] ?? []));
+            $matched = false;
+            foreach ($tokens as $token) {
+                if ((string)$token !== '' && str_contains($content, (string)$token)) {
+                    $matched = true;
+
+                    break;
+                }
+            }
+            if (!$matched) {
                 continue;
             }
             $needDiagrams = true;
@@ -621,7 +719,20 @@ class Plugin
             }
         }
         if ($needDiagrams) {
-            wp_enqueue_script('wpcarve-diagrams', WPCARVE_URL . 'assets/js/diagrams.js', [], WPCARVE_VERSION, true);
+            wp_enqueue_script('wpcarve-diagrams', WPCARVE_URL . 'assets/js/diagrams.js', [], $this->assetVersion('assets/js/diagrams.js'), true);
+            // Mermaid auto-runs on DOMContentLoaded (startOnLoad defaults to
+            // true), racing diagrams.js: the source stash could capture an
+            // already-rendered SVG, and a scheme-change re-render then fed
+            // that garbage back to mermaid ("Syntax error in text"). Stash and
+            // park every diagram BEFORE the vendor scripts run their handlers:
+            // data-processed makes mermaid's auto-run skip the node;
+            // diagrams.js unparks it.
+            $park = 'document.querySelectorAll(".wpcarve .mermaid").forEach(function(n){'
+                . 'if(n.dataset.carveSource===undefined){'
+                . 'n.dataset.carveSource=n.textContent;'
+                . 'n.setAttribute("data-processed","carve-defer");'
+                . '}});';
+            wp_add_inline_script('wpcarve-diagrams', $park, 'before');
             // Config + labels for the hover copy/download controls on rendered
             // diagrams. `export` gates the controls (off by default).
             wp_localize_script('wpcarve-diagrams', 'wpCarveDiagramsL10n', [
@@ -629,6 +740,10 @@ class Plugin
                 'download' => __('Download', 'carve-markup'),
                 'copy' => __('Copy SVG', 'carve-markup'),
                 'copied' => __('Copied', 'carve-markup'),
+                // PlantUML has no browser library; diagrams.js renders it by
+                // POSTing the source to this Kroki server. Filterable so a site
+                // can point at a self-hosted Kroki instance for privacy.
+                'kroki' => esc_url_raw((string)apply_filters('wpcarve_kroki_server', 'https://kroki.io')),
             ]);
             foreach ($diagramInits as $handle => $inits) {
                 foreach ($inits as $init) {

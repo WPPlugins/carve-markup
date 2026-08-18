@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Converter\HeadingId;
 
 use MarkupCarve\Carve\CarveConverter;
+use MarkupCarve\Carve\Util\StringUtil;
 use RuntimeException;
 use function array_splice;
 use function array_values;
@@ -39,6 +40,15 @@ trait PreservesHeadingIds
      */
     private const LINE_PREFIX = '[ \t]{0,3}(?:>[ \t]?)*';
 
+    /**
+     * Fenced-code delimiters are column-exact after container prefixes. The
+     * preservation scan only models blockquote prefixes; top-level leading
+     * whitespace is residual indentation and must not open or close a fence.
+     *
+     * @var string
+     */
+    private const FENCE_LINE_PREFIX = '(?:>[ \t]?)*';
+
     protected ?HeadingIdSource $headingIdSource = null;
 
     /**
@@ -61,10 +71,11 @@ trait PreservesHeadingIds
      * Inject `{#id}` above each heading whose Carve id differs from the live
      * one. A no-op when preservation is disabled.
      *
-     * Headings are paired positionally with the live ids. Adjacent or
-     * `#`-folded multi-line headings (a Carve-specific construct a published
-     * document is unlikely to contain) would desync the pairing, so a heading
-     * count mismatch throws rather than mis-pair.
+     * Headings are paired positionally with the live ids. A heading count
+     * mismatch would desync the pairing, so it throws rather than mis-pair.
+     * (This used to name `#`-folded multi-line headings as the way that
+     * happens. Headings end at the newline now, so that shape does not
+     * exist.)
      *
      * @throws \RuntimeException on a heading-count mismatch
      */
@@ -129,21 +140,31 @@ trait PreservesHeadingIds
 
         foreach ($lines as $index => $line) {
             if ($inFence) {
-                $close = '/^' . self::LINE_PREFIX . '(' . preg_quote($fenceChar, '/') . '{' . $fenceLen . ',})[ \t]*$/';
+                $close = '/^' . self::FENCE_LINE_PREFIX . '(' . preg_quote($fenceChar, '/') . '{' . $fenceLen . ',})[ \t]*$/';
                 if (preg_match($close, $line) === 1) {
                     $inFence = false;
                 }
 
                 continue;
             }
-            if (preg_match('/^' . self::LINE_PREFIX . '(`{3,}|~{3,})/', $line, $fence) === 1) {
+            if (preg_match('/^' . self::FENCE_LINE_PREFIX . '(`{3,}|~{3,})/', $line, $fence) === 1) {
                 $inFence = true;
                 $fenceChar = $fence[1][0];
                 $fenceLen = strlen($fence[1]);
 
                 continue;
             }
-            if (preg_match('/^' . self::LINE_PREFIX . '#{1,6} +.*\S.*$/', $line) === 1) {
+            // The same emptiness gate the parser applies, so this pass sees a
+            // heading exactly when the parser will. `whitespace` is a space or
+            // a tab and nothing else (PART 1): a line whose content is a lone
+            // NBSP, VERTICAL TAB or FORM FEED is a heading, and `\S` used to
+            // read the last two as empty (markup-carve/carve-php#1038).
+            if (
+                preg_match(
+                    '/^' . self::LINE_PREFIX . '#{1,6} +.*' . StringUtil::NON_WHITESPACE_CLASS . '.*$/',
+                    $line,
+                ) === 1
+            ) {
                 $headingLines[] = $index;
             }
         }

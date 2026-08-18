@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve;
 
+use MarkupCarve\Carve\Node\Block\BlockNode;
+use MarkupCarve\Carve\Node\Block\Div;
+use MarkupCarve\Carve\Node\Inline\Link;
 use MarkupCarve\Carve\Node\Node;
 
 /**
@@ -35,6 +38,23 @@ class Profile
      * @var string
      */
     public const ACTION_ERROR = 'error';
+
+    /**
+     * Default maximum input length (UTF-8 bytes) for the untrusted `comment`
+     * preset - a DoS backstop enforced pre-parse. Generous for a comment body;
+     * override with setMaxLength(0) to disable or another value to retune.
+     *
+     * @var int
+     */
+    public const COMMENT_MAX_LENGTH = 100000;
+
+    /**
+     * Default maximum input length (UTF-8 bytes) for the untrusted `minimal`
+     * preset (chat / micro-posts). Override with setMaxLength() as needed.
+     *
+     * @var int
+     */
+    public const MINIMAL_MAX_LENGTH = 10000;
 
     protected string $name = 'custom';
 
@@ -163,7 +183,8 @@ class Profile
                     ->addRelAttribute('nofollow')
                     ->addRelAttribute('ugc'),
             )
-            ->setMaxNesting(4);
+            ->setMaxNesting(4)
+            ->setMaxLength(self::COMMENT_MAX_LENGTH);
 
         $profile->featureReasons = [
             NodeType::HEADING => 'Headings are disabled in comments to prevent disrupting page structure.',
@@ -230,7 +251,8 @@ class Profile
                 NodeType::LIST_BLOCK,
                 NodeType::LIST_ITEM,
             ])
-            ->setMaxNesting(2);
+            ->setMaxNesting(2)
+            ->setMaxLength(self::MINIMAL_MAX_LENGTH);
 
         $profile->featureReasons = [
             NodeType::LINK => 'Links are disabled in this minimal context.',
@@ -439,35 +461,160 @@ class Profile
     }
 
     /**
-     * Check if a node is allowed by this profile
+     * Check if a node is allowed by this profile.
+     *
+     * Resolves on the node's OWN axis rather than by looking the name up in the
+     * vocabulary lists, so a type this build does not know still resolves
+     * exactly - profiles.md §Resolution, which has no "deny the unrecognized"
+     * step. A node is the only place the axis is unambiguous.
      */
     public function isNodeAllowed(Node $node): bool
     {
-        return $this->isTypeAllowed($node->getType());
+        $type = self::trustClass(self::canonicalTypeOf($node));
+
+        if (in_array($type, self::NON_DENIABLE_TYPES, true)) {
+            return true;
+        }
+
+        return $node instanceof BlockNode
+            ? $this->isBlockAllowed($type)
+            : $this->isInlineAllowed($type);
     }
+
+    /**
+     * The canonical type name for a node.
+     *
+     * Two constructs are not their own node class here - an autolink is a Link
+     * carrying a flag, an admonition a Div carrying one - so `getType()` reports
+     * the broader name and a profile naming the narrower one matched nothing.
+     * That was silent: a host could deny autolinks, get no error and no
+     * violation, and still emit them (carve#362).
+     *
+     * A div is an admonition when it CARRIES a Tier-1 canonical class
+     * ({@see \MarkupCarve\Carve\Node\Block\Div::admonitionKind()}), not merely
+     * because it was opened with a type word: `::: sidebar` is typed
+     * ({@see \MarkupCarve\Carve\Node\Block\Div::isTyped()}) but is not a
+     * callout, and `{.warning}` attached above a bare `:::` is untyped but
+     * renders as one. This predicate mirrors
+     * {@see \MarkupCarve\Carve\Renderer\HtmlRenderer::renderDiv()}'s own
+     * `array_intersect($classes, Div::ADMONITION_TYPES)` exactly, so
+     * classification and rendering agree by construction rather than by two
+     * rules kept in sync by hand (carve#507).
+     */
+    public static function canonicalTypeOf(Node $node): string
+    {
+        if ($node instanceof Link && $node->isAutolink()) {
+            return NodeType::AUTOLINK;
+        }
+        if ($node instanceof Div && $node->admonitionKind() !== null) {
+            return NodeType::ADMONITION;
+        }
+
+        return $node->getType();
+    }
+
+    /**
+     * Types that are a SPECIALIZATION of a broader one.
+     *
+     * A subtype stays COVERED BY the broader name: a profile that denies `link`
+     * must keep stripping autolinks, and one that denies `div` must keep
+     * stripping admonitions. Otherwise naming them separately would quietly
+     * widen every profile already written against the broad name - the opposite
+     * of what a deny list is for.
+     *
+     * @return list<string> The type itself, plus its supertype when it has one.
+     */
+    protected static function withSupertype(string $type): array
+    {
+        return match ($type) {
+            NodeType::AUTOLINK => [NodeType::AUTOLINK, NodeType::LINK],
+            NodeType::ADMONITION => [NodeType::ADMONITION, NodeType::DIV],
+            default => [$type],
+        };
+    }
+
+    /**
+     * Types that are not their own trust class.
+     *
+     * Folding happens BEFORE resolution, never inside it: a fold says "this
+     * node has the same capability as that one", which is a different question
+     * from whether a profile allows it. Every entry here is normative in
+     * profiles.md.
+     */
+    protected static function trustClass(string $type): string
+    {
+        return match ($type) {
+            // A code span with the `<code>` wrapper dropped (PART 9 §27):
+            // same verbatim capture, escaping and trailing-attribute surface.
+            NodeType::LITERAL_INLINE => NodeType::CODE,
+            // Typographic substitution is ordinary visible prose. An em dash is
+            // not a different trust level from the words around it.
+            'smart_punctuation' => NodeType::TEXT,
+            // `@user` and `#tag` share boundary rules and render through the
+            // same inert-span mechanism, so they are one trust class.
+            'tag' => NodeType::MENTION,
+            default => $type,
+        };
+    }
+
+    /**
+     * Types outside the vocabulary that are always allowed.
+     *
+     * A profile cannot name these, so denying them would express nothing:
+     * `raw_text` serves the formatter, and the document root is the tree itself.
+     *
+     * `frontmatter` used to sit here on the "renders nothing" reasoning. The
+     * spec's block vocabulary lists it, so a profile CAN name it - and since
+     * PART 12 §2 publishes it as a root field, denying it is a real decision
+     * about what leaves the engine even though the HTML is unchanged. Keeping it
+     * here meant a host denying frontmatter was silently ignored.
+     *
+     * `abbreviation_def` left for exactly the same reason (carve-php#858). The
+     * AST schema declares it, docs/profiles.md names it beside
+     * `link_reference_definition` as one case, and that sibling was never on this
+     * list - so denying one worked and denying the other was ignored, on both
+     * actions and on every target. "Renders nothing" is true of the HTML only:
+     * markdown, plain and ansi all emit the definition LINE, which is content a
+     * host can have a reason to withhold.
+     *
+     * What a deny must NOT take is the EXPANSION. profiles.md: the inline
+     * `abbreviation` the definition feeds is a separate profile entry, and both
+     * other engines keep emitting `<abbr>` after this deny.
+     *
+     * @var list<string>
+     */
+    private const NON_DENIABLE_TYPES = [
+        'raw_text',
+        'document',
+    ];
 
     /**
      * Check if a type string is allowed by this profile
      */
     public function isTypeAllowed(string $type): bool
     {
-        // Check inline types
+        $type = self::trustClass($type);
+
+        if (in_array($type, self::NON_DENIABLE_TYPES, true)) {
+            return true;
+        }
+
         if (in_array($type, NodeType::allInlineTypes(), true)) {
             return $this->isInlineAllowed($type);
         }
 
-        // Check block types
         if (in_array($type, NodeType::allBlockTypes(), true)) {
             return $this->isBlockAllowed($type);
         }
 
-        // Document type is always allowed
-        if ($type === 'document') {
-            return true;
-        }
-
-        // Unknown types are denied by default
-        return false;
+        // Outside the vocabulary and outside the non-deniable set: a type this
+        // build does not know, e.g. one an extension introduced. profiles.md
+        // §Resolution is exhaustive - there is no "deny the unrecognized" step.
+        // It cannot be in a deny list (nothing can name it), and an allow list
+        // excludes it by definition. Without a node we cannot tell which axis
+        // it belongs to, so any allow list at all is taken as excluding it;
+        // isNodeAllowed() below knows the axis and is exact.
+        return $this->allowedInline === null && $this->allowedBlock === null;
     }
 
     /**
@@ -475,14 +622,17 @@ class Profile
      */
     public function isInlineAllowed(string $type): bool
     {
+        // A subtype answers to its own name and to the broader one.
+        $names = self::withSupertype($type);
+
         // Check deny list first
-        if (in_array($type, $this->deniedInline, true)) {
+        if (array_intersect($names, $this->deniedInline) !== []) {
             return false;
         }
 
         // If allowlist is set, check against it
         if ($this->allowedInline !== null) {
-            return in_array($type, $this->allowedInline, true);
+            return array_intersect($names, $this->allowedInline) !== [];
         }
 
         // Otherwise allowed
@@ -494,14 +644,17 @@ class Profile
      */
     public function isBlockAllowed(string $type): bool
     {
+        // A subtype answers to its own name and to the broader one.
+        $names = self::withSupertype($type);
+
         // Check deny list first
-        if (in_array($type, $this->deniedBlock, true)) {
+        if (array_intersect($names, $this->deniedBlock) !== []) {
             return false;
         }
 
         // If allowlist is set, check against it
         if ($this->allowedBlock !== null) {
-            return in_array($type, $this->allowedBlock, true);
+            return array_intersect($names, $this->allowedBlock) !== [];
         }
 
         // Otherwise allowed

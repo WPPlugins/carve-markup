@@ -14,12 +14,19 @@ use function array_map, array_search, array_splice, array_values, count, explode
 /**
  * PHP type reflection.
  */
-final readonly class Type
+final class Type
 {
-	/** @var list<string|self> */
-	private array $types;
-	private ?string $singleName;
-	private string $kind; // | &
+	/** @var list<string|self>
+     * @readonly */
+    private array $types;
+	/**
+     * @readonly
+     */
+    private ?string $singleName;
+	/**
+     * @readonly
+     */
+    private string $kind; // | &
 
 
 	/**

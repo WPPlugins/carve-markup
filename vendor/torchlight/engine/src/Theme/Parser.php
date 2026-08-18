@@ -25,7 +25,7 @@ class Parser
     private function createScope(string $scopeStr): Scope
     {
         if (str_contains($scopeStr, ' ')) {
-            return new Scope(array_map(trim(...), explode(' ', $scopeStr)));
+            return new Scope(array_map(\Closure::fromCallable('trim'), explode(' ', $scopeStr)));
         }
 
         return new Scope([$scopeStr]);

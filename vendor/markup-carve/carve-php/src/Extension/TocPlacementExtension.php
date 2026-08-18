@@ -44,6 +44,8 @@ use MarkupCarve\Carve\Util\StringUtil;
  */
 class TocPlacementExtension implements ExtensionInterface, BeforeRenderExtensionInterface
 {
+    use ExtensionAttributesTrait;
+
     /**
      * The div class this extension claims.
      *
@@ -90,13 +92,13 @@ class TocPlacementExtension implements ExtensionInterface, BeforeRenderExtension
      */
     protected int $budget = self::BUDGET_BASE;
 
-    public function beforeRender(Document $document): Document
+    public function beforeRender(Document $document, BeforeRenderContext $context): Document
     {
         // Keep the same instance the renderer pre-resolves, so getIdForHeading()
         // (keyed by spl_object_id) returns the cached, dedup-aware ids.
         $this->document = $document;
         $this->emittedBytes = 0;
-        $this->budget = max(self::BUDGET_BASE, self::BUDGET_FACTOR * $document->getSourceLength());
+        $this->budget = max(self::BUDGET_BASE, self::BUDGET_FACTOR * $document->getExpansionBudgetLength());
 
         return $document;
     }
@@ -156,13 +158,34 @@ class TocPlacementExtension implements ExtensionInterface, BeforeRenderExtension
             if ($level < $minLevel || $level > $maxLevel) {
                 continue;
             }
+            $id = $tracker->getIdForHeading($heading);
+            // A TABLE-OF-CONTENTS ENTRY IS DERIVED DISPLAY TEXT, so PART 9R R4
+            // reaches it (markup-carve/carve#957): it is the heading's inline
+            // NODES, rendered by the renderer that is running, so the entry
+            // keeps the code span and the emphasis the author wrote and the
+            // glyph-or-source-run decision, the symbols map and the raw-HTML
+            // policy all stay the RENDERER's.
+            //
+            // INSIDE AN ANCHOR: the entry is written into an `<a href="#id">`
+            // this extension emits, so a link in the heading unwraps rather than
+            // opening an anchor inside that one (PART 12 §3a).
+            //
+            // The label excludes the presentational section-number span but
+            // keeps the space before the title; trim to the bare title (matches
+            // carve-js / carve-rs). stripBidi still runs as defence in depth -
+            // the renderer already strips the reordering controls from the text
+            // it escapes.
+            //
+            // The `?? []` is the RETURN TYPE's demand and not a case: the id was
+            // just registered from a heading, so the tracker holds that
+            // heading's nodes. Written as a branch it would be a check that
+            // cannot fail.
+            $nodes = $tracker->getLabelNodesForId($id) ?? [];
+
             $entries[] = [
                 'level' => $level,
-                // getPlainText excludes the presentational section-number span
-                // but keeps the space before the title; trim to the bare title
-                // (matches carve-js / carve-rs).
-                'text' => trim($this->stripBidi($tracker->getPlainText($heading))),
-                'id' => $tracker->getIdForHeading($heading),
+                'html' => trim($this->stripBidi($renderer->renderInlineNodesFragment($nodes))),
+                'id' => $id,
             ];
         }
 
@@ -272,32 +295,7 @@ class TocPlacementExtension implements ExtensionInterface, BeforeRenderExtension
      */
     protected function openAttributes(Div $div, HtmlRenderer $renderer): string
     {
-        $classes = [self::KIND];
-        foreach ($div->getClassList() as $class) {
-            if (!in_array($class, $classes, true)) {
-                $classes[] = $class;
-            }
-        }
-
-        $attrs = $div->getAttributes();
-        unset($attrs['class'], $attrs['title']);
-        foreach (self::RESERVED_ATTRS as $reserved) {
-            unset($attrs[$reserved]);
-        }
-        $attrs = $renderer->sanitizeAttributes($attrs);
-        $safeMode = $renderer->getSafeMode();
-        if ($safeMode !== null) {
-            $attrs = $safeMode->filterAttributes($attrs);
-        }
-
-        $out = '';
-        if (isset($attrs['id'])) {
-            $out .= ' id="' . $renderer->escapeAttribute((string)$attrs['id']) . '"';
-            unset($attrs['id']);
-        }
-        $out .= ' class="' . $renderer->escapeAttribute(implode(' ', $classes)) . '"';
-
-        return $out . $renderer->renderAttributeArray($attrs);
+        return $this->renderExtensionAttributes($div, $renderer, [self::KIND], ['title', ...self::RESERVED_ATTRS]);
     }
 
     /**
@@ -306,7 +304,7 @@ class TocPlacementExtension implements ExtensionInterface, BeforeRenderExtension
      * injector and carve-js: one tag per line, a heading deeper than its
      * predecessor's predecessor stays a sibling in the same nested list.
      *
-     * @param list<array{level: int, text: string, id: string}> $headings
+     * @param list<array{level: int, html: string, id: string}> $headings
      */
     protected function renderTocList(array $headings): string
     {
@@ -344,7 +342,11 @@ class TocPlacementExtension implements ExtensionInterface, BeforeRenderExtension
             }
 
             $html .= '<li><a href="#' . StringUtil::escapeHtml($heading['id']) . '">';
-            $html .= StringUtil::escapeHtml($heading['text']);
+            // Already escaped: the entry is rendered HTML from the heading's own
+            // nodes, escaped ONCE by the renderer that produced it. Escaping it
+            // again emitted `&quot;` where the heading emitted `"` (PART 10 §2:
+            // text content escapes `&`, `<` and `>`, not quotes).
+            $html .= $heading['html'];
             $html .= '</a>';
             $hasOpenItem = true;
         }

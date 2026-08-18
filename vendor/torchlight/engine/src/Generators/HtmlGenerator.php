@@ -246,11 +246,7 @@ class HtmlGenerator
         $result = strtr($result, $this->generationOptions()->textReplacements);
         $result = $this->applyPostRenderHooks($result);
 
-        $block->code = implode('', [
-            '<!-- Syntax highlighted by Phiki and torchlight.dev -->',
-            $result,
-            ...$beforeClosing,
-        ]);
+        $block->code = implode('', array_merge(['<!-- Syntax highlighted by Phiki and torchlight.dev -->', $result], $beforeClosing));
 
         return $block;
     }

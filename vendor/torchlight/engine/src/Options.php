@@ -354,8 +354,9 @@ class Options
 
     /**
      * @param  array<string, mixed>  $options
+     * @return string|false
      */
-    private static function indentGuidesOption(array $options, string $key, string|false $default): string|false
+    private static function indentGuidesOption(array $options, string $key, string|false $default): string|bool
     {
         $value = $options[$key] ?? $default;
 
@@ -374,7 +375,7 @@ class Options
             return [];
         }
 
-        return array_values(array_filter($value, is_int(...)));
+        return array_values(array_filter($value, \Closure::fromCallable('is_int')));
     }
 
     /**
@@ -395,7 +396,7 @@ class Options
 
         return array_filter(
             $value,
-            is_string(...),
+            \Closure::fromCallable('is_string'),
         );
     }
 }

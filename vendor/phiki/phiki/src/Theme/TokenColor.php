@@ -12,7 +12,10 @@ class TokenColor
         public TokenSettings $settings,
     ) {}
 
-    public function match(array $scopes): ScopeMatchResult|false
+    /**
+     * @return \Phiki\Theme\ScopeMatchResult|false
+     */
+    public function match(array $scopes): ScopeMatchResult|bool
     {
         foreach ($this->scope as $scope) {
             if ($result = $scope->matches($scopes)) {

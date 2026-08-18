@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Renderer;
 
 use MarkupCarve\Carve\Node\Block\Table;
-use MarkupCarve\Carve\Node\Block\TableCell;
 use MarkupCarve\Carve\Node\Block\TableRow;
 
 /**
@@ -18,51 +17,49 @@ final class TableLayout
      * @param \MarkupCarve\Carve\Node\Block\Table $table
      * @param callable $renderCell
      *
-     * @return array{rows: array<int, array{isHeader: bool, cells: array<int, mixed|null>}>, columnCount: int}
+     * @return array{rows: array<int, array{isHeader: bool, cells: array<int, mixed|null>, authoredWidth: int}>, columnCount: int}
      */
     public static function expand(Table $table, callable $renderCell): array
     {
-        $rows = [];
-        $activeRowspans = [];
-        $columnCount = 0;
+        // Every row already has one grid entry per column, including a
+        // placeholder for each `^`/`<` span marker (carve-php#527) - so
+        // building the flattened layout is a straight walk of TableSpanGrid's
+        // resolution: a column a span CLAIMED (`skip`) becomes an empty cell,
+        // any other column renders its own cell. There is no longer a need to
+        // track "active rowspans" across rows or synthesize colspan fillers
+        // separately - the covered columns already have their own (skipped)
+        // grid entry to walk into, in place.
+        $grid = TableSpanGrid::resolve($table);
 
+        $tableRows = [];
         foreach ($table->getChildren() as $row) {
-            if (!$row instanceof TableRow) {
-                continue;
+            if ($row instanceof TableRow) {
+                $tableRows[] = $row;
             }
+        }
 
+        $rows = [];
+        $columnCount = 0;
+        foreach ($grid as $index => $gridRow) {
             $cells = [];
-            $column = 0;
-
-            foreach ($row->getChildren() as $cell) {
-                if (!$cell instanceof TableCell) {
-                    continue;
-                }
-
-                self::appendActiveRowspans($cells, $activeRowspans, $column);
-
-                $colspan = max(1, $cell->getColspan());
-                $rowspan = max(1, $cell->getRowspan());
-                $cells[] = $renderCell($cell);
-                for ($offset = 1; $offset < $colspan; $offset++) {
-                    $cells[] = null;
-                }
-
-                if ($rowspan > 1) {
-                    for ($offset = 0; $offset < $colspan; $offset++) {
-                        $activeRowspans[$column + $offset] = $rowspan - 1;
-                    }
-                }
-
-                $column += $colspan;
+            foreach ($gridRow as $entry) {
+                $cells[] = $entry['skip'] ? null : $renderCell($entry['cell']);
             }
-
-            self::appendTrailingActiveRowspans($cells, $activeRowspans, $column);
 
             $columnCount = max($columnCount, count($cells));
             $rows[] = [
-                'isHeader' => $row->isHeader(),
+                'isHeader' => $tableRows[$index]->isHeader(),
                 'cells' => $cells,
+                // How many columns THIS ROW authored, before the padding below.
+                // A column a span CLAIMED is authored - the `<` or `^` marker is
+                // a cell the writer typed - while padding is a column the row
+                // does not reach at all. Both arrive as `null`, so a renderer
+                // that trims trailing `null`s cannot tell them apart, and it
+                // truncated a row whose LAST column was covered by a span: the
+                // text targets wrote `c` where the row spans two columns, and
+                // the ANSI target drew a row narrower than its own box border
+                // (corpus 256-table-cell-padding-must-be-a-space-21).
+                'authoredWidth' => count($cells),
             ];
         }
 
@@ -79,39 +76,5 @@ final class TableLayout
             'rows' => $rows,
             'columnCount' => $columnCount,
         ];
-    }
-
-    /**
-     * @param array<int, mixed> $cells
-     * @param array<int, int> $activeRowspans
-     * @param int $column
-     */
-    private static function appendActiveRowspans(array &$cells, array &$activeRowspans, int &$column): void
-    {
-        while (isset($activeRowspans[$column])) {
-            $cells[] = null;
-            $activeRowspans[$column]--;
-            if ($activeRowspans[$column] <= 0) {
-                unset($activeRowspans[$column]);
-            }
-            $column++;
-        }
-    }
-
-    /**
-     * @param array<int, mixed> $cells
-     * @param array<int, int> $activeRowspans
-     * @param int $column
-     */
-    private static function appendTrailingActiveRowspans(array &$cells, array &$activeRowspans, int &$column): void
-    {
-        while ($activeRowspans !== [] && $column <= max(array_keys($activeRowspans))) {
-            if (isset($activeRowspans[$column])) {
-                self::appendActiveRowspans($cells, $activeRowspans, $column);
-            } else {
-                $cells[] = null;
-                $column++;
-            }
-        }
     }
 }

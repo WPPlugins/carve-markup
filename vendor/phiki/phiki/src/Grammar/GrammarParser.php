@@ -54,7 +54,10 @@ class GrammarParser
         return new ParsedGrammar($name, $scopeName, $patterns, $repository, $injections);
     }
 
-    protected function pattern(array $pattern): PatternInterface|false
+    /**
+     * @return \Phiki\Contracts\PatternInterface|false
+     */
+    protected function pattern(array $pattern): PatternInterface|bool
     {
         if (isset($pattern['match']) && $pattern['match'] !== '') {
             return new MatchPattern(
@@ -127,8 +130,24 @@ class GrammarParser
         if (isset($pattern['patterns'])) {
             return new CollectionPattern($this->id(), $this->patterns($pattern['patterns']), injection: $this->injection);
         }
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
 
-        if (array_is_list($pattern)) {
+        if ($arrayIsListFunction($pattern)) {
             return new CollectionPattern($this->id(), $this->patterns($pattern), injection: $this->injection);
         }
 

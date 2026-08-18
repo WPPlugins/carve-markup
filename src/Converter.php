@@ -9,11 +9,14 @@ if (!defined('ABSPATH')) {
 }
 
 use MarkupCarve\Carve\CarveConverter;
+use MarkupCarve\Carve\Event\RenderEvent;
+use MarkupCarve\Carve\Extension\CitationsExtension;
 use MarkupCarve\Carve\Extension\CodeGroupExtension;
 use MarkupCarve\Carve\Extension\DetailsExtension;
 use MarkupCarve\Carve\Extension\FencedRenderExtension;
 use MarkupCarve\Carve\Extension\HeadingLevelShiftExtension;
 use MarkupCarve\Carve\Extension\HeadingPermalinksExtension;
+use MarkupCarve\Carve\Extension\ImgFenceExtension;
 use MarkupCarve\Carve\Extension\ListTableExtension;
 use MarkupCarve\Carve\Extension\SemanticSpanExtension;
 use MarkupCarve\Carve\Extension\SmartQuotesExtension;
@@ -22,6 +25,7 @@ use MarkupCarve\Carve\Extension\TableOfContentsExtension;
 use MarkupCarve\Carve\Extension\TabNormalizeExtension;
 use MarkupCarve\Carve\Extension\TabsExtension;
 use MarkupCarve\Carve\Profile;
+use MarkupCarve\Carve\Renderer\PlainTextRenderer;
 use MarkupCarve\Carve\Renderer\SoftBreakMode;
 use MarkupCarve\Carve\SafeMode;
 use MarkupCarve\MediaEmbed\MediaEmbedExtension;
@@ -31,8 +35,8 @@ use WpCarve\Extension\TorchlightExtension;
  * WordPress-facing wrapper around the carve-php CarveConverter.
  *
  * Builds a converter per context (post vs comment) applying the configured
- * content profile, safe mode and feature extensions, and renders Carve to
- * HTML.
+ * content profile and feature extensions, and renders Carve to HTML or plain
+ * text.
  */
 class Converter
 {
@@ -61,8 +65,23 @@ class Converter
      * comment / minimal / none) regardless of the context default - used by the
      * Carve block's per-block profile attribute.
      */
-    public function toHtml(string $carve, string $context = 'post', ?string $profileOverride = null, ?bool $safe = null): string
-    {
+
+    /**
+     * @param string $carve
+     * @param string $context
+     * @param string|null $profileOverride
+     * @param bool|null $safe
+@param array<int, mixed>|null $bibliography
+     * @param string $citationMode
+     */
+    public function toHtml(
+        string $carve,
+        string $context = 'post',
+        ?string $profileOverride = null,
+        ?bool $safe = null,
+        ?array $bibliography = null,
+        string $citationMode = 'numbered',
+    ): string {
         if (trim($carve) === '') {
             return '';
         }
@@ -80,7 +99,7 @@ class Converter
         // back into per-post source (freezing a global setting into the post). So
         // the editor context renders the source alone.
         $abbrevDefs = $context === 'editor' ? '' : $this->abbreviationDefs();
-        $html = $this->converterFor($context, $profileOverride, $safe)->convert($abbrevDefs . $carve);
+        $html = $this->converterFor($context, $profileOverride, $safe, $bibliography, $citationMode)->convert($abbrevDefs . $carve);
 
         // JSON diagram configs (chart, vega-lite) ship in a script tag the
         // engine emits - but wp_kses strips every script tag, and wptexturize
@@ -116,6 +135,30 @@ class Converter
          * @param string $context 'post', 'comment', or 'editor'.
          */
         return (string)apply_filters('wpcarve_rendered_html', $html, $carve, $context);
+    }
+
+    /**
+     * Render Carve source as plain text for a given context. The text renderer
+     * emits no markup; HTML safe mode and HTML-only output processing therefore
+     * do not apply.
+     */
+    public function toText(string $carve, string $context = 'post', ?string $profileOverride = null): string
+    {
+        if (trim($carve) === '') {
+            return '';
+        }
+
+        /**
+         * Filter the raw Carve source before it is converted.
+         *
+         * @param string $carve The Carve source.
+         * @param string $context 'post', 'comment', or 'editor'.
+         */
+        $carve = (string)apply_filters('wpcarve_source', $carve, $context);
+
+        $abbrevDefs = $context === 'editor' ? '' : $this->abbreviationDefs();
+
+        return $this->textConverterFor($context, $profileOverride)->convert($abbrevDefs . $carve);
     }
 
     /**
@@ -286,8 +329,20 @@ class Converter
         return $allowed;
     }
 
-    private function converterFor(string $context, ?string $profileOverride = null, ?bool $safe = null): CarveConverter
-    {
+    /**
+     * @param string $context
+     * @param string|null $profileOverride
+     * @param bool|null $safe
+@param array<int, mixed>|null $bibliography
+     * @param string $citationMode
+     */
+    private function converterFor(
+        string $context,
+        ?string $profileOverride = null,
+        ?bool $safe = null,
+        ?array $bibliography = null,
+        string $citationMode = 'numbered',
+    ): CarveConverter {
         $isComment = $context === 'comment';
         // The visual editor seeds itself from rendered HTML and serializes it
         // back to Carve source on every edit. Generated, non-round-trippable
@@ -298,7 +353,8 @@ class Converter
         $isEditor = $context === 'editor';
         $safeMode = $this->safeModeFor($context);
         $cacheKey = $context
-            . ($profileOverride !== null && $profileOverride !== '' ? ':' . $profileOverride : '');
+            . ($profileOverride !== null && $profileOverride !== '' ? ':' . $profileOverride : '')
+            . ':cite:' . $citationMode . ':' . md5((string)wp_json_encode($bibliography));
         if (isset($this->cache[$cacheKey])) {
             return $this->cache[$cacheKey];
         }
@@ -320,7 +376,7 @@ class Converter
         }
 
         if (!$isComment) {
-            $this->addPostExtensions($converter, $isEditor);
+            $this->addPostExtensions($converter, $isEditor, $bibliography, $citationMode);
         }
 
         /**
@@ -339,6 +395,50 @@ class Converter
     }
 
     /**
+     * Build the plain-text target with the same context profile and
+     * parser-level configuration as the HTML target. Render-only extensions
+     * are intentionally omitted because their output is HTML UI markup.
+     */
+    private function textConverterFor(string $context, ?string $profileOverride = null): CarveConverter
+    {
+        $isComment = $context === 'comment';
+        $cacheKey = 'text:' . $context
+            . ($profileOverride !== null && $profileOverride !== '' ? ':' . $profileOverride : '');
+        if (isset($this->cache[$cacheKey])) {
+            return $this->cache[$cacheKey];
+        }
+
+        $profileName = $profileOverride !== null && $profileOverride !== ''
+            ? $profileOverride
+            : (string)($this->settings[$isComment ? 'comment_profile' : 'post_profile'] ?? ($isComment ? 'comment' : 'article'));
+        $converter = CarveConverter::plainText()->setProfile($this->profile($profileName));
+
+        // Footnote references remain useful in prose, but definitions are
+        // document-end apparatus and should not become excerpt/search text.
+        $renderer = $converter->getRenderer();
+        if ($renderer instanceof PlainTextRenderer) {
+            $renderer->on('render.footnote', static function (RenderEvent $event): void {
+                $event->setHtml('');
+            });
+        }
+
+        if (!empty($this->settings['normalize_tabs'])) {
+            $converter->addExtension(new TabNormalizeExtension(width: (int)($this->settings['tab_width'] ?? 2)));
+        }
+
+        /**
+         * Allow add-ons to register parser-level carve-php extensions on the
+         * plain-text converter.
+         *
+         * @param \MarkupCarve\Carve\CarveConverter $converter
+         * @param string $context 'post', 'comment', or 'editor'.
+         */
+        do_action('wpcarve_converter', $converter, $context);
+
+        return $this->cache[$cacheKey] = $converter;
+    }
+
+    /**
      * @param \MarkupCarve\Carve\CarveConverter $converter
      * @param bool $forEditor Rendering to seed the visual editor. Skips generated
      *   markup that cannot survive the HTML -> Carve round trip (TOC, heading
@@ -346,12 +446,27 @@ class Converter
      *   editor render path. All content-authoring extensions stay enabled.
      *   (Abbreviation defs are handled separately in toHtml().)
      */
-    private function addPostExtensions(CarveConverter $converter, bool $forEditor = false): void
-    {
+
+    /**
+     * @param \MarkupCarve\Carve\CarveConverter $converter
+     * @param bool $forEditor
+@param array<int, mixed>|null $bibliography
+     * @param string $citationMode
+     */
+    private function addPostExtensions(
+        CarveConverter $converter,
+        bool $forEditor = false,
+        ?array $bibliography = null,
+        string $citationMode = 'numbered',
+    ): void {
         $s = $this->settings;
 
         // Semantic inline spans round-trip; always on.
         $converter->addExtension(new SemanticSpanExtension());
+        $converter->addExtension(new CitationsExtension(
+            mode: $citationMode === 'author-date' ? 'author-date' : 'numbered',
+            bibliography: $bibliography,
+        ));
 
         // These turn ::: fenced divs into HTML5 <details>/tab interfaces the
         // visual editor cannot parse back (their content is lost on the round
@@ -367,6 +482,13 @@ class Converter
             $converter->addExtension(new DetailsExtension());
             $converter->addExtension(new SpoilerExtension());
             $converter->addExtension(new ListTableExtension());
+            // ```img SVG fence, rendered on the front end only. Sandbox mode
+            // (the default): the sanitized SVG is encoded into a
+            // data:image/svg+xml <img> the browser isolates. Inline mode is
+            // deliberately NOT enabled - it would put author SVG in the live
+            // page DOM, unsafe for user-submitted content. The editor seed
+            // keeps the raw ```img source so it round-trips.
+            $converter->addExtension(new ImgFenceExtension());
         }
 
         $shift = (int)($s['heading_shift'] ?? 0);
@@ -414,8 +536,12 @@ class Converter
             $mode = ($diagram['mode'] ?? 'text') === 'json'
                 ? FencedRenderExtension::MODE_JSON
                 : FencedRenderExtension::MODE_TEXT;
+            // The fence word(s) this instance claims: the class plus any
+            // aliases (e.g. `puml` -> `<pre class="plantuml">`), so alias
+            // fences work even without a dedicated carve-php preset factory.
+            $languages = array_merge([$class], array_map('strval', (array)($diagram['aliases'] ?? [])));
             $converter->addExtension(new FencedRenderExtension(
-                language: $class,
+                language: $languages,
                 cssClass: $class,
                 contentMode: $mode,
             ));
@@ -433,6 +559,7 @@ class Converter
             $converter->addExtension(new TorchlightExtension(
                 (string)($s['torchlight_theme'] ?? 'github-light'),
                 (bool)($s['torchlight_line_numbers'] ?? false),
+                (string)($s['torchlight_theme_dark'] ?? ''),
             ));
         }
     }

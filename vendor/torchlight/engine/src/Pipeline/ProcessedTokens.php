@@ -11,15 +11,28 @@ class ProcessedTokens
     public function __construct(
         /**
          * @var array<int, Token[]>
+         * @readonly
          */
-        public readonly array $tokens,
+        public array $tokens,
 
-        public readonly string $cleanedText,
+        /**
+         * @readonly
+         */
+        public string $cleanedText,
 
-        public readonly Grammar|ParsedGrammar|null $grammar,
+        /**
+         * @readonly
+         */
+        public Grammar|ParsedGrammar|null $grammar,
 
-        public readonly string $languageName,
+        /**
+         * @readonly
+         */
+        public string $languageName,
 
-        public readonly string $scopeName,
+        /**
+         * @readonly
+         */
+        public string $scopeName,
     ) {}
 }

@@ -2,9 +2,12 @@
 
 namespace Phiki\Transformers;
 
-readonly class Meta
+class Meta
 {
     public function __construct(
+        /**
+         * @readonly
+         */
         public ?string $markdownInfo = null,
     ) {}
 }

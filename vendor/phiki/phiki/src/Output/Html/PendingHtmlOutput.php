@@ -13,6 +13,7 @@ use Phiki\Phast\Properties;
 use Phiki\Phast\Root;
 use Phiki\Phast\Text;
 use Phiki\Support\Arr;
+use Phiki\Support\Styles;
 use Phiki\Theme\ParsedTheme;
 use Phiki\Token\HighlightedToken;
 use Phiki\Token\Token;
@@ -125,15 +126,7 @@ class PendingHtmlOutput implements Stringable
 
     public function cacheKey(): string
     {
-        return 'phiki_html_'.md5(serialize([
-            $this->code,
-            $this->grammar->scopeName,
-            array_keys($this->themes),
-            ...array_map(fn (ParsedTheme $theme) => $theme->name, $this->themes),
-            $this->withGutter,
-            $this->startingLineNumber,
-            ...array_map(fn (TransformerInterface $transformer) => get_class($transformer), $this->transformers),
-        ]));
+        return 'phiki_html_'.md5(serialize(array_merge([$this->code, $this->grammar->scopeName, array_keys($this->themes)], array_map(fn (ParsedTheme $theme) => $theme->name, $this->themes), [$this->withGutter, $this->startingLineNumber], array_map(fn (TransformerInterface $transformer) => get_class($transformer), $this->transformers))));
     }
 
     protected function callTransformerMethod(string $method, mixed ...$args): mixed
@@ -217,7 +210,7 @@ class PendingHtmlOutput implements Stringable
             $pre->properties->set('data-language', $this->grammar->name);
         }
 
-        $pre->properties->set('style', implode(';', $preStyles));
+        $pre->properties->set('style', Styles::join($preStyles));
 
         $code = new Element('code', new Properties(['class' => new ClassList]));
 
@@ -231,10 +224,10 @@ class PendingHtmlOutput implements Stringable
 
                 $lineNumberColor = $this->getDefaultTheme()->colors['editorLineNumber.foreground'] ?? null;
 
-                $gutter->properties->set('style', implode(';', array_filter([
+                $gutter->properties->set('style', Styles::join([
                     $lineNumberColor ? "color: $lineNumberColor" : null,
                     '-webkit-user-select: none',
-                ])));
+                ]));
 
                 $gutter->children[] = new Text(sprintf('%2d', $this->startingLineNumber + $index));
 
@@ -255,7 +248,7 @@ class PendingHtmlOutput implements Stringable
                 }
 
                 $span->properties->set('class', new ClassList(['token']));
-                $span->properties->set('style', implode(';', array_filter($tokenStyles)));
+                $span->properties->set('style', Styles::join($tokenStyles));
                 $span->children[] = new Text(htmlspecialchars($token->token->text));
 
                 [$span] = $this->callTransformerMethod('token', $span, $token, $j, $index);

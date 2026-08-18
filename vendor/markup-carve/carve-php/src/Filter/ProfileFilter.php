@@ -5,16 +5,21 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Filter;
 
 use MarkupCarve\Carve\Exception\ProfileViolationException;
+use MarkupCarve\Carve\Extension\Frontmatter;
 use MarkupCarve\Carve\LinkPolicy;
+use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
 use MarkupCarve\Carve\Node\Block\BlockNode;
 use MarkupCarve\Carve\Node\Block\BlockQuote;
+use MarkupCarve\Carve\Node\Block\CitationDefinition;
 use MarkupCarve\Carve\Node\Block\CodeBlock;
 use MarkupCarve\Carve\Node\Block\Comment;
 use MarkupCarve\Carve\Node\Block\DefinitionDescription;
 use MarkupCarve\Carve\Node\Block\DefinitionList;
 use MarkupCarve\Carve\Node\Block\DefinitionTerm;
+use MarkupCarve\Carve\Node\Block\Div;
 use MarkupCarve\Carve\Node\Block\Footnote;
 use MarkupCarve\Carve\Node\Block\Heading;
+use MarkupCarve\Carve\Node\Block\LinkReferenceDefinition;
 use MarkupCarve\Carve\Node\Block\ListBlock;
 use MarkupCarve\Carve\Node\Block\ListItem;
 use MarkupCarve\Carve\Node\Block\Paragraph;
@@ -24,10 +29,13 @@ use MarkupCarve\Carve\Node\Block\TableRow;
 use MarkupCarve\Carve\Node\Block\ThematicBreak;
 use MarkupCarve\Carve\Node\ContentNodeInterface;
 use MarkupCarve\Carve\Node\Document;
+use MarkupCarve\Carve\Node\Inline\CitationGroup;
 use MarkupCarve\Carve\Node\Inline\FootnoteRef;
 use MarkupCarve\Carve\Node\Inline\HardBreak;
 use MarkupCarve\Carve\Node\Inline\Image;
+use MarkupCarve\Carve\Node\Inline\InlineNode;
 use MarkupCarve\Carve\Node\Inline\Link;
+use MarkupCarve\Carve\Node\Inline\Substitution;
 use MarkupCarve\Carve\Node\Inline\Symbol;
 use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Node;
@@ -52,6 +60,19 @@ class ProfileFilter
      */
     protected array $violations = [];
 
+    /**
+     * Parents this filter actually removed a child from, keyed by object id.
+     *
+     * Empty-container cleanup is scoped to these. A blanket pass over the whole
+     * document also removed containers that were empty in the SOURCE, so a
+     * profile denying nothing still changed the output - and an empty container
+     * is not always meaningless. `::: footnotes` is empty BY DEFINITION: its
+     * emptiness is the syntax for "put the endnotes here" (carve-php#505).
+     *
+     * @var array<int, \MarkupCarve\Carve\Node\Node>
+     */
+    protected array $emptied = [];
+
     protected ?string $baseHost = null;
 
     /**
@@ -68,8 +89,10 @@ class ProfileFilter
     public function filter(Document $doc, Profile $profile): Document
     {
         $this->violations = [];
+        $this->emptied = [];
         $this->filterChildren($doc, $profile, 0);
         $this->cleanupEmptyContainers($doc, 0);
+        $this->resolveFootnoteRefs($doc);
 
         return $doc;
     }
@@ -181,10 +204,14 @@ class ProfileFilter
 
     protected function handleViolation(Node $node, Node $parent, Profile $profile, string $reason): void
     {
-        $reasonDescription = $profile->getReasonDisallowed($node->getType());
+        // The canonical name, not getType(): the allow check tested `autolink`
+        // and `admonition`, so reporting the broader `link` / `div` would name a
+        // different decision than the one that was made.
+        $type = Profile::canonicalTypeOf($node);
+        $reasonDescription = $profile->getReasonDisallowed($type);
 
         $this->violations[] = new ProfileViolation(
-            $node->getType(),
+            $type,
             $reason,
             $reasonDescription,
         );
@@ -199,15 +226,16 @@ class ProfileFilter
 
     protected function stripNode(Node $node, Node $parent): void
     {
+        $this->emptied[spl_object_id($parent)] = $parent;
         $parent->removeChild($node);
     }
 
     protected function convertToText(Node $node, Node $parent): void
     {
-        // A comment is never visible content. Converting it to text would leak
-        // its body into the output (and, being a block node, wrap it in a
-        // stray paragraph), so always drop it regardless of the action.
-        if ($node instanceof Comment) {
+        // Some nodes never render where they are written. Converting them to
+        // text would inject source that the unrestricted render path suppresses.
+        if ($this->rendersNothing($node)) {
+            $this->emptied[spl_object_id($parent)] = $parent;
             $parent->removeChild($node);
 
             return;
@@ -216,15 +244,23 @@ class ProfileFilter
         $textContent = $this->extractTextContent($node, 0);
 
         if ($textContent === '') {
-            // If no text content, just remove the node
-            $parent->removeChild($node);
-
-            return;
+            // extractTextContent has no arm for the node's payload: record it
+            // rather than deleting visible content, and substitute a marker
+            // deliberately ugly enough that it cannot pass for intended output.
+            $type = Profile::canonicalTypeOf($node);
+            $this->violations[] = new ProfileViolation($type, 'to_text_yielded_nothing', null);
+            $textContent = '[' . $type . ']';
         }
 
-        // For block nodes, wrap text in a paragraph to maintain block structure
-        // For inline nodes, just replace with text
-        if ($node instanceof BlockNode) {
+        // Decided by POSITION, not by class. A lone image is a block-level
+        // image node (#633) while `Image` extends `InlineNode`, so a class test
+        // put its placeholder text straight into a container as a bare text
+        // node - block content that is not in any block. Everything else keeps
+        // today's behavior: a block node's parent is a container, an inline
+        // node's parent is a paragraph or another inline.
+        $inBlockPosition = $node instanceof BlockNode
+            || (!$parent instanceof Paragraph && !$parent instanceof InlineNode);
+        if ($inBlockPosition) {
             $paragraph = new Paragraph();
             $this->appendTextWithBreaks($paragraph, $textContent);
             $parent->replaceChildNode($node, $paragraph);
@@ -233,6 +269,75 @@ class ProfileFilter
             $textNode = new Text($textContent);
             $parent->replaceChildNode($node, $textNode);
         }
+    }
+
+    /**
+     * Whether a node contributes no visible output of its own.
+     *
+     * Only such a node may be removed outright by `to_text`; for anything else
+     * removal would be data loss wearing the name of a downgrade.
+     */
+    protected function rendersNothing(Node $node): bool
+    {
+        // Deliberately not a list of "probably empty" node types: a
+        // ThematicBreak already extracts to `---` and never reaches here, so
+        // adding it would be a branch that cannot fire.
+        //
+        // A comment produces no output by definition. Frontmatter is document
+        // METADATA - it is published on the serialized root rather than in the
+        // document's flow (PART 12 section 2) and renders nowhere - so degrading
+        // it to text has nothing to substitute. Without this it took the
+        // missing-extractor path and injected a literal `[frontmatter]`
+        // paragraph into the output, which is the marker's way of saying an arm
+        // is missing rather than a claim about the content.
+        // A definition line is the same case again, and profiles.md names the
+        // two together: "`link_reference_definition` is the `abbreviation_def`
+        // case exactly: the definition line renders nothing in HTML, so denying
+        // it would not stop anything reaching the page - the `link` or `image`
+        // it feeds is the node a profile denies." Without them, denying a link
+        // reference definition under the default action injected a literal
+        // `[link_reference_definition]` paragraph, the same marker frontmatter
+        // used to produce (carve-php#855). The `link` and the `abbr` they feed
+        // are separate nodes a profile denies separately, and still render.
+        return $node instanceof Comment
+            || $node instanceof Frontmatter
+            || $node instanceof Footnote
+            || $node instanceof AbbreviationDefinition
+            || $node instanceof LinkReferenceDefinition
+            // The third definition kind, on the same argument (PART 12 §18):
+            // the `[@key]: entry` line renders nothing where it sits, so a
+            // `to_text` downgrade has nothing to substitute for it. What it
+            // feeds - the `citation_group` at the use site and the references
+            // list - are separate nodes a profile denies separately.
+            || $node instanceof CitationDefinition;
+    }
+
+    protected function resolveFootnoteRefs(Document $document): void
+    {
+        $defined = [];
+        foreach ($document->getChildren() as $child) {
+            if ($child instanceof Footnote) {
+                $defined[$child->getLabel()] = true;
+            }
+        }
+
+        $walk = static function (Node $node, int $depth) use (&$walk, $defined): void {
+            if ($depth >= self::MAX_FILTER_DEPTH) {
+                return;
+            }
+
+            if ($node instanceof FootnoteRef) {
+                $unresolved = !isset($defined[$node->getLabel()]);
+                $node->setUnresolved($unresolved);
+                if ($unresolved) {
+                    $node->setNumber(null);
+                }
+            }
+            foreach ($node->getChildren() as $child) {
+                $walk($child, $depth + 1);
+            }
+        };
+        $walk($document, 0);
     }
 
     /**
@@ -269,9 +374,19 @@ class ProfileFilter
             // Recursively clean up children first
             $this->cleanupEmptyContainers($child, $depth + 1);
 
+            // Only prune what THIS filter emptied. A container that arrived
+            // empty is the author's, and reproducing it is what makes a profile
+            // that denies nothing an identity (carve-php#506).
+            if (!isset($this->emptied[spl_object_id($child)])) {
+                continue;
+            }
+
             // Check if this node is now empty and should be removed
             if ($this->isEmptyContainer($child, $depth + 1)) {
                 $parent->removeChild($child);
+                // Its own parent has now lost a child too, so an emptied
+                // wrapper cascades up exactly as the blanket pass did.
+                $this->emptied[spl_object_id($parent)] = $parent;
             }
         }
     }
@@ -304,7 +419,21 @@ class ProfileFilter
             // Structural elements that must be preserved even when empty:
             // - ThematicBreak: valid self-closing element (renders as <hr>)
             // - TableCell: maintains table column structure
-            if ($node instanceof ThematicBreak || $node instanceof TableCell) {
+            // - Div placement carrier (`::: footnotes` / `::: toc`): marks
+            //   WHERE the renderer relocates content (the endnotes section, the
+            //   heading nav), so pruning it as "empty" silently moves that
+            //   content back to its un-relocated default position.
+            //   Still load-bearing after cleanup was scoped to emptied parents,
+            //   and the two cover DIFFERENT cases: a CHILDLESS carrier is never
+            //   marked, so the scoping alone protects it, but one whose body the
+            //   filter strips IS marked and reaches here. Removing this arm
+            //   loses the placement for exactly that document (pinned in
+            //   Filter/EmptyContainerCleanupTest).
+            if (
+                $node instanceof ThematicBreak
+                || $node instanceof TableCell
+                || ($node instanceof Div && $node->isPlacementCarrier())
+            ) {
                 return false;
             }
 
@@ -436,6 +565,19 @@ class ProfileFilter
             }
 
             return implode("\n", $items);
+        }
+
+        // A substitution keeps both texts in fields, not children. Dropping to
+        // the generic child walk below would return '' and delete the node,
+        // losing the old wording AND the new one.
+        if ($node instanceof Substitution) {
+            return $node->getOldText() . $node->getNewText();
+        }
+
+        // A citation group likewise renders from its items; `raw` is the
+        // author's source form, which is the closest honest degradation.
+        if ($node instanceof CitationGroup) {
+            return $node->getRaw();
         }
 
         // Special handling for symbols - use the symbol name

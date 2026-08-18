@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Converter;
 
 use InvalidArgumentException;
+use MarkupCarve\Carve\Renderer\Utility\DocumentSentinels;
 
 /**
  * Converts BBCode markup to Djot
@@ -13,6 +14,8 @@ use InvalidArgumentException;
  */
 class BbcodeToCarve
 {
+    use EscapesCarveConstructs;
+
     /**
      * Maximum input length. The converter runs many full-string regex passes,
      * so cost is super-linear on a single huge input; BBCode is bounded forum
@@ -21,6 +24,23 @@ class BbcodeToCarve
      * @var int
      */
     public const MAX_INPUT_LENGTH = 262144;
+
+    /**
+     * The preferred first code point of the run picked for the stash key.
+     *
+     * @var int
+     */
+    protected const STASH_KEY_FIRST = 0xE001;
+
+    /**
+     * @var int
+     */
+    protected const STASH_KEY_CODE = 0xE010;
+
+    /**
+     * @var array<int, string>
+     */
+    protected array $codeSentinels = ['', ''];
 
     /**
      * Convert BBCode to Djot markup
@@ -40,6 +60,23 @@ class BbcodeToCarve
         // Normalize line endings
         $djot = str_replace("\r\n", "\n", $djot);
         $djot = str_replace("\r", "\n", $djot);
+        $djot = $this->escapePlainBbcodeText($djot);
+
+        // CODE CONTENT IS LITERAL, and it has to stay literal for the whole
+        // pipeline rather than for one step of it. escapePlainBbcodeText()
+        // stashes code while it escapes and restores before returning, so every
+        // converter below saw the enclosed markup and rewrote it:
+        // [code][b]not bold[/b][/code] came out as a fence containing
+        // *not bold*, which is neither what the author wrote nor BBCode - and
+        // showing markup is most of what [code] is used for on a forum
+        // (markup-carve/carve-php#1206).
+        //
+        // Only the CONTENT is stashed; the tags stay visible so convertCode()
+        // still recognizes the run and builds the fence. The sentinel is
+        // restored at the very END, after cleanup, because cleanup strips
+        // leftover BBCode tags and the content legitimately contains some.
+        $codeStash = [];
+        $djot = $this->stashCodeContent($djot, $codeStash);
 
         // Links and images first (before basic formatting escapes brackets)
         $djot = $this->convertLinks($djot);
@@ -63,7 +100,133 @@ class BbcodeToCarve
         // Clean up
         $djot = $this->cleanup($djot);
 
+        $djot = $this->restoreCodeContent($djot, $codeStash);
+
         return $djot;
+    }
+
+    /**
+     * Stash the spans that must survive Carve escaping, then put them back.
+     *
+     * THE STASH KEY IS CHOSEN FROM WHAT THE INPUT DOES NOT CONTAIN. It used to
+     * be the fixed `NUL B <index> NUL`, on the assumption that no forum post
+     * carries a NUL - and unlike the Markdown converter next door, this one does
+     * not strip input NULs, so the assumption was never enforced. A post
+     * containing `<NUL>B0<NUL>` had that text REPLACED BY AN UNRELATED SPAN of
+     * the same post, and one whose index was past the end of the stash raised an
+     * uncaught TypeError out of the restore callback - a crash reachable from
+     * ordinary untrusted input (markup-carve/carve-php#1087).
+     *
+     * Picking the delimiters instead removes both: a key the input cannot
+     * contain cannot be authored, so there is no unrelated span to substitute
+     * and no index that was not put there by this method.
+     */
+
+    /**
+     * Replace the CONTENT of every code run with a sentinel.
+     *
+     * The tags are left in place so convertCode() still sees a code run and
+     * builds its fence; only what the author wrote inside is hidden, which is
+     * the part that has to survive verbatim. [noparse] carries the same
+     * contract - its content is shown, not read - and is stashed with them.
+     *
+     * @param string $text
+     * @param array<int, string> $stash
+     */
+    protected function stashCodeContent(string $text, array &$stash): string
+    {
+        [$open, $close] = DocumentSentinels::pick($text, 2, self::STASH_KEY_CODE);
+        $this->codeSentinels = [$open, $close];
+
+        $protect = function (array $match) use (&$stash, $open, $close): string {
+            $stash[] = $match[2];
+
+            return $match[1] . $open . (count($stash) - 1) . $close . $match[3];
+        };
+
+        $patterns = [
+            '/(\[code(?:=[^\]]*)?\])(.*?)(\[\/code\])/is',
+            '/(\[(?:c|icode)\])(.*?)(\[\/(?:c|icode)\])/is',
+        ];
+        foreach ($patterns as $pattern) {
+            $text = preg_replace_callback($pattern, $protect, $text) ?? $text;
+        }
+
+        // [noparse] has no Carve construct to become. Its whole effect is "the
+        // enclosed text is literal", so the TAGS are consumed and the content
+        // is escaped to stay literal - the same treatment ordinary text gets.
+        // Keeping the tags emitted them into the output verbatim, and the
+        // cleanup pass then ate the closer, leaving an unbalanced `[noparse]`
+        // in a document that has no such construct (markup-carve/carve-php#1209).
+        // The content is already escaped: escapePlainBbcodeText() ran over the
+        // whole document before this, and it does not stash [noparse]. Escaping
+        // again here doubled the backslash - `a *b* c` became `a \\*b* c`,
+        // which renders a literal backslash AND the bold it was meant to
+        // prevent. So the content is stashed as it stands and only the tags go.
+        $dropTags = function (array $match) use (&$stash, $open, $close): string {
+            $stash[] = $match[1];
+
+            return $open . (count($stash) - 1) . $close;
+        };
+
+        return preg_replace_callback('/\[noparse\](.*?)\[\/noparse\]/is', $dropTags, $text) ?? $text;
+    }
+
+    /**
+     * Put the code content back, after every pass that could rewrite it.
+     *
+     * @param string $text
+     * @param array<int, string> $stash
+     */
+    protected function restoreCodeContent(string $text, array $stash): string
+    {
+        if ($stash === []) {
+            return $text;
+        }
+
+        [$open, $close] = $this->codeSentinels;
+
+        return preg_replace_callback(
+            '/' . preg_quote($open, '/') . '(\d+)' . preg_quote($close, '/') . '/u',
+            fn (array $match): string => $stash[(int)$match[1]],
+            $text,
+        ) ?? $text;
+    }
+
+    protected function escapePlainBbcodeText(string $bbcode): string
+    {
+        [$open, $close] = DocumentSentinels::pick($bbcode, 2, self::STASH_KEY_FIRST);
+        $protected = [];
+        $protect = function (array $match) use (&$protected, $open, $close): string {
+            $protected[] = $match[0];
+
+            return $open . (count($protected) - 1) . $close;
+        };
+
+        $text = preg_replace_callback('/\[code(?:=[^\]]*)?\].*?\[\/code\]/is', $protect, $bbcode) ?? $bbcode;
+        $text = preg_replace_callback('/\[(?:c|icode)\].*?\[\/(?:c|icode)\]/is', $protect, $text) ?? $text;
+        $text = preg_replace_callback('/\[url\].*?\[\/url\]/is', $protect, $text) ?? $text;
+        $text = preg_replace_callback('/\[img(?:=[^\]]*)?\].*?\[\/img\]/is', $protect, $text) ?? $text;
+        $text = preg_replace_callback('/\[\/?[a-z][a-z0-9]*(?:=[^\]]*)?\]/i', $protect, $text) ?? $text;
+        // `[*]` is the list-item tag, and the pattern above cannot see it - it
+        // requires a letter after the bracket. Left unprotected, two of them on
+        // a line are a `*…*` pair to the escaper, which then backslashes the
+        // opener of the very marker convertLists() is about to read.
+        $text = preg_replace_callback('/\[\*\]/', $protect, $text) ?? $text;
+
+        // BBCode has no backslash escape either, so a backslash here is the
+        // author's character. Doubled after the tags and code spans are stashed,
+        // so only real text is touched.
+        $text = $this->escapePlainCarveInlineSyntax(
+            $this->escapeAttributeBlockOpener($this->escapeVerbatimDelimiter($this->escapeLiteralBackslashes($text))),
+            self::HANDLED_PLAIN,
+        );
+
+        return preg_replace_callback(
+            '/' . preg_quote($open, '/') . '(\d+)' . preg_quote($close, '/') . '/u',
+            fn (array $match): string => $protected[(int)$match[1]],
+            $text,
+        ) ?? $text;
     }
 
     protected function convertBasicFormatting(string $text): string

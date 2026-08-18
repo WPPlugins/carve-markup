@@ -32,8 +32,9 @@ class AnnotationEngine
 
     protected ?Highlighter $highlighter = null;
 
-    public function __construct(protected AnnotationRegistry $registry = new AnnotationRegistry)
+    public function __construct(protected ?AnnotationRegistry $registry = null)
     {
+        $this->registry = $registry ?? new AnnotationRegistry;
         $this->rangeResolver = new RangeResolver;
         $this->generationOptions = new GenerationOptions;
 
@@ -267,7 +268,7 @@ class AnnotationEngine
             $scope = [$scope];
         }
 
-        $scope = array_values(array_filter($scope, is_string(...)));
+        $scope = array_values(array_filter($scope, \Closure::fromCallable('is_string')));
 
         $this->currentTokens = $this->addScopesToTokens($line, $this->currentTokens, $scope);
 

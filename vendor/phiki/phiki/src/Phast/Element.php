@@ -9,11 +9,10 @@ class Element implements Stringable
     /**
      * @param  array<Element | Text>  $children
      */
-    public function __construct(
-        public string $tagName,
-        public Properties $properties = new Properties,
-        public array $children = [],
-    ) {}
+    public function __construct(public string $tagName, public ?Properties $properties = null, public array $children = [])
+    {
+        $this->properties = $properties ?? new Properties;
+    }
 
     public function __toString(): string
     {

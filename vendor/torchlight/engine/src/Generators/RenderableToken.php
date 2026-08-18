@@ -6,10 +6,10 @@ use Phiki\Token\HighlightedToken;
 
 class RenderableToken
 {
-    public function __construct(
-        public HighlightedToken $highlighted,
-        public TokenMetadata $metadata = new TokenMetadata,
-    ) {}
+    public function __construct(public HighlightedToken $highlighted, public ?TokenMetadata $metadata = null)
+    {
+        $this->metadata = $metadata ?? new TokenMetadata;
+    }
 
     public static function from(HighlightedToken $token, ?string $rawContent = null): self
     {

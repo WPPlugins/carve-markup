@@ -15,11 +15,10 @@ class PhikiExtension implements ConfigurableExtensionInterface
     /**
      * @param  bool  $withGutter  Include a gutter in the generated HTML. The gutter typically contains line numbers and helps provide context for the code.
      */
-    public function __construct(
-        private string|array|Theme $theme = Theme::Nord,
-        private Phiki $phiki = new Phiki,
-        private bool $withGutter = false,
-    ) {}
+    public function __construct(private string|array|Theme $theme = Theme::Nord, private ?Phiki $phiki = null, private bool $withGutter = false)
+    {
+        $this->phiki = $phiki ?? new Phiki;
+    }
 
     public function configureSchema(ConfigurationBuilderInterface $builder): void
     {

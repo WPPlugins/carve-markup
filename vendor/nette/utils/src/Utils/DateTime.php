@@ -77,13 +77,14 @@ class DateTime extends \DateTime implements \JsonSerializable
 
 
 	/**
-	 * Returns a new DateTime object formatted according to the specified format.
-	 */
-	public static function createFromFormat(
+     * Returns a new DateTime object formatted according to the specified format.
+     * @return static|false
+     */
+    public static function createFromFormat(
 		string $format,
 		string $datetime,
 		string|\DateTimeZone|null $timezone = null,
-	): static|false
+	): static|bool
 	{
 		if (is_string($timezone)) {
 			$timezone = new \DateTimeZone($timezone);
