@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Converter;
 
-final readonly class HtmlImportResult
+final class HtmlImportResult
 {
     /**
      * @param string $value
@@ -13,9 +13,21 @@ final readonly class HtmlImportResult
      * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
      */
     public function __construct(
+        /**
+         * @readonly
+         */
         public string $value,
+        /**
+         * @readonly
+         */
         public string $mode,
+        /**
+         * @readonly
+         */
         public string $adapter,
+        /**
+         * @readonly
+         */
         public array $diagnostics,
     ) {
     }

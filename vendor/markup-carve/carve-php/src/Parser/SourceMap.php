@@ -117,23 +117,6 @@ final class SourceMap
      * Record that `$columns` source bytes at `$sourceOffset` were REWRITTEN into
      * one indent sentinel each, so they occupy `$columns * 3` bytes of the built
      * string at `$textOffset`.
-     *
-     * A line block preserves its whitespace as content: PART 2 §23 turns a
-     * leading run, and any inner run of two columns or more, into that many
-     * non-breaking spaces, carried through the parse as
-     * {@see self::INDENT_SENTINEL}. {@see self::add()} cannot describe the
-     * result, because that method maps N source bytes onto N built bytes and
-     * this run is one source byte onto three - which is why the whole region
-     * used to be left out of the map, and why every node covering it declined
-     * (carve-php#1351).
-     *
-     * ONLY A RUN OF PLAIN SPACES qualifies. A tab widens to a variable number
-     * of columns, so its sentinels stand for no fixed count of source bytes and
-     * no segment describes them either - those stay unmapped, which is what
-     * makes the tab form of this construct genuinely unplaceable in every
-     * engine rather than merely unplaced in this one. The spaces are checked
-     * again when a span is verified {@see self::rebuild()}, so a caller that
-     * gets this wrong loses the span rather than publishing a false one.
      */
     public function addSentinelRun(int $textOffset, int $sourceOffset, int $columns, int $line, int $column): void
     {
@@ -180,8 +163,65 @@ final class SourceMap
     {
         $textOffset += $this->shift;
 
-        return $this->resolveIn($this->segments, $this->tiling, $textOffset)
+        $at = $this->resolveIn($this->segments, $this->tiling, $textOffset)
             ?? $this->resolveIn($this->fallbackSegments, $this->fallbackTiling, $textOffset);
+
+        return $at === null ? null : $this->onItsOwnLine($at);
+    }
+
+    /**
+     * Put a resolved position on the line its OFFSET is on.
+     *
+     * A segment carries the line it starts on, and {@see self::at()} advances
+     * the column by the delta and leaves that line alone. That is right for as
+     * long as a segment stays on one line, and a segment does not: the block
+     * layer joins continuation lines, and it REMOVES lines - a comment-only
+     * line, a `+` continuation marker - before the inline parser ever sees the
+     * string it built. Once a run crosses a newline, `column + delta` names a
+     * column the line does not have, and the offset and the line/column pair
+     * that are supposed to describe the same position stop agreeing with each
+     * other.
+     *
+     * That was visible on the terminal-comment verse line: the offset was right
+     * and every engine published it, while this one spelled it `line 2,
+     * column 3` for a line two codepoints long. It needed no cross-engine vote,
+     * because a position inconsistent with its own offset is wrong on its own
+     * terms.
+     *
+     * SO THE OFFSET WINS, which is the same order §4 already gives them: the
+     * offset is the position, and the line and column are a spelling of it. The
+     * correction is general rather than per removal path - it asks the SOURCE
+     * how many lines the run actually crossed, so a removal this parser gains
+     * later is covered without being remembered here.
+     *
+     * @param array{int, int, int} $at
+     *
+     * @return array{int, int, int}
+     */
+    private function onItsOwnLine(array $at): array
+    {
+        if ($this->source === null) {
+            return $at;
+        }
+
+        [$offset, $line, $column] = $at;
+        if ($column <= 1) {
+            return $at;
+        }
+        $lineStart = $offset - ($column - 1);
+        if ($lineStart < 0) {
+            return $at;
+        }
+
+        $run = substr($this->source, $lineStart, $column - 1);
+        $crossed = substr_count($run, "\n");
+        if ($crossed === 0) {
+            return $at;
+        }
+
+        $lastBreak = strrpos($run, "\n");
+
+        return [$offset, $line + $crossed, $column - 1 - (int)$lastBreak];
     }
 
     /**

@@ -9,7 +9,10 @@ namespace MarkupCarve\Carve\Node\Block;
  */
 class ThematicBreak extends BlockNode
 {
-    public function __construct(public readonly string $char = '-')
+    public function __construct(/**
+     * @readonly
+     */
+    public string $char = '-')
     {
     }
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Converter;
 
+use Closure;
 use DOMComment;
 use DOMDocument;
 use DOMElement;
@@ -11,9 +12,13 @@ use DOMNode;
 use DOMText;
 use DOMXPath;
 use InvalidArgumentException;
+use MarkupCarve\Carve\Ast\AstCodec;
 use MarkupCarve\Carve\CarveConverter;
 use MarkupCarve\Carve\Node\Block\TableCell;
+use MarkupCarve\Carve\Parser\Block\TableParser;
+use MarkupCarve\Carve\Renderer\CarveRenderer;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
+use MarkupCarve\Carve\Renderer\HtmlRenderer;
 use MarkupCarve\Carve\Util\StringUtil;
 use RuntimeException;
 use Throwable;
@@ -41,6 +46,53 @@ class HtmlToCarve
     use EscapesCarveConstructs;
 
     /**
+     * Stands in for the HARD LIST BOUNDARY (PART 9 §11 N1a) until the
+     * final clean-up pass, which expands it into the three blank lines the
+     * boundary is spelled with.
+     *
+     * It cannot be emitted as three blank lines directly: `cleanup()` collapses
+     * every run of blank lines to one, which is right for the layout the walk
+     * produces and would erase the one place the run carries meaning. A
+     * sentinel line survives that collapse and is expanded once it is over.
+     *
+     * The delimiter is `\x01` rather than a NUL, because `trim()` and
+     * `ltrim()` count a NUL as whitespace: the leading byte was stripped by the
+     * time the expansion ran, so the sentinel no longer matched and LEAKED into
+     * the output as literal text. Neither is a byte any HTML document hands
+     * back as text.
+     *
+     * @var string
+     */
+    protected const LIST_BOUNDARY = "\x01carve-list-boundary\x01";
+
+    /**
+     * The body written for a definition description holding no blocks
+     * (PART 11 §7b, markup-carve/carve#1827).
+     *
+     * A block-attribute line: the block it would attach to does not exist, so
+     * the parse consumes the line and the description reads back empty. It is
+     * what the canonical writer emits, so the source this converter produces
+     * and the tree read back from it say the same thing.
+     *
+     * @var string
+     */
+    protected const EMPTY_BODY_SENTINEL = '{empty}';
+
+    /**
+     * Canonical definition marker.
+     *
+     * @var string
+     */
+    protected const DEFINITION_BODY_MARKER = ': ';
+
+    /**
+     * Continuation indent matching the canonical marker width.
+     *
+     * @var string
+     */
+    protected const DEFINITION_BODY_INDENT = '  ';
+
+    /**
      * @var list<string>
      */
     protected const ADMONITION_TYPES = ['note', 'tip', 'warning', 'danger', 'info', 'success', 'example', 'quote'];
@@ -66,6 +118,38 @@ class HtmlToCarve
      * @var list<string>
      */
     protected const ACTIVE_ELEMENTS = ['script', 'style', 'template', 'noscript'];
+
+    /**
+     * Elements that write something with no text of their own to write.
+     *
+     * The companion to `ACTIVE_ELEMENTS` for `writesNothing()`: an empty
+     * `<div>` writes nothing, an empty `<img>` writes its alternative text and
+     * an `<hr>` writes a rule. Anything not named here and holding no text is
+     * taken to write nothing.
+     *
+     * @var list<string>
+     */
+    protected const SELF_STANDING_ELEMENTS = [
+        'img', 'br', 'hr', 'input', 'textarea', 'select', 'button', 'iframe',
+        'embed', 'object', 'video', 'audio', 'canvas', 'svg', 'math', 'picture',
+        'progress', 'meter', 'output',
+    ];
+
+    /**
+     * The block tags `roundtrip` preserves as a raw HTML BLOCK.
+     *
+     * Every other element the mode preserves takes the inline span, and the
+     * split is not a taste: these are BLOCK-level and carry blocks, so an
+     * inline span around them would put block markup inside a paragraph. They
+     * are also the only block-level names this converter has no Carve
+     * construct for - `<article>` and its neighbours map to containers and go
+     * on mapping (`markup-carve/carve-php#1713`).
+     *
+     * Matched against carve-js per tag rather than ported from memory.
+     *
+     * @var list<string>
+     */
+    protected const RAW_PRESERVED_BLOCK_ELEMENTS = ['address', 'fieldset', 'figure', 'form', 'hgroup'];
 
     /**
      * The HTML attribute each semantic span name carries its value in.
@@ -126,6 +210,34 @@ class HtmlToCarve
     protected const MATH_TEX_ENCODINGS = ['application/x-tex', 'text/x-tex', 'latex'];
 
     /**
+     * An element the renderer names not at all - see `derivedElementNaming()`.
+     *
+     * @var array{role: list<string>, aria-label: list<string>}
+     */
+    protected const DERIVES_NOTHING = ['role' => [], 'aria-label' => []];
+
+    /**
+     * The roles a tab set or a code group is written with.
+     *
+     * TWO SPELLINGS OF ONE SHAPE: `TabsExtension` and `CodeGroupExtension` put
+     * `group` on the wrapper under their CSS mode and `tablist` under their
+     * ARIA one. Which mode produced a document is not readable from it, so both
+     * are the renderer's.
+     *
+     * @var list<string>
+     */
+    protected const DERIVED_GROUP_ROLES = ['group', 'tablist'];
+
+    /**
+     * The roles a tab or code-group PANEL is written with, the same two modes
+     * apart: `group` beside a name the CSS mode reads off the panel's own
+     * control, `tabpanel` beside the `aria-labelledby` the ARIA mode writes.
+     *
+     * @var list<string>
+     */
+    protected const DERIVED_PANEL_ROLES = ['group', 'tabpanel'];
+
+    /**
      * When true, trust and re-emit a `data-djot-src` round-trip attribute on the
      * input. Default false: untrusted HTML must not be able to smuggle raw Carve
      * (incl. a raw-HTML block) through that attribute.
@@ -179,9 +291,10 @@ class HtmlToCarve
      * @param bool $trustedRoundTrip
      * @param array<string, string> $alignmentClasses text-align value => class name
      * @param bool $listTableForBlockCells Emit `::: list-table` for a table with block-content cells.
-     * @param int $maxDiagnostics
-     * @param string $importAdapter
      * @param string $importMode
+     * @param string $importAdapter
+     * @param int $maxDiagnostics
+     * @param array<string, string> $labels The `labels` map the HTML was RENDERED with, keyed as in HtmlRenderer::LABEL_DEFAULTS
      *
      * @throws \InvalidArgumentException
      */
@@ -192,6 +305,7 @@ class HtmlToCarve
         string $importMode = 'safe',
         string $importAdapter = 'generic',
         int $maxDiagnostics = 1000,
+        protected array $labels = [],
     ) {
         $modes = ['safe', 'semantic', 'roundtrip'];
         $adapters = ['generic', 'tiptap', 'prosemirror', 'ckeditor', 'tinymce', 'word', 'google-docs'];
@@ -244,6 +358,12 @@ class HtmlToCarve
 
         try {
             $diagnostics = $this->inspectImportLoss($html);
+            foreach ($this->captionFlattenDiagnostics as $diagnostic) {
+                if (count($diagnostics) >= $this->maxDiagnostics) {
+                    break;
+                }
+                $diagnostics[] = $diagnostic;
+            }
         } finally {
             $this->inspectedCarve = null;
         }
@@ -254,6 +374,127 @@ class HtmlToCarve
             $this->importAdapter,
             $diagnostics,
         );
+    }
+
+    /**
+     * Convert HTML to the public PART 12 AST and retain the import report.
+     *
+     * The AST is deliberately read from the canonical-source exit. This makes
+     * the two public exits one invariant: if the writer loses structure, the
+     * shared expected.ast.json fixture exposes it instead of letting an
+     * independently-built tree and source each pass against separate goldens.
+     */
+    public function convertToAstWithReport(string $html): HtmlImportAstResult
+    {
+        // ONE CONVERSION FOR BOTH EXITS. Every shape this writer emits is
+        // spellable, so the tree read back from the source it wrote is the tree
+        // the document has - there is no stand-in for either exit to put in and
+        // take back out (markup-carve/carve#1827).
+        $source = $this->convertWithReport($html);
+        $document = CarveConverter::create()->parse($source->value);
+
+        return new HtmlImportAstResult(
+            self::withoutTheWriter((new AstCodec())->encode($document)),
+            $source->mode,
+            $source->adapter,
+            $source->diagnostics,
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $tree
+     *
+     * @return array<string, mixed>
+     */
+    private static function withoutTheWriter(array $tree): array
+    {
+        foreach ($tree as $key => $value) {
+            $tree[$key] = self::asPublished($value);
+        }
+
+        return $tree;
+    }
+
+    /**
+     * One value of the encoded tree, with the writer's escapes undone.
+     *
+     * ON THE ENCODED TREE rather than the node model, and recursing over LISTS
+     * rather than over a roster of container keys: every container spells its
+     * children under its own name - `children`, `items`, `rows`, `cells` - and
+     * a roster is what would rot. A table cell and a span are reached by the
+     * same lines that reach a paragraph.
+     *
+     * @param mixed $value
+     *
+     * @return mixed
+     */
+    private static function asPublished(mixed $value): mixed
+    {
+        if (!is_array($value)) {
+            return $value;
+        }
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
+        if ($arrayIsListFunction($value)) {
+            $out = [];
+            foreach ($value as $entry) {
+                $entry = self::asPublished($entry);
+                if (is_array($entry) && ($entry['type'] ?? null) === 'escaped_text') {
+                    $escaped = $entry['value'] ?? '';
+                    $entry = ['type' => 'text', 'value' => is_string($escaped) ? $escaped : ''];
+                }
+                $last = $out === [] ? null : array_key_last($out);
+                $previous = $last === null ? null : $out[$last];
+                if (
+                    $last !== null
+                    && is_array($entry)
+                    && ($entry['type'] ?? null) === 'text'
+                    && is_array($previous)
+                    && ($previous['type'] ?? null) === 'text'
+                ) {
+                    $head = $previous['value'] ?? '';
+                    $tail = $entry['value'] ?? '';
+                    $out[$last] = [
+                        'type' => 'text',
+                        'value' => (is_string($head) ? $head : '') . (is_string($tail) ? $tail : ''),
+                    ];
+
+                    continue;
+                }
+                $out[] = $entry;
+            }
+
+            return $out;
+        }
+        foreach ($value as $key => $inner) {
+            $value[$key] = self::asPublished($inner);
+        }
+
+        return $value;
+    }
+
+    /**
+     * Convert HTML to the public PART 12 AST.
+     *
+     * @return array<string, mixed>
+     */
+    public function convertToAst(string $html): array
+    {
+        return $this->convertToAstWithReport($html)->value;
     }
 
     /**
@@ -351,6 +592,33 @@ class HtmlToCarve
         $index = 0;
         foreach ($nodes as $child) {
             $index++;
+            if ($child instanceof DOMComment) {
+                // AN HTML COMMENT WITH NO INLINE SPELLING IS DROPPED, and this
+                // is where the row for it is added (`markup-carve/carve#1709`).
+                //
+                // HERE rather than beside the conversion that decides it,
+                // because this walk is the one that numbers a path in DOCUMENT
+                // ORDER - and `docs/html-import.md` orders the report by the
+                // position of the losing node, not by when the row was built.
+                if (
+                    !$this->commentStandsAmongBlocks($child)
+                    && $this->commentHasNoInlineSpelling($child->textContent)
+                ) {
+                    $why = str_contains($child->textContent, '%}')
+                        ? 'holds the comment closer'
+                        : 'holds a blank line';
+                    $this->addImportDiagnostic(
+                        $diagnostics,
+                        'element-dropped',
+                        'Dropped an HTML comment: its text ' . $why
+                            . ', which ends a Carve inline comment early, and the comment is not moved out of the run to make it spellable',
+                        'warning',
+                        $parentPath . '/comment()[' . $index . ']',
+                    );
+                }
+
+                continue;
+            }
             if (!$child instanceof DOMElement) {
                 continue;
             }
@@ -390,21 +658,25 @@ class HtmlToCarve
             return;
         }
 
+        if (isset($this->rawPreservedElements[$path])) {
+            $this->inspectImportAttributeList($node, $tag, $path, $diagnostics, true);
+            // The figure says WHY in its own words, matching carve-js: it is
+            // not an unsupported element - Carve has figures - it is a figure
+            // around a target no `^ ` line reproduces.
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'raw-preserved',
+                $tag === 'figure'
+                    ? 'Preserved a <figure> as raw HTML: no Carve spelling reproduces a figure around this target'
+                    : 'Preserved unsupported <' . $tag . '> element as raw HTML',
+                'warning',
+                $path,
+            );
+
+            return;
+        }
+
         if ($tag === 'colgroup' && $this->isDirectTableChild($node)) {
-            // A table's column description has nowhere to land: Carve has no
-            // column model, and whether it should get one is a language
-            // question (`markup-carve/carve#1092`) rather than this importer's
-            // to answer. The drop stands, and now says so instead of claiming
-            // an unwrapping that does not happen - the table walk reads rows,
-            // so the element and everything under it left the document while
-            // the report called it `element-unwrapped` and put a second row
-            // under each `<col>` naming span metadata that is never written.
-            //
-            // Reported before the attribute loop, like the active elements
-            // above: the whole element goes, and its own attributes go with it.
-            //
-            // Wording verbatim from `markup-carve/carve-rs#1006`, so the three
-            // engines report the drop in the same words.
             $this->addImportDiagnostic(
                 $diagnostics,
                 'element-dropped',
@@ -416,7 +688,91 @@ class HtmlToCarve
             return;
         }
 
-        $this->inspectImportAttributes($node, $tag, $path, $diagnostics);
+        if (isset($this->unwrappedBlockContainers[$path])) {
+            if ($this->hasImportContentToUnwrap($node)) {
+                $this->addImportDiagnostic(
+                    $diagnostics,
+                    'element-unwrapped',
+                    'Unwrapped unsupported <' . $tag . '> element',
+                    'info',
+                    $path,
+                );
+            } else {
+                $this->addImportDiagnostic(
+                    $diagnostics,
+                    'element-dropped',
+                    'Dropped empty <' . $tag . '> element',
+                    'warning',
+                    $path,
+                );
+            }
+        }
+
+        if ($tag === 'figure' && isset($this->captionedTableFigures[$path])) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'structure-unspellable',
+                'A figure wrapping a table has no Carve spelling; the caption is written on the table, '
+                    . 'which renders <caption> inside it',
+                'warning',
+                $path,
+            );
+        }
+
+        if ($tag === 'figcaption' && isset($this->detachedFigureCaptions[$path])) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-unwrapped',
+                'Detached a <figcaption> into a paragraph after the table: the table\'s own <caption> fills '
+                    . "Carve's one caption slot, so the figure's caption keeps its text and loses its role",
+                'warning',
+                $path,
+            );
+        }
+
+        if ($tag === 'figure' && isset($this->unwrappedFigures[$path])) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-unwrapped',
+                'Unwrapped unsupported <figure> element',
+                'info',
+                $path,
+            );
+        }
+
+        $outerConsumedCheckbox = $this->inspectedConsumedCheckbox;
+        $this->inspectedConsumedCheckbox = $tag === 'input' && isset($this->consumedCheckboxInputs[$path])
+            ? $path
+            : null;
+
+        try {
+            // THE ELEMENT'S OWN OUTCOME IS REPORTED FIRST, ahead of the rows
+            // naming what it carried. A consumer reads the rows in order, and
+            // in the other order it was told what happened to a `<video>`'s
+            // `src` before it was told the `<video>` was gone - attributes
+            // reported against an element nothing had yet said anything about
+            // (carve-php#1737).
+            //
+            // This was the last site in this file writing the element row
+            // AFTER the attribute rows. Every other one - the sectioning
+            // wrappers, the unwrapped figures, the active elements, a
+            // `<colgroup>`, an orphan caption - already reports the element
+            // first, and both sibling engines report the element first for
+            // every one of these shapes too.
+            //
+            // THE TWO BUDGETS ARE INDEPENDENT, which is what makes the order a
+            // free choice rather than a behavior change: the element question
+            // spends from `emittedImportValues` and the attribute questions
+            // spend from `survivingImportAttributes`, so neither can consume
+            // the other's survivor whichever runs first.
+            if (!$this->isKnownImportElement($tag) && $tag !== 'math') {
+                $this->reportImportElementOutcome($node, $tag, $path, $diagnostics);
+            }
+
+            $this->inspectImportAttributes($node, $tag, $path, $diagnostics);
+        } finally {
+            $this->inspectedConsumedCheckbox = $outerConsumedCheckbox;
+        }
 
         if ($tag === 'math') {
             // Report the element, then stop - AFTER the attribute loop above,
@@ -428,10 +784,6 @@ class HtmlToCarve
             $this->inspectMath($node, $path, $diagnostics);
 
             return;
-        }
-
-        if (!$this->isKnownImportElement($tag)) {
-            $this->reportImportElementOutcome($node, $tag, $path, $diagnostics);
         }
 
         if ($this->isOrphanImportCaption($node, $tag) && !$this->importContentSurvived($node)) {
@@ -488,51 +840,108 @@ class HtmlToCarve
             );
         }
 
+        if ($tag === 'p' && isset($this->loneImageParagraphs[$path])) {
+            // A DECLARED LOSS IS A CEILING, NOT A LICENCE
+            // (`docs/html-import.md`). Carve source has no spelling for a
+            // paragraph whose whole content is one image - `![G](g.jpg)`
+            // re-reads as a BLOCK image, and the indented reading a writer
+            // might reach for does not exist inside a list item or a
+            // definition description, where the marker absorbs the padding at
+            // every width. So there is no other output to write, and what was
+            // missing is the row: the writer already dropped the `<p>` and said
+            // nothing, which is exactly the half the ceiling does not cover
+            // (carve-php#1667, ported from markup-carve/carve-js#1422).
+            $lost = $this->loneImageParagraphs[$path];
+            $head = 'A paragraph holding nothing but an image has no Carve spelling; '
+                . 'the image is written as a block';
+            // THREE OUTCOMES, AND THE MESSAGE SAYS WHICH ONE HAPPENED. The
+            // plain one loses the `<p>` and nothing else. An attributed one
+            // re-attaches what the paragraph carried to the image, which is a
+            // different element to carry it. And where the image sets the SAME
+            // name its own value wins, so the paragraph's is gone too - a
+            // message that stopped at "written on the image instead" would
+            // leave that loss undeclared.
+            if (!$lost['attributed']) {
+                $message = $head . ', which renders without the <p> around it';
+            } elseif ($lost['overwritten'] === []) {
+                $message = $head . ', so the <p> is lost and the attributes it carried '
+                    . 'are written on the image instead';
+            } else {
+                $message = $head . ', so the <p> is lost and the attributes it carried '
+                    . 'are written on the image - except ' . implode(', ', $lost['overwritten'])
+                    . ', which the image\'s own value overwrites';
+            }
+            $this->addImportDiagnostic($diagnostics, 'structure-unspellable', $message, 'warning', $path);
+        }
+
+        if ($tag === 'p' && $this->holdsOnlyLayoutCharacters($node)) {
+            // PART 11 §7 DECIDES WHAT AN IMPORT KEEPS, and it draws the line
+            // at the two-character `whitespace` terminal. A block whose
+            // every character is layout builds nothing - a lone space or
+            // tab line is a blank line, so a paragraph there is a node no
+            // Carve source spells. This engine already wrote nothing for
+            // it; what it did not do was SAY so, and an element that left
+            // the document is what `element-dropped` is for.
+            //
+            // A block holding a character §7 calls content keeps it and
+            // keeps its paragraph, which this engine already gets right: a
+            // NO-BREAK space, U+202F and U+3000 all survive, and each reads
+            // back as a paragraph.
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-dropped',
+                'Dropped whitespace-only <' . $tag . '> holding no content character',
+                'warning',
+                $path,
+            );
+        }
+
+        if (($tag === 'ins' || $tag === 'del') && !$this->hasImportContentToUnwrap($node)) {
+            // AN EMPTY ONE HAS NOTHING TO MARK, and Carve spells the pair
+            // AROUND its content, so there is no marker to write and the
+            // element is dropped. Dropping is the right half of the answer -
+            // the other engine wrote an empty brace pair, which is not a
+            // construct and renders as characters the HTML never held - but a
+            // silent drop is still an element that left the document, and
+            // `element-dropped` is what says so (carve-php#1615).
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-dropped',
+                'Dropped an empty <' . $tag . '>: Carve spells the pair around its content, and an empty brace pair is not a construct',
+                'warning',
+                $path,
+            );
+        }
+
+        if ($tag === 'a' && $this->importDestinationIsEmpty($node->getAttribute('href'))) {
+            // A LINK THAT COMES BACK AS PROSE IS A LOSSY DECISION, and this
+            // page requires those to be observable. It is not the bare `<div>`'s
+            // case, where nothing was lost because nothing was carried: an
+            // anchor has a slot for a destination, and this one is standing
+            // empty.
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-unwrapped',
+                'Unwrapped <a> with no destination',
+                'info',
+                $path,
+            );
+        }
+
+        if ($tag === 'img' && $this->importDestinationIsEmpty($node->getAttribute('src'))) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-unwrapped',
+                'Unwrapped <img> with no source',
+                'info',
+                $path,
+            );
+        }
+
         $this->inspectImportChildren($node, $tag, $path, $diagnostics);
     }
 
     /**
-     * Name what became of an element the importer has no mapping for.
-     *
-     * THE CODE IS DECIDED BY THE OUTCOME, not by which arm of the walk ran.
-     * `element-unwrapped` used to be written for every unsupported element,
-     * and it says something specific: the wrapper went and the children
-     * stayed. That is true of a `<button>`, whose label comes through, and
-     * false of a `<canvas>`, an `<object>` or an `<iframe>`, whose emitted
-     * Carve is empty - nothing was unwrapped there, the subtree was dropped,
-     * and `element-dropped` is what `<math>` and `<colgroup>` already say
-     * (carve-php#1377).
-     *
-     * WHAT SEPARATES THEM IS CONTENT TO UNWRAP. An element that has any is
-     * unwrapped, because that is what this importer does with one - measured
-     * over every unsupported tag, the content came through in all of them. An
-     * element that has none cannot have been unwrapped whatever else is true:
-     * there was nothing to put in its place.
-     *
-     * THE THIRD ANSWER IS SILENCE, and it is why the childless case cannot be
-     * settled from the tag either. An `<input type="checkbox">` at the head of
-     * a list item is not lost: it comes back as the task marker `- [ ]`. Its
-     * own attributes are in the emitted document, so it survived as an element
-     * and there is nothing to report. The same `<input>` anywhere else leaves
-     * nothing, and it is that difference - not a table of types - that decides.
-     *
-     * ONLY THE CHILDLESS CASE IS ASKED OF THE DOCUMENT, deliberately. Asking it
-     * of content too means searching the emitted document for an element's
-     * words, and a document-wide search answers yes for words that belong to
-     * somebody else. The direction of the error matters: a missed
-     * `element-dropped` leaves the report where it already was, while a
-     * `element-dropped` on an element whose content is right there in the
-     * output is a new false statement. A `<button>...</button>` whose content
-     * is all punctuation, and a `<button><hr></button>` whose child carries
-     * neither words nor attributes, are both unwrapped and both would have been
-     * called dropped by a search of that kind.
-     *
-     * SO THIS DOES NOT REACH an element whose content its CONTEXT discards - a
-     * `<button>` inside a `<table>`, whose label never reaches the output. It
-     * is still reported as unwrapped. Telling that apart needs the trace to be
-     * correlated with the element it came from, which is the same correlation
-     * `importAttributeSurvived()` does not have.
-     *
      * @param \DOMElement $node
      * @param string $tag
      * @param string $path
@@ -568,31 +977,6 @@ class HtmlToCarve
     /**
      * A `<figcaption>` or `<caption>` written outside the container it captions.
      *
-     * NOT A PREDICATE FOR WHICH CAPTION THE SERIALIZER CONSUMED. That question
-     * has three routes through this importer and reading the input to answer it
-     * is what withdrew carve-php#1347. This one asks whether the element is in a
-     * position where ANY route could take it, and outside `<figure>` or
-     * `<table>` none can: there is no caption slot to compete for.
-     *
-     * The HTML content model is what makes it decidable. `<figcaption>` belongs
-     * to `<figure>` and `<caption>` to `<table>`, so an orphan is degenerate
-     * input whose text this importer has nowhere to put.
-     *
-     * IT CANNOT CURRENTLY CHANGE THE OUTCOME, and is kept for the MESSAGE. Every
-     * caption this writer places emits its text, so the survival test beside it
-     * suppresses the row for a placed one whatever this answers - dropping this
-     * test moves no document today. What it buys is that the row cannot LIE: if
-     * a placed caption ever stopped emitting, calling it "outside its own
-     * container" would be a false statement about a real loss, where staying
-     * silent is a known gap. A wrong reason is worse than a missing row.
-     *
-     * A DIRECT CHILD, for both, because that is what the content model says and
-     * what the writer reads. An ancestor WALK was written first and was too
-     * lenient in exactly the way that matters: `<figure><div><figcaption>` has
-     * a figure above it, is not a direct child of one, and its text leaves the
-     * document - so the walk called it placed and said nothing, which is the
-     * silence this whole change is about.
-     *
      * @param \DOMElement $node
      * @param string $tag
      */
@@ -614,21 +998,6 @@ class HtmlToCarve
 
     /**
      * Did this element's own text reach the emitted document?
-     *
-     * ASKED OF THE OUTPUT, so a row is never written about text that is right
-     * there - the direction carve-php#1377 rates as a new false statement. The
-     * cost of asking it this way is a false NEGATIVE where the words happen to
-     * appear elsewhere in the document, which leaves the report where it
-     * already was.
-     *
-     * Both sides are reduced to letters and digits, the same reduction
-     * {@see self::importElementContentKey()} uses for the attribute survivors:
-     * the two are not written by the same hand, and a caption comes back behind
-     * a `^` marker with the renderer's own spacing around it.
-     *
-     * An element carrying no letters or digits at all is treated as surviving,
-     * because an empty key is contained in every string and asking the question
-     * of one answers yes for nothing.
      *
      * @param \DOMElement $node
      */
@@ -702,6 +1071,30 @@ class HtmlToCarve
     protected function importElementSurvivedItself(DOMElement $node): bool
     {
         $this->importEmittedDocument();
+
+        // THE CONSUMED CHECKBOX DID SURVIVE, and the writer said so rather than
+        // the output being searched for its spelling (carve-php#1705).
+        //
+        // IT STILL SPENDS A CREDIT, which is the whole reason this is not a
+        // plain `return true`. The budget models how many inputs came back as
+        // elements, and exactly one did: this one. Leaving its credit unspent
+        // would let a SECOND checkbox in the document claim the marker as its
+        // own survivor and go unreported - the false negative the budget was
+        // introduced to prevent.
+        //
+        // The keyword is the one the MARKER emitted, not the one the author
+        // typed. That is not a value comparison deciding which element this is -
+        // the path already decided that - it is accounting for what the writer
+        // put in the document, which is `type="checkbox"` however the source
+        // spelled it.
+        if ($this->inspectedConsumedCheckbox !== null) {
+            if (($this->emittedImportValues['checkbox'] ?? 0) > 0) {
+                $this->emittedImportValues['checkbox']--;
+            }
+
+            return true;
+        }
+
         foreach ($node->attributes as $attribute) {
             $value = trim($attribute->value);
             if ($value === '' || ($this->emittedImportValues[$value] ?? 0) < 1) {
@@ -811,10 +1204,135 @@ class HtmlToCarve
      * @param string $path
      * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
      */
-    protected function inspectImportAttributeList(DOMElement $node, string $tag, string $path, array &$diagnostics): void
+
+    /**
+     * Would this importer have refused to write this attribute as a Carve one?
+     *
+     * Asked only of a PRESERVED element, where the ordinary oracle - did the
+     * attribute come back? - answers yes for everything and so decides nothing.
+     *
+     * DERIVED FROM THE POLICIES THAT ALREADY EXIST, not enumerated: the strip
+     * policy `isStrippedImportAttribute()` is the one every write site asks,
+     * and the identifier rule is the WRITER's, so this cannot admit a name the
+     * writer would have rewritten into a different one. A second roster is what
+     * drifts, which this file has said four times.
+     */
+    protected function importWouldRefuseAttribute(string $tag, string $name): bool
     {
+        if ($this->importAttributeIsReadNotWritten($tag, $name)) {
+            return false;
+        }
+
+        return $this->isStrippedImportAttribute($name)
+            || preg_match('/^[A-Za-z_][\w-]*$/', $name) !== 1;
+    }
+
+    /**
+     * One attribute of an element the mode kept BYTE FOR BYTE.
+     *
+     * It is not a loss and must not be reported as one: `attribute-dropped`
+     * beside preserved bytes that still carry the attribute is a false
+     * statement about a success, which is the failure this repository rates
+     * worst (`markup-carve/carve-js#1468`). `attribute-preserved` is the code
+     * the format added for exactly this row, in `markup-carve/carve#1710`.
+     *
+     * SEVERITY IS RULED, NOT COPIED. `error` where the attribute is one a
+     * renderer refuses for SAFETY - an event handler, an injection sink, a
+     * value carrying a denied URL scheme - and `info` otherwise. A dropped
+     * handler already spends `warning`, so a preserved one spending `warning`
+     * too would tell a filter nothing about which of the two it is looking at,
+     * and `roundtrip` is the mode `docs/html-import.md` calls unsafe for
+     * untrusted input, so this is the row somebody might act on. The `error` is
+     * not a failed import; it is the strongest thing the report can say.
+     *
+     * The safety test is DERIVED from the strip policy this importer already
+     * asks everywhere else, so it cannot admit a sink that policy knows about.
+     *
+     * @param string $tag
+     * @param string $name
+     * @param string $value
+     * @param string $path
+     * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
+     */
+    protected function reportPreservedAttribute(
+        string $tag,
+        string $name,
+        string $value,
+        string $path,
+        array &$diagnostics,
+    ): void {
+        $handler = str_starts_with($name, 'on');
+        $sink = $name === 'srcdoc' || $name === 'formaction';
+        $live = $handler || $sink || $this->valueCarriesADeniedScheme($value);
+        $subject = $handler
+            ? 'event-handler attribute ' . $name
+            : ($sink ? 'injection-sink attribute ' . $name : 'attribute ' . $name);
+
+        $this->addImportDiagnostic(
+            $diagnostics,
+            'attribute-preserved',
+            'Preserved ' . $subject . ' on <' . $tag . '> in the raw HTML this element is kept as',
+            $live ? 'error' : 'info',
+            $path,
+        );
+    }
+
+    /**
+     * Does this value carry a URL scheme a renderer refuses?
+     *
+     * PART 9 section 25 blanks a value whose scheme LEADS it, and a list-valued
+     * attribute hides one past its head. In preserved raw bytes the renderer
+     * never runs at all, so either shape is live in the output and the row says
+     * so.
+     */
+    protected function valueCarriesADeniedScheme(string $value): bool
+    {
+        foreach (preg_split('/[\s,]+/', $value) ?: [] as $token) {
+            $colon = strpos($token, ':');
+            if ($colon === false) {
+                continue;
+            }
+            $scheme = strtolower(preg_replace('/[\s\x00-\x1f]/', '', substr($token, 0, $colon)) ?? '');
+            if (in_array($scheme, ['javascript', 'vbscript', 'data'], true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @param \DOMElement $node
+     * @param string $tag
+     * @param string $path
+     * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
+     * @param bool $preserved Whether the element was kept byte for byte.
+     */
+    protected function inspectImportAttributeList(
+        DOMElement $node,
+        string $tag,
+        string $path,
+        array &$diagnostics,
+        bool $preserved = false,
+    ): void {
         foreach ($node->attributes as $attribute) {
             $name = strtolower($attribute->name);
+            if ($preserved) {
+                // ONLY THE ATTRIBUTES THIS IMPORTER WOULD HAVE REFUSED.
+                //
+                // Every attribute of a preserved element reached the output, so
+                // the loop's other arms - each of which asks whether this one
+                // came back - answer "kept" for all of them and say nothing.
+                // The row that is owed is the one for an attribute the policy
+                // would NOT have written, because that is the one whose
+                // presence in the document is news: an `id` would have been
+                // kept either way and is not.
+                if ($this->importWouldRefuseAttribute($tag, $name)) {
+                    $this->reportPreservedAttribute($tag, $name, $attribute->value, $path, $diagnostics);
+                }
+
+                continue;
+            }
             if (str_starts_with($name, 'on')) {
                 $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped event-handler attribute ' . $name . ' on <' . $tag . '>', 'warning', $path);
             } elseif ($this->importAttributeIsReadNotWritten($tag, $name)) {
@@ -823,7 +1341,15 @@ class HtmlToCarve
                 // question. See the predicate for why each family qualifies.
                 continue;
             } elseif ($name === 'style') {
-                $this->addImportDiagnostic($diagnostics, 'style-unmapped', 'CSS declarations may not have a Carve mapping', 'info', $path);
+                // ONLY THE DECLARATIONS THAT WENT NOWHERE. `style` used to be
+                // reported wholesale, so a cell carrying `text-align:right`
+                // came back with a row naming a loss that this engine does not
+                // take - the alignment reaches the cell either way, and
+                // `docs/html-import.md` makes a declared loss a ceiling rather
+                // than a licence (markup-carve/carve#1741).
+                if ($this->unmappedStyleDeclarations($node) !== []) {
+                    $this->addImportDiagnostic($diagnostics, 'style-unmapped', 'CSS declarations may not have a Carve mapping', 'info', $path);
+                }
             } elseif ($name === 'scope' && $tag === 'th' && in_array('scope', $this->tableCellSkipAttributes($node), true)) {
                 // The value this cell's position generates. It is skipped so a
                 // round trip does not write the renderer's own output back as
@@ -831,30 +1357,21 @@ class HtmlToCarve
                 // position on the way out - so it is reproduced, not dropped.
                 // Same predicate the converter uses, rather than a second one.
                 continue;
+            } elseif ($name === 'alt' && $tag === 'img' && $this->importDestinationIsEmpty($node->getAttribute('src'))) {
+                // AN IMAGE'S CONTENT IS ITS ALTERNATIVE TEXT, and an image with
+                // no source is written as that content: the alt value is in the
+                // emitted document as prose, not in an attribute position, so
+                // the output oracle below correctly finds no `alt=` and would
+                // call preserved text a loss. Same shape as `<math alttext>`
+                // one predicate up - read as content, never written back as an
+                // attribute - but node-dependent rather than tag/name, because
+                // an image that HAS a source writes its alt as an attribute
+                // again. The `element-unwrapped` row already names what became
+                // of the element.
+                continue;
+            } elseif ($this->isDerivedImportAttribute($node, $name, $attribute->value)) {
+                continue;
             } elseif (!$this->importAttributeSurvived($tag, $name, $attribute->value)) {
-                // THE DOCUMENT DECIDES, and nothing here knows the attribute's
-                // name. A `!isRepresentedImportAttribute($tag, $name)` disjunct
-                // stood in front of this and short-circuited on any name that
-                // was not on its list - so `aria-label` and `foo`, which this
-                // importer KEEPS, were reported as dropped while surviving into
-                // the emitted Carve as `{aria-label=note}` and `{foo=bar}`
-                // (carve-php#1337).
-                //
-                // That list was a second copy of the strip policy, which lives
-                // in `$skipAttributes` plus the `on*` and `data-djot-*` prefixes
-                // at the write site - and a second copy drifts, which is how the
-                // first copy came to disagree with the first about `cite`
-                // (carve-php#1346 deleted four predicates for the same reason).
-                //
-                // Measured over 495 tag/attribute pairs: removing it deleted 293
-                // rows and added NONE, and every deleted row named an attribute
-                // present in the emitted document. `role`, `xmlns`, `style` and
-                // every `on*` handler still report, because the oracle asks
-                // whether the attribute came BACK rather than whether anyone
-                // listed it. That includes the ones only the RENDERER strips -
-                // `srcdoc` and `formaction` are kept by this importer and blanked
-                // on the way out (PART 9 §25), and asking the rendered document
-                // reports them without either side having to know.
                 $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped unsupported attribute ' . $name . ' on <' . $tag . '>', 'info', $path);
             }
         }
@@ -986,6 +1503,7 @@ class HtmlToCarve
      */
     protected function inspectImportListChildren(DOMElement $node, string $path, array &$diagnostics): void
     {
+        $tag = strtolower($node->tagName);
         $item = 0;
         $index = 0;
         foreach ($node->childNodes as $child) {
@@ -1002,8 +1520,95 @@ class HtmlToCarve
             // Not an item, so it has no number in the list the converter
             // builds. It keeps its position among the child nodes rather than
             // going unreported, which would lose the diagnostics it owes.
-            $this->inspectImportNode($child, $this->importChildPath($path, $child, $index), $diagnostics);
+            $childPath = $this->importChildPath($path, $child, $index);
+            $this->reportStrayListChild($child, $tag, $childPath, $diagnostics);
+            $this->inspectImportNode($child, $childPath, $diagnostics);
         }
+
+        // Bare text directly inside the list is a child node too, and it is the
+        // one the element walk above never reaches. It keeps every word - the
+        // converter emits it as a paragraph ahead of the list - so it owes the
+        // same note the elements owe.
+        $index = 0;
+        foreach ($node->childNodes as $child) {
+            $index++;
+            if ($child instanceof DOMElement) {
+                continue;
+            }
+            if ($child instanceof DOMComment) {
+                // A COMMENT BETWEEN TWO ITEMS MOVES, and now that it is KEPT
+                // the move has to be said (`markup-carve/carve#1709`). It used
+                // to be dropped, so there was nothing to declare and the row
+                // was suppressed here.
+                //
+                // `info`, where the text row below is `warning`, and the split
+                // is principled rather than a dial: moved TEXT changes the
+                // rendered document, and a comment renders nothing in either
+                // language, so the move costs a reader of the OUTPUT nothing
+                // and a reader of the SOURCE one position.
+                $this->addImportDiagnostic(
+                    $diagnostics,
+                    'element-unwrapped',
+                    'An HTML comment directly inside <' . $tag . '> kept its text but not its place among the items:'
+                        . ' it is emitted as a comment ahead of the list',
+                    'info',
+                    $path . '/comment()[' . $index . ']',
+                );
+
+                continue;
+            }
+            if (trim($child->textContent) === '') {
+                continue;
+            }
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-unwrapped',
+                'Text directly inside <' . $tag . '> kept its content but not its place among the items:'
+                    . ' it is emitted as a paragraph ahead of the list',
+                'warning',
+                $path . '/text()[' . $index . ']',
+            );
+        }
+    }
+
+    /**
+     * Say that a non-`li` child of a list kept its content but not its place.
+     *
+     * `element-unwrapped` is the code: the vocabulary glosses it as a structural
+     * note about the INPUT that loses no meaning, which is exactly what this is.
+     * No engine spells "moved", and inventing a vocabulary entry for it is a
+     * three-engine decision rather than this defect's
+     * (markup-carve/carve-rs#1266).
+     *
+     * An ACTIVE element gets no note at all: the walk drops it with the
+     * `element-dropped` every other site gives it, and a position note beside
+     * that would tell the reader the content survived ahead of the list when it
+     * did not.
+     *
+     * @param \DOMElement $child
+     * @param string $listTag
+     * @param string $path
+     * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
+     */
+    protected function reportStrayListChild(
+        DOMElement $child,
+        string $listTag,
+        string $path,
+        array &$diagnostics,
+    ): void {
+        $childTag = strtolower($child->tagName);
+        if (in_array($childTag, self::ACTIVE_ELEMENTS, true)) {
+            return;
+        }
+
+        $this->addImportDiagnostic(
+            $diagnostics,
+            'element-unwrapped',
+            'A <' . $childTag . '> inside <' . $listTag . '> kept its content but not its place among the items:'
+                . ' it is emitted as blocks ahead of the list',
+            'warning',
+            $path,
+        );
     }
 
     /**
@@ -1070,18 +1675,6 @@ class HtmlToCarve
         }
 
         if ($tier === 2) {
-            // `encoding-assumed`, which the spec added to the code set for
-            // exactly this case (carve#1235): MathML never says what `alttext`
-            // holds, so reading it as TeX is a guess, and the math node this
-            // produces is only correct while the guess is. The spec files that
-            // apart from `element-unwrapped` on purpose - unwrapping is a note
-            // about the input's structure and loses no meaning, while an
-            // assumed encoding is a warning about the OUTPUT, and a consumer
-            // told only that an element is gone cannot tell the two apart.
-            //
-            // `info`, matching carve-js: the spec maps no code to a severity,
-            // so raising this one would divide the engines over something
-            // nothing rules on.
             $this->addImportDiagnostic(
                 $diagnostics,
                 'encoding-assumed',
@@ -1482,6 +2075,19 @@ class HtmlToCarve
 
         $this->importEmittedDocument();
 
+        // THE CONSUMED CHECKBOX'S `type` IS REPRESENTED, by the task marker the
+        // writer put in its place (carve-php#1705). Only `type` - every other
+        // attribute on that input keeps the ordinary treatment, so an `onclick`,
+        // a `name` and a `value` still report the losses they are.
+        //
+        // Spent from the budget for the reason the element question above is:
+        // one emitted `type="checkbox"` answers for one input.
+        if ($this->inspectedConsumedCheckbox !== null && $name === 'type') {
+            $this->consumeSurvivingAttribute($this->importSurvivorKey('type', 'checkbox'));
+
+            return true;
+        }
+
         if ($name === 'class') {
             return $this->classTokensSurvived($value);
         }
@@ -1771,6 +2377,15 @@ class HtmlToCarve
     protected array $footnoteDefinitions = [];
 
     /**
+     * The fragments every `role="doc-noteref"` anchor in this document points
+     * at, or null before the walk that collects them. See
+     * {@see noteReferenceTargets()}.
+     *
+     * @var array<string, true>|null
+     */
+    protected ?array $noteReferenceTargets = null;
+
+    /**
      * Collected abbreviation definitions for round-trip support
      *
      * Stores complete definition lines in Djot format: "*[ABBR]: Definition"
@@ -1798,34 +2413,13 @@ class HtmlToCarve
     ];
 
     /**
+     * The structural class a writer has temporarily lifted off the node, so the
+     * derived-name test can still see what the element IS.
+     */
+    protected ?string $structuralClassInProgress = null;
+
+    /**
      * The importer's strip policy, asked as ONE question.
-     *
-     * WHAT IT REFUSES is a rule, not a roster. `on*` is unbounded and browsers
-     * keep extending it, so an enumeration of handler names cannot be complete
-     * - and this list held exactly five of them (`onclick`, `onload`,
-     * `onmouseover`, `onmouseout`, `onsubmit`) while four separate writers each
-     * had to remember to pair it with the prefix rule. Three of them did not,
-     * so `<aside class="admonition note" onfocus="steal()">` imported to Carve
-     * source reading `{onfocus=steal()}` - the exact laundering the fourth
-     * writer's comment says the prefix exists to prevent (carve-php#1375).
-     *
-     * Four call sites that must agree with nothing making them agree is the
-     * defect carve-php#1346 and carve-php#1337 both came back to. So the
-     * question is asked here and only here, and the five names are gone: they
-     * were redundant wherever the prefix ran and the only defense where it did
-     * not, which is the worst of both readings.
-     *
-     * `srcdoc` and `formaction` join it. PART 9 §25 has the HTML renderer blank
-     * both, so keeping them on import produced Carve source carrying an
-     * attribute every target has to remember to refuse - a defense that holds
-     * only at the last stage is one target away from not holding. Nothing the
-     * reader sees changes: the renderer already blanked them, and the import
-     * report already said they were dropped, because it asks the rendered
-     * document (carve-php#1337).
-     *
-     * PER-SITE skips - `id`, `class`, an admonition's own `data-djot-*` keys -
-     * stay at their call sites. They are that writer's business; this is the
-     * policy.
      */
     protected function isStrippedImportAttribute(string $name): bool
     {
@@ -1850,8 +2444,17 @@ class HtmlToCarve
         $this->preserveTextWhitespace = false;
         $this->referenceDefinitions = [];
         $this->footnoteDefinitions = [];
+        $this->noteReferenceTargets = null;
         $this->abbreviationDefinitions = [];
         $this->abbreviationMap = [];
+        $this->captionFlattenDiagnostics = [];
+        $this->loneImageParagraphs = [];
+        $this->consumedCheckboxInputs = [];
+        $this->rawPreservedElements = [];
+        $this->unwrappedFigures = [];
+        $this->captionedTableFigures = [];
+        $this->detachedFigureCaptions = [];
+        $this->unwrappedBlockContainers = [];
 
         // Wrap in a single root element unless the input is already a full
         // document. Only a leading <!doctype>/<html>/<body> counts as a root:
@@ -1971,15 +2574,29 @@ class HtmlToCarve
                 $text = preg_replace('/\s+/', ' ', $text) ?? $text;
             }
 
+            if ($this->captionDepth > 0 && trim($text) !== '') {
+                $this->captionPendingBoundary = false;
+            }
+
             // A backslash in HTML text is a character, not an escape, so it
             // is doubled before the delimiter escaping runs. Inside `pre` the
             // text is verbatim and nothing is escaped at all.
-            return $this->inPre
-                ? $text
-                : $this->escapePlainCarveInlineSyntax(
-                    $this->escapeAttributeBlockOpener($this->escapeVerbatimDelimiter($this->escapeLiteralBackslashes($text))),
-                    self::HANDLED_PLAIN,
-                );
+            return $this->inPre ? $text : $this->escapeHtmlTextAsCarveProse($text);
+        }
+
+        if ($node instanceof DOMComment) {
+            // AN HTML COMMENT IS A CARVE COMMENT, and this is the INLINE
+            // position of it (`markup-carve/carve#1709`). The block position is
+            // decided in processChildren(), which is the only walk that can see
+            // whether the comment stands among blocks.
+            //
+            // The usual reason this importer drops something is that Carve
+            // cannot express the shape. That reason never applied here: Carve
+            // HAS comments, so dropping one was a choice to lose bytes the
+            // format can hold, in a mode whose whole job is fidelity, made by
+            // nobody. A comment renders nothing in either language, so keeping
+            // it is invisible in the output and lossless in the source.
+            return $this->inlineCommentSource($node);
         }
 
         if (!($node instanceof DOMElement)) {
@@ -1999,25 +2616,27 @@ class HtmlToCarve
         }
 
         if ($this->captionDepth > 0 && $this->isFlattenedInACaption($tagName)) {
-            // Inside a caption line, a block is its content. See
-            // processCaptionChildren() for why this is a depth and not a rule
-            // about the caption's direct children.
-            //
-            // A FLATTEN PRESERVES THE BOUNDARY IT DISSOLVES (PART 11 §1b,
-            // markup-carve/carve#1325). Returning the content bare ran two
-            // blocks together: `<p>one</p><p>two</p>` became `onetwo`, and
-            // `<p><strong>a</strong></p><p><strong>b</strong></p>` became
-            // `*a**b*`, which re-parses as literal asterisks rather than two
-            // runs. The block boundary is gone either way - a caption is one
-            // line - but what it SEPARATED has to survive it.
-            //
-            // An EMPTY block contributes no separator, because there was
-            // nothing on this side of the boundary to keep apart (corpus
-            // convert case 32). The trailing one is removed by
-            // processCaptionChildren(), so a lone block reads exactly as before.
+            $hadPending = $this->captionPendingBoundary;
+            $needsSeparator = $this->captionPendingNeedsSeparator;
+            $this->captionPendingBoundary = false;
             $flattened = rtrim($this->processChildren($node));
+            if ($flattened === '') {
+                $this->captionPendingBoundary = $hadPending;
+                $this->captionPendingNeedsSeparator = $needsSeparator;
 
-            return $flattened === '' ? '' : $flattened . ' ';
+                return '';
+            }
+
+            $this->captionPendingBoundary = true;
+            $this->captionPendingNeedsSeparator = preg_match('/\s$/u', $flattened) !== 1;
+            $this->captionFlattenDiagnostics[] = new HtmlImportDiagnostic(
+                'element-unwrapped',
+                'Unwrapped unsupported <' . $tagName . '> element',
+                'info',
+                $this->conversionNodePath($node),
+            );
+
+            return ($hadPending && $needsSeparator ? ' ' : '') . $flattened;
         }
 
         return match ($tagName) {
@@ -2030,17 +2649,20 @@ class HtmlToCarve
             'div' => $this->processDiv($node),
             'p' => $this->processParagraph($node),
             'h1', 'h2', 'h3', 'h4', 'h5', 'h6' => $this->processHeading($node),
-            'strong', 'b' => $this->processInlineFormatting($node, '*', '*'),
-            'em', 'i' => $this->processInlineFormatting($node, '/', '/'),
-            'u' => $this->processInlineFormatting($node, '_', '_'),
+            // The five single-character delimiters (`*` strong, `/` emphasis,
+            // `_` underline, `~` strike, `=` highlight) are bare when the
+            // element is word-bounded (canonical) and take the forced brace
+            // form intraword (Sy<strong>rup</strong>-free, H<sub>2</sub>O),
+            // where a bare delimiter would not open at all and its two
+            // characters would land in the prose as literal text.
+            'strong', 'b' => $this->processBareInlineFormatting($node, '*'),
+            'em', 'i' => $this->processBareInlineFormatting($node, '/'),
+            'u' => $this->processBareInlineFormatting($node, '_'),
+            's', 'strike' => $this->processBareInlineFormatting($node, '~'),
+            'mark' => $this->processBareInlineFormatting($node, '='),
             'ins' => $this->processInlineFormatting($node, '{+', '+}'),
-            's', 'strike' => $this->processInlineFormatting($node, '~', '~'),
             'del' => $this->processInlineFormatting($node, '{-', '-}'),
-            // Single-char delimiters (`=` mark, `^` sup, `,` sub): bare when the
-            // element is whitespace-bounded (canonical), forced brace form only
-            // intraword (H<sub>2</sub>O, E=mc<sup>2</sup>) where a bare delimiter
-            // would not open under the word-boundary rule.
-            'mark' => $this->processInlineFormatting($node, ...$this->boundaryDelimiters($node, '=')),
+            // Superscript and subscript have no bare form at all.
             'sup' => $this->processInlineFormatting($node, '{^', '^}'),
             'sub' => $this->processInlineFormatting($node, '{,', ',}'),
             'kbd' => $this->processSemanticSpan($node, 'kbd'),
@@ -2068,9 +2690,43 @@ class HtmlToCarve
             'figcaption' => '', // Handled by figure
             'caption' => '', // Handled by table
             'thead', 'tbody', 'tfoot', 'tr', 'th', 'td' => $this->processChildren($node), // Handled by table
+            // READ BY A PARENT'S WALK, so none of them is markup this
+            // converter cannot express and none preserves
+            // (`markup-carve/carve-php#1713`). `processDefinitionList()` and
+            // `processList()` read these directly; one reaching the dispatch
+            // at all means it was written outside the parent that owns it, and
+            // the answer there is the one it always gave. Naming them keeps
+            // them out of the `default` arm below, which is now the
+            // preserve arm - a `<dt>` inside a tab came back as raw HTML.
+            'dt', 'dd', 'li' => $this->processChildren($node),
             'script', 'style', 'noscript' => '', // Skip these
-            default => $this->processChildren($node),
+            /*
+             * THE DEFAULT ARM IS THE PRESERVE ARM (`markup-carve/carve-php#1713`),
+             * and that makes it load-bearing in a way it was not before.
+             */
+            default => $this->preservedAsRawHtml($node) ?? $this->processChildren($node),
         };
+    }
+
+    /**
+     * HTML text, escaped for the Carve PROSE slot it is about to land in.
+     *
+     * Every character Carve reads as an opener is literal in HTML text, so the
+     * value carries none of the author's intent as markup and all of it as
+     * characters. The four passes are one production - the backslash doubling
+     * has to run FIRST so the already-escaped guard in the rest sees an even
+     * run - and they are named here rather than spelled at each call site,
+     * because a second copy is what drifts. `<img alt>` promoted to prose is
+     * the second caller, and it reached the same slot by a different route.
+     *
+     * @param string $text
+     */
+    protected function escapeHtmlTextAsCarveProse(string $text): string
+    {
+        return $this->escapePlainCarveInlineSyntax(
+            $this->escapeAttributeBlockOpener($this->escapeVerbatimDelimiter($this->escapeLiteralBackslashes($text))),
+            self::HANDLED_PLAIN,
+        );
     }
 
     protected function processChildren(DOMNode $node): string
@@ -2085,39 +2741,20 @@ class HtmlToCarve
 
     /**
      * A caption's content, with block descendants UNWRAPPED to their inline run.
-     *
-     * A caption line is an INLINE slot - `^ ` followed by one line of inline
-     * content - so a block cannot live in it. Converting a caption's children
-     * the ordinary way wrote their Carve SOURCE into that slot, where it
-     * re-parses as prose: a `<ul><li>a</li><li>b</li></ul>` came back as the
-     * literal characters `- a` and `- b`, so the document gained text the
-     * author never wrote AND lost the list they did write (carve-php#1345).
-     *
-     * Carrying the source into a slot that cannot hold its meaning reads as
-     * preservation and is really loss - the same shape as the `{cite=u}` that
-     * landed as caption text. The honest degradation is to take the content and
-     * drop the structure, which is what carve-js and carve-rs both already do:
-     * each renders `^ ab` here, and each reports an `element-unwrapped` row per
-     * block it unwrapped. This engine was the outlier on both halves.
-     *
-     * A DEPTH rather than a walk of the caption's own children, because the
-     * block need not be one: `<figcaption><a><ul>…</ul></a></figcaption>` is
-     * valid - `<a>` is transparent - and a child-only rule left that list
-     * serializing as `- a` inside the link, which is the original defect
-     * surviving under a wrapper. The depth reaches every descendant while
-     * still letting inline elements convert normally, so the link is kept and
-     * only the list inside it is flattened.
      */
     protected function processCaptionChildren(DOMNode $node): string
     {
+        $previousPending = $this->captionPendingBoundary;
+        $previousNeedsSeparator = $this->captionPendingNeedsSeparator;
+        $this->captionPendingBoundary = false;
+        $this->captionPendingNeedsSeparator = false;
         $this->captionDepth++;
         try {
-            // RTRIM, because each flattened block inside leaves the separator
-            // PART 11 §1b asks for and the last one has nothing to separate
-            // from.
             return rtrim($this->processChildren($node));
         } finally {
             $this->captionDepth--;
+            $this->captionPendingBoundary = $previousPending;
+            $this->captionPendingNeedsSeparator = $previousNeedsSeparator;
         }
     }
 
@@ -2130,6 +2767,184 @@ class HtmlToCarve
      */
     protected int $captionDepth = 0;
 
+    protected bool $captionPendingBoundary = false;
+
+    protected bool $captionPendingNeedsSeparator = false;
+
+    /**
+     * @var list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic>
+     */
+    protected array $captionFlattenDiagnostics = [];
+
+    /**
+     * The elements this conversion kept BYTE FOR BYTE, keyed by path.
+     *
+     * KEYED BY PATH for the reason every other record here is: the report walks
+     * a SECOND parse of the same HTML, so no node object is shared between the
+     * two passes, and the path is what both walks agree on.
+     *
+     * @var array<string, true>
+     */
+    protected array $rawPreservedElements = [];
+
+    /**
+     * The `<figure>` elements this conversion UNWRAPPED, keyed by path.
+     *
+     * @var array<string, true>
+     */
+    protected array $unwrappedFigures = [];
+
+    /**
+     * The `<figure>` elements this conversion rebuilt as a CAPTIONED TABLE.
+     *
+     * `<table><caption>` is the idiomatic HTML for a captioned table, so a
+     * figure around one rebuilds rather than preserving (`markup-carve/carve#1704`) -
+     * but the rebuild is not lossless. The `^ ` line reads back as the table's
+     * own `<caption>`, so what comes out is a captioned table where the input
+     * had a figure, and `structure-unspellable` is what says so.
+     *
+     * This is the row that was missing WITH the caption line: the caption used
+     * to leave the figure and land as a detached paragraph, and the report was
+     * empty either way (carve-php#1722).
+     *
+     * KEYED BY PATH for the reason {@see self::$rawPreservedElements} is: the
+     * report walks a SECOND parse of the same HTML, so no node object is
+     * shared between the two passes.
+     *
+     * @var array<string, true>
+     */
+    protected array $captionedTableFigures = [];
+
+    /**
+     * The `<figcaption>` elements this conversion DETACHED into a paragraph.
+     *
+     * A figure around a table that captions itself has two captions for one
+     * `^ ` slot (ruling `markup-carve/carve-js#1488`). The table keeps the slot
+     * and the figcaption's text follows as prose, so what is lost is the caption
+     * ROLE and not a byte of either caption - and this is the row that says so.
+     *
+     * KEYED BY THE CAPTION'S PATH, not the figure's, because the caption is what
+     * the row is about and the report is ordered by the losing node's position.
+     *
+     * @var array<string, true>
+     */
+    protected array $detachedFigureCaptions = [];
+
+    /**
+     * The block containers this conversion UNWRAPPED, keyed by path.
+     *
+     * @var array<string, true>
+     */
+    protected array $unwrappedBlockContainers = [];
+
+    /**
+     * The `<p>` elements this conversion wrote as a bare block image.
+     *
+     * A paragraph holding nothing but an image has no Carve spelling, so the
+     * writer emits the image at a block position and the `<p>` the author wrote
+     * is not in the source it produced (carve-php#1667). The value carries what
+     * the row has to SAY about it: whether the paragraph had attributes to
+     * re-attach, and which of them the image's own attribute block overwrites.
+     *
+     * KEYED BY PATH for the reason {@see self::$rawPreservedElements} is:
+     * `convertWithReport()` inspects a SECOND parse of the same HTML, so no node
+     * object is shared between the two passes.
+     *
+     * @var array<string, array{attributed: bool, overwritten: list<string>}>
+     */
+    protected array $loneImageParagraphs = [];
+
+    /**
+     * The `<input>` elements this conversion CONSUMED into a task marker.
+     *
+     * @var array<string, true>
+     */
+    protected array $consumedCheckboxInputs = [];
+
+    /**
+     * The path of the consumed checkbox currently being inspected, if any.
+     *
+     * Set around one element's inspection so the two questions that were
+     * answered wrongly can answer for it, and so that NOTHING ELSE about the
+     * element changes - see {@see self::inspectImportNode()}.
+     */
+    protected ?string $inspectedConsumedCheckbox = null;
+
+    /**
+     * How many flattened top-level nodes stand before this `<head>`/`<body>`.
+     *
+     * {@see self::importTopLevelNodes()} splices the children of each into one
+     * run, so a `<body>` child's number continues where the `<head>`'s children
+     * stopped. Any other child of `<html>` counts as itself, since it is not
+     * flattened.
+     */
+    private function flattenedTopLevelOffset(DOMElement $section): int
+    {
+        $parent = $section->parentNode;
+        if (!$parent instanceof DOMElement) {
+            return 0;
+        }
+
+        $offset = 0;
+        foreach ($parent->childNodes as $sibling) {
+            if ($sibling === $section) {
+                break;
+            }
+            $tag = $sibling instanceof DOMElement ? strtolower($sibling->tagName) : '';
+            $offset += $tag === 'head' || $tag === 'body' ? $sibling->childNodes->length : 1;
+        }
+
+        return $offset;
+    }
+
+    private function conversionNodePath(DOMElement $node): string
+    {
+        $parts = [];
+        for ($current = $node; $current instanceof DOMElement; $current = $current->parentNode) {
+            $parent = $current->parentNode;
+            if (!$parent instanceof DOMElement) {
+                break;
+            }
+            $index = 0;
+            foreach ($parent->childNodes as $sibling) {
+                $index++;
+                if ($sibling === $current) {
+                    break;
+                }
+            }
+            // A FULL DOCUMENT NUMBERS HEAD AND BODY AS ONE RUN, because
+            // `importTopLevelNodes()` flattens them into one before the
+            // inspection walk numbers anything - so a `<body>`'s first child is
+            // not child 1 when the `<head>` contributed nodes ahead of it. The
+            // two passes have to agree: the record this path keys is written by
+            // the CONVERSION and read by the INSPECTION, and a path that
+            // disagrees drops the row silently, which is the exact failure the
+            // rows keyed this way exist to prevent. Every row on the record -
+            // `structure-split`, the dropped `<dd>` and the lone-image
+            // paragraph - was missing on a document with a non-empty `<head>`.
+            $parentTag = strtolower($parent->tagName);
+            if (
+                in_array($parentTag, ['head', 'body'], true)
+                && $parent->parentNode instanceof DOMElement
+                && strtolower($parent->parentNode->tagName) === 'html'
+            ) {
+                $index += $this->flattenedTopLevelOffset($parent);
+            }
+
+            $tag = strtolower($current->tagName);
+            if (!in_array($tag, ['html', 'head', 'body'], true)) {
+                $parts[] = $tag . '[' . $index . ']';
+            }
+
+            // A fragment's synthetic wrapper is never part of a public path.
+            if ($parent->parentNode instanceof DOMDocument && strtolower($parent->tagName) === 'div') {
+                break;
+            }
+        }
+
+        return '/' . implode('/', array_reverse($parts));
+    }
+
     /**
      * Does a caption slot dissolve this element into its content?
      *
@@ -2141,8 +2956,134 @@ class HtmlToCarve
     protected function isFlattenedInACaption(string $tagName): bool
     {
         return in_array($tagName, $this->blockElements, true)
+            || in_array($tagName, ['td', 'th', 'dt', 'dd'], true)
             || $tagName === 'caption'
             || $tagName === 'figcaption';
+    }
+
+    /**
+     * Does this comment stand AMONG BLOCKS rather than inside an inline run?
+     *
+     * THE RUN DECIDES, NOT THE TAG IT SITS UNDER (`markup-carve/carve#1709`).
+     * A run is the span of consecutive non-block siblings the comment belongs
+     * to. If everything in that span is a comment or the layout between them,
+     * the comment is sitting between blocks however the markup got it there,
+     * and the block spelling is the honest one. If the run carries anything
+     * else - a word, an inline element - the comment is inside a real inline
+     * run, and emitting a block there would split the words either side of it
+     * into two paragraphs, which is the document saying something it never
+     * said.
+     *
+     * Whitespace-only text is NOT "something else". It is the layout between
+     * the blocks, which is exactly what a comment between two of them sits in,
+     * and counting it as content would make the answer depend on whether the
+     * author indented their HTML.
+     */
+    protected function commentStandsAmongBlocks(DOMComment $node): bool
+    {
+        foreach (['previousSibling', 'nextSibling'] as $direction) {
+            $sibling = $node->$direction;
+            while ($sibling !== null) {
+                if ($sibling instanceof DOMElement) {
+                    if (in_array(strtolower($sibling->tagName), $this->blockElements, true)) {
+                        break;
+                    }
+
+                    return false;
+                }
+                if ($sibling instanceof DOMText && !$this->isLayoutOnlyText($sibling->textContent)) {
+                    return false;
+                }
+                $sibling = $sibling->$direction;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Every character layout, and none of it content.
+     *
+     * `trim()` is not this question. PHP's `trim()` default set is ASCII, so it
+     * happens to agree here, but the question being asked is PART 11 section 7's
+     * content-versus-layout line and naming it stops the next reader reaching
+     * for a whitespace test that answers a different one.
+     */
+    protected function isLayoutOnlyText(string $text): bool
+    {
+        return $text === '' || strspn($text, " \t\n\r\f") === strlen($text);
+    }
+
+    /**
+     * An HTML comment in a BLOCK position, as the fenced Carve comment.
+     *
+     * A FENCE MUST BE WIDER THAN ANY RUN OF `%` INSIDE IT - a nested `%%%`
+     * closes it early - so it widens the way a code fence does. That is why the
+     * block form has no unspellable payload and the inline form does: nothing
+     * an author can write into a comment can close this one.
+     *
+     * The widening rule is `CarveRenderer::renderComment`'s, spelled the same
+     * way, so a document that comes through this importer and then through the
+     * writer does not change width.
+     */
+    protected function blockCommentSource(string $content): string
+    {
+        preg_match_all('/%+/', $content, $matches);
+        $longest = 0;
+        foreach ($matches[0] as $match) {
+            $longest = max($longest, strlen($match));
+        }
+        $fence = str_repeat('%', max(3, $longest + 1));
+
+        return $fence . "\n" . $content . "\n" . $fence;
+    }
+
+    /**
+     * An HTML comment in an INLINE position, as the delimited Carve comment.
+     *
+     * TWO PAYLOADS HAVE NO INLINE SPELLING, and both close the comment EARLY
+     * rather than being escapable:
+     *
+     * - text holding the closer, which ends the comment where it appears, so
+     *   the rest of the payload comes back as prose;
+     * - text holding a BLANK line, which ends the paragraph the run is in, so
+     *   both halves come back as prose and the comment is gone.
+     *
+     * Those are DROPPED, with one row saying so. Not truncated and not escaped
+     * into the form: a comment that came back shorter, or carrying characters
+     * the author did not write, is a silent content change, and the row is the
+     * point. Not relocated to the block form either - moving it would put text
+     * somewhere the author did not write it.
+     *
+     * A single newline is NOT one of the two: it is a soft wrap inside the run
+     * rather than its end, so such a comment re-reads intact.
+     */
+    protected function inlineCommentSource(DOMComment $node): string
+    {
+        $content = $node->textContent;
+        $closesEarly = str_contains($content, '%}');
+        $endsTheRun = preg_match('/\n[ \t]*\n/', $content) === 1;
+        if ($this->commentHasNoInlineSpelling($content)) {
+            // The ROW is added by the inspection walk, which is where every
+            // other row is added and the only walk that numbers a path in
+            // document order. See inspectImportNodes().
+            return '';
+        }
+
+        return '{% ' . $content . ' %}';
+    }
+
+    /**
+     * Is this comment text one of the two payloads the inline form cannot hold?
+     *
+     * ONE PLACE, because two walks ask it: the CONVERSION decides whether to
+     * write the comment, and the INSPECTION decides whether to report it. Two
+     * spellings of the same test is how a row appears for a comment that was
+     * written, or fails to appear for one that was not.
+     */
+    protected function commentHasNoInlineSpelling(string $content): bool
+    {
+        return str_contains($content, '%}') || preg_match('/\n[ \t]*\n/', $content) === 1;
     }
 
     /**
@@ -2157,12 +3098,48 @@ class HtmlToCarve
         'address', 'details', 'dialog', 'fieldset', 'form', 'hgroup', 'menu', 'search',
     ];
 
-    protected function processBlock(DOMNode $node): string
+    /**
+     * Which block, written below a tight item's lead, still opens a block there.
+     *
+     * @var list<string>
+     */
+    protected const TIGHT_ITEM_BLOCK_OPENERS = [
+        'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+        'blockquote', 'pre', 'table', 'dl', 'hr', 'details',
+    ];
+
+    /**
+     * A container's children, with a BLANK LINE at every inline-to-block seam.
+     *
+     * The seam is the whole point. Loose text beside a block sibling has no
+     * separator of its own in the DOM, so concatenating the two writes the
+     * block's opener onto the text's line, and the opener stops being one:
+     * `First` beside a `<div class="tabs-panel">` came back as the paragraph
+     * `First::: tabs-panel` with the panel's content lazily continued into it,
+     * and the same glue turned a `<blockquote>` into a `>` mid-sentence and a
+     * `<h2>` into `##` mid-sentence (carve-php#1543). Nothing is dropped, so
+     * no diagnostic fires - the source simply says something else.
+     *
+     * `docs/html-import.md` puts the rule on the importer rather than on the
+     * writer: an importer that builds source by hand "has to hold that line
+     * itself", the line being that it emits what the canonical writer emits.
+     *
+     * @param \DOMNode $node
+     * @param \Closure(\DOMNode): bool|null $skip A child to leave out entirely.
+     */
+    protected function processBlock(DOMNode $node, ?Closure $skip = null): string
     {
         $content = '';
         $inlineBuffer = '';
+        // The last block written, for the caption-opener test below: a caption
+        // line reaches back across ONE blank line, which is exactly the
+        // separation this loop writes.
+        $previousBlock = '';
 
         foreach ($node->childNodes as $child) {
+            if ($skip !== null && $skip($child)) {
+                continue;
+            }
             $isBlock = false;
 
             if ($child instanceof DOMElement) {
@@ -2170,16 +3147,46 @@ class HtmlToCarve
                 $isBlock = in_array($tagName, $this->blockElements, true);
             }
 
+            if ($child instanceof DOMComment && $this->commentStandsAmongBlocks($child)) {
+                // A COMMENT STANDING AMONG BLOCKS IS A BLOCK COMMENT
+                // (`markup-carve/carve#1709`). It flushes the buffer the way a
+                // block element does, because that is what it is here.
+                //
+                // The run around it is what decides, not the tag it sits under:
+                // `<div>text <!--n--> more</div>` is ONE paragraph, and
+                // splitting it at the comment would move the words either side
+                // of it into two. Only a run holding nothing but comments and
+                // the layout between them is a comment among blocks.
+                $inlineText = trim($inlineBuffer);
+                if ($inlineText !== '') {
+                    $inlineText = $this->escapeDetachedCaptionOpener($previousBlock, $inlineText);
+                    $content .= $inlineText . "\n\n";
+                    $previousBlock = $inlineText;
+                }
+                $inlineBuffer = '';
+                $rendered = $this->blockCommentSource($child->textContent);
+                $content .= $rendered . "\n\n";
+                $previousBlock = $rendered;
+
+                continue;
+            }
+
             if ($isBlock) {
                 // Flush any accumulated inline content as an implicit paragraph
                 $inlineText = trim($inlineBuffer);
                 if ($inlineText !== '') {
+                    $inlineText = $this->escapeDetachedCaptionOpener($previousBlock, $inlineText);
                     $content .= $inlineText . "\n\n";
+                    $previousBlock = $inlineText;
                 }
                 $inlineBuffer = '';
 
                 // Process the block element
-                $content .= $this->processNode($child);
+                $rendered = $this->escapeDetachedCaptionOpener($previousBlock, $this->processNode($child));
+                $content .= $rendered;
+                if (trim($rendered) !== '') {
+                    $previousBlock = trim($rendered);
+                }
             } else {
                 // Accumulate inline content
                 $inlineBuffer .= $this->processNode($child);
@@ -2189,10 +3196,104 @@ class HtmlToCarve
         // Flush any remaining inline content
         $inlineText = trim($inlineBuffer);
         if ($inlineText !== '') {
-            $content .= $inlineText . "\n\n";
+            $content .= $this->escapeDetachedCaptionOpener($previousBlock, $inlineText) . "\n\n";
         }
 
         return trim($content);
+    }
+
+    /**
+     * Does this element hold characters, and are they ALL layout?
+     *
+     * The divider is PART 11 §7's two-character `whitespace` terminal, plus
+     * the line terminators HTML folds into it - and nothing else. U+00A0,
+     * U+202F and U+3000 are CONTENT, so an element holding one of those is
+     * not this shape.
+     *
+     * An element holding NO characters is not this shape either, and the
+     * distinction is deliberate: §7 weighs the characters a block holds,
+     * and an empty one holds none for the clause to call layout.
+     *
+     * NEITHER IS AN ELEMENT THAT HOLDS AN ELEMENT. `<p><canvas> </canvas></p>`
+     * has whitespace for its text, but what left the document was the
+     * `<canvas>`, and the report already says so on the element it happened
+     * to. A row for the paragraph around it would name a second loss where
+     * there was one. So the test reads this element's OWN children: the
+     * clause is about a block whose CHARACTERS are all layout, and a block
+     * holding an element is not holding characters.
+     *
+     * @param \DOMElement $node The element to weigh.
+     *
+     * @return bool True when it held characters and every one was layout.
+     */
+    protected function holdsOnlyLayoutCharacters(DOMElement $node): bool
+    {
+        foreach ($node->childNodes as $child) {
+            if ($child instanceof DOMElement) {
+                return false;
+            }
+        }
+
+        $text = $node->textContent;
+
+        return $text !== '' && preg_match('/[^ \\t\\r\\n\\f]/u', $text) !== 1;
+    }
+
+    /**
+     * Harden a caption caret that would attach to the block written before it.
+     *
+     * A caption line reaches BACK across one blank line and makes a figure of
+     * the block above it (PART 9 §4b), and one blank line is exactly what this
+     * importer writes between blocks. So a paragraph whose text happens to
+     * begin `^ ` stopped being a paragraph: `<table>` followed by `<p>^ c</p>`
+     * came back as the table plus a caption, and the paragraph was gone
+     * (carve-php#1615).
+     *
+     * THE TEST IS THE ONE PART 11 §2 STATES, run rather than approximated: the
+     * escape is written if and only if omitting it changes what the source
+     * means. The two candidate spellings are rendered and compared, so the
+     * hosts a caption attaches to are never enumerated here - a table, a quote,
+     * a code block, an image, a display-math paragraph and a figure group all
+     * answer for themselves, and a host added later answers too.
+     *
+     * That also settles the other half, which is the half a writer gets wrong
+     * silently: where nothing captionable stands above, both spellings render
+     * the same and the caret is left alone.
+     *
+     * Bounded to the PREVIOUS block rather than the document so far, because
+     * that is all a caption can reach, and so a document full of caret-shaped
+     * paragraphs cannot make this quadratic.
+     *
+     * @param string $previousBlock The block written immediately above, if any.
+     * @param string $block The block about to be written.
+     *
+     * @return string The block, with the caret escaped if it would attach.
+     */
+    protected function escapeDetachedCaptionOpener(string $previousBlock, string $block): string
+    {
+        if (trim($previousBlock) === '') {
+            return $block;
+        }
+
+        $offset = strspn($block, " \t\n\r");
+        $newline = strpos($block, "\n", $offset);
+        $firstLine = $newline === false ? substr($block, $offset) : substr($block, $offset, $newline - $offset);
+        // A caption opener is the caret, a run of spaces, and something that is
+        // not more whitespace - the parser own opener test.
+        if (preg_match('/^\^ +.*\S/u', $firstLine) !== 1) {
+            return $block;
+        }
+
+        $escaped = substr($block, 0, $offset) . '\\' . substr($block, $offset);
+        $renderer = new CarveConverter();
+        $meaning = $renderer->convert($previousBlock . "\n\n" . $block);
+        if ($meaning === $renderer->convert($previousBlock . "\n\n" . $escaped)) {
+            // Nothing above for the caret to reach, so the escape would be idle
+            // and PART 11 §2 forbids writing it.
+            return $block;
+        }
+
+        return $escaped;
     }
 
     /**
@@ -2202,7 +3303,18 @@ class HtmlToCarve
     {
         // Check if this is a footnotes section (doc-endnotes)
         if ($node->getAttribute('role') === 'doc-endnotes') {
-            return $this->processEndnotesSection($node);
+            $rebuilt = $this->processEndnotesSection($node);
+            if ($rebuilt !== null) {
+                return $rebuilt;
+            }
+            // NOTHING WAS REBUILT, so this is not a footnote section as far as
+            // the import goes: it falls through to the ordinary section policy
+            // below, which keeps the `<hr>` and the `<ol>` it is built from.
+            // See processEndnotesSection() for why.
+        }
+
+        if ($node->getAttribute('role') !== 'doc-endnotes') {
+            $this->unwrappedBlockContainers[$this->conversionNodePath($node)] = true;
         }
 
         // Check if section has an explicit ID from round-trip mode
@@ -2273,29 +3385,34 @@ class HtmlToCarve
     {
         $expected = (new HeadingIdTracker())->getIdForText(trim($heading->textContent));
 
-        // A duplicate heading's dedup id (`-2`) differs from the slug and is
-        // KEPT, deliberately: written back as an authored id it renders the
-        // same HTML, while stripping it would also strip a real authored
-        // `{#a-2}` and break its anchors - the ambiguity has no third reading.
-        return strcasecmp($sectionId, $expected) !== 0;
+        return $sectionId !== $expected;
     }
 
     /**
-     * Choose a colon-fence string at least one longer than any colon-only line
-     * in `$content`, so a NESTED div/admonition (whose closer is a `:::` line)
-     * does not prematurely close this fence. A same-length inner fence would
-     * close the outer one, so the outer must be longer (grammar §12).
+     * The colon fence for a container opening at the CURRENT nesting depth.
      */
-    protected function colonFenceFor(string $content): string
+    protected function colonFenceFor(): string
     {
-        $fenceLength = 3;
-        foreach (explode("\n", $content) as $line) {
-            if (preg_match('/^(:{3,})\s*$/', trim($line), $m) === 1) {
-                $fenceLength = max($fenceLength, strlen($m[1]) + 1);
-            }
-        }
+        return str_repeat(':', 3 + $this->colonFenceDepth);
+    }
 
-        return str_repeat(':', $fenceLength);
+    /**
+     * Serialize a colon-fenced container's BODY, one nesting level deeper.
+     *
+     * The depth has to be raised before the body is written, because the
+     * inward-widening discipline is top-down: the child's width is a fact
+     * about where it sits, not about what it contains.
+     *
+     * @param \Closure(): string $produce
+     */
+    protected function insideColonFence(Closure $produce): string
+    {
+        $this->colonFenceDepth++;
+        try {
+            return $produce();
+        } finally {
+            $this->colonFenceDepth--;
+        }
     }
 
     protected function processDiv(DOMElement $node): string
@@ -2320,12 +3437,41 @@ class HtmlToCarve
             return $this->processLineBlock($node);
         }
 
+        $blockMath = $this->mathDelimitedContent($node, 'div');
+        if ($blockMath !== null) {
+            // The display flag decides the sigil, so a div spelled
+            // `class="math inline"` writes the INLINE form rather than being
+            // promoted to display by the block position it was found in.
+            return $this->renderMath($blockMath['content'], $blockMath['display'])
+                . $this->mathAttributeSuffix($node, $blockMath['classes'])
+                . "\n\n";
+        }
+
+        // BEFORE the class list, because the label decides two things below it:
+        // whether a bare div keeps its fence at all, and what its opener says.
+        // See {@see self::liftContainerLabel()}.
+        //
+        // NOT ON A BARE `djot-content` WRAPPER. That one is a TRANSPORT
+        // wrapper rather than a container - it unwraps unconditionally a few
+        // lines down, and a label lifted here would have no opener to land on
+        // and would be dropped SILENTLY, which is the same undeclared loss this
+        // whole change exists to close, arriving from the other direction.
+        // Refusing keeps the paragraph the HTML actually has (raised by codex
+        // review).
+        $label = $this->isBareDjotContentWrapper($node) ? null : $this->liftContainerLabel($node);
+        $labelPart = $label === null ? '' : ' [' . $label . ']';
+
         $classes = $this->getElementClassList($node);
         $fenceClass = array_shift($classes);
 
         // Check for wrapper div unwrapping: if div has NO class but has attrs
         // and single block child, apply attrs to the child instead of fenced div
-        if ($fenceClass === null || $fenceClass === '') {
+        //
+        // NOT WITH A LABEL. Moving the attributes onto the child dissolves the
+        // container, and the label has nowhere but a container's opener to go -
+        // so a labelled div keeps its fence even where an unlabelled one would
+        // hand its attributes down.
+        if ($label === null && ($fenceClass === null || $fenceClass === '')) {
             $singleChild = $this->getSingleBlockChild($node);
             if ($singleChild !== null) {
                 $attrs = $this->formatBlockAttributes($node);
@@ -2339,42 +3485,38 @@ class HtmlToCarve
 
         if ($fenceClass === null || $fenceClass === '') {
             $attrs = $this->formatBlockAttributes($node);
-            if ($attrs === '') {
+            if ($attrs === '' && $label === null) {
                 return $this->degradeToContent($node);
             }
 
-            $content = trim($this->processChildren($node));
-            $fence = $this->colonFenceFor($content);
-            $output = $attrs . $fence . "\n";
+            $content = $this->insideColonFence(fn (): string => trim($this->processBlock($node)));
+            $fence = $this->colonFenceFor();
+            $output = $attrs . $fence . $labelPart . "\n";
             if ($content !== '') {
                 $output .= $content . "\n";
             }
 
             return $output . $fence . "\n\n";
         }
-        if ($fenceClass === 'djot-content' && $classes === [] && $node->getAttribute('id') === '') {
-            $hasExtraAttrs = false;
-            /** @var \DOMAttr $attr */
-            foreach ($node->attributes as $attr) {
-                if ($attr->name !== 'class' && !$this->isStrippedImportAttribute($attr->name)) {
-                    $hasExtraAttrs = true;
-
-                    break;
-                }
-            }
-            if (!$hasExtraAttrs) {
-                return $this->degradeToContent($node);
-            }
+        // ONE SPELLING, shared with the reason the label lift declined above
+        // {@see self::isBareDjotContentWrapper()} - the two must agree, or a
+        // label is lifted off a wrapper that then throws it away.
+        if ($this->isBareDjotContentWrapper($node)) {
+            return $this->degradeToContent($node);
         }
 
         $header = $this->extractAdmonitionTitle($node);
-        $content = $header === null
-            ? trim($this->processChildren($node))
-            : $this->processAdmonitionContent($node);
+        $content = $this->insideColonFence(fn (): string => $header === null
+            ? trim($this->processBlock($node))
+            : $this->processAdmonitionContent($node));
+        // The fence class is what NAMES this container - `tabs` is why the
+        // wrapper is called "Tabs" - and it is written as the fence word rather
+        // than kept in `$classes`, so the derived-name test is told about it.
+        $this->structuralClassInProgress = $fenceClass;
         $parts = [];
-        $id = $node->getAttribute('id');
-        if ($id !== '') {
-            $parts[] = '#' . $id;
+        $idPart = $this->idAttributePart($node);
+        if ($idPart !== null) {
+            $parts[] = $idPart;
         }
         foreach ($classes as $class) {
             $parts[] = '.' . $class;
@@ -2386,17 +3528,48 @@ class HtmlToCarve
                 continue;
             }
             $value = $attr->value;
+            if (
+                $this->isConsumedTitleReference($node, $name, $value)
+                || $this->isDerivedAccessibleName($node, $name, $value)
+            ) {
+                continue;
+            }
             $parts[] = $value === '' ? $name : $name . '=' . $this->quoteAttributeValue($value);
         }
+        $this->structuralClassInProgress = null;
         $attrs = $parts === [] ? '' : '{' . implode(' ', $parts) . "}\n";
-        $fence = $this->colonFenceFor($content);
+        $fence = $this->colonFenceFor();
         $headerPart = $header === null ? '' : ' ' . $this->quoteOpenerHeader($header);
-        $output = $attrs . $fence . ' ' . $fenceClass . $headerPart . "\n";
+        $output = $attrs . $fence . ' ' . $fenceClass . $headerPart . $labelPart . "\n";
         if ($content !== '') {
             $output .= $content . "\n";
         }
 
         return $output . $fence . "\n\n";
+    }
+
+    /**
+     * Is this the bare `djot-content` transport wrapper the importer unwraps
+     * unconditionally?
+     *
+     * Read TWICE on purpose - once to decline the label lift and once to do the
+     * unwrapping - because a lift that ran here would remove a paragraph the
+     * unwrap then throws away.
+     */
+    protected function isBareDjotContentWrapper(DOMElement $node): bool
+    {
+        $classes = $this->getElementClassList($node);
+        if ($classes !== ['djot-content'] || $node->getAttribute('id') !== '') {
+            return false;
+        }
+        /** @var \DOMAttr $attr */
+        foreach ($node->attributes as $attr) {
+            if ($attr->name !== 'class' && !$this->isStrippedImportAttribute($attr->name)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     protected function processAside(DOMElement $node): string
@@ -2419,9 +3592,9 @@ class HtmlToCarve
         }
 
         $parts = [];
-        $id = $node->getAttribute('id');
-        if ($id !== '') {
-            $parts[] = '#' . $id;
+        $idPart = $this->idAttributePart($node);
+        if ($idPart !== null) {
+            $parts[] = $idPart;
         }
 
         foreach ($classes as $class) {
@@ -2438,15 +3611,25 @@ class HtmlToCarve
                 continue;
             }
             $value = $attr->value;
+            if (
+                $this->isConsumedTitleReference($node, $name, $value)
+                || $this->isDerivedAccessibleName($node, $name, $value)
+            ) {
+                continue;
+            }
             $parts[] = $value === '' ? $name : $name . '=' . $this->quoteAttributeValue($value);
         }
 
         $header = $this->extractAdmonitionTitle($node);
-        $content = $this->processAdmonitionContent($node);
+        // BEFORE the content walk, so the paragraph the label was degraded to
+        // is not also written into the body {@see self::liftContainerLabel()}.
+        $label = $this->liftContainerLabel($node);
+        $content = $this->insideColonFence(fn (): string => $this->processAdmonitionContent($node));
         $attrs = $parts === [] ? '' : '{' . implode(' ', $parts) . "}\n";
-        $fence = $this->colonFenceFor($content);
+        $fence = $this->colonFenceFor();
         $headerPart = $header === null ? '' : ' ' . $this->quoteOpenerHeader($header);
-        $output = $attrs . $fence . ' ' . $type . $headerPart . "\n";
+        $labelPart = $label === null ? '' : ' [' . $label . ']';
+        $output = $attrs . $fence . ' ' . $type . $headerPart . $labelPart . "\n";
         if ($content !== '') {
             $output .= $content . "\n";
         }
@@ -2465,9 +3648,9 @@ class HtmlToCarve
 
         // Build attributes (excluding admonition-specific classes and data attributes)
         $parts = [];
-        $id = $node->getAttribute('id');
-        if ($id !== '') {
-            $parts[] = '#' . $id;
+        $idPart = $this->idAttributePart($node);
+        if ($idPart !== null) {
+            $parts[] = $idPart;
         }
 
         // Get remaining classes (exclude 'admonition' and the type)
@@ -2487,21 +3670,231 @@ class HtmlToCarve
                 continue;
             }
             $value = $attr->value;
+            if (
+                $this->isConsumedTitleReference($node, $name, $value)
+                || $this->isDerivedAccessibleName($node, $name, $value)
+            ) {
+                continue;
+            }
             $parts[] = $value === '' ? $name : $name . '=' . $this->quoteAttributeValue($value);
         }
 
+        // BEFORE the content walk, for the same reason
+        // {@see self::liftContainerLabel()}.
+        $label = $this->liftContainerLabel($node);
         // Process content, excluding the title element
-        $content = $this->processAdmonitionContent($node);
+        $content = $this->insideColonFence(fn (): string => $this->processAdmonitionContent($node));
 
         $attrs = $parts === [] ? '' : '{' . implode(' ', $parts) . "}\n";
-        $fence = $this->colonFenceFor($content);
+        $fence = $this->colonFenceFor();
         $headerPart = $header === null ? '' : ' ' . $this->quoteOpenerHeader($header);
-        $output = $attrs . $fence . ' ' . $type . $headerPart . "\n";
+        $labelPart = $label === null ? '' : ' [' . $label . ']';
+        $output = $attrs . $fence . ' ' . $type . $headerPart . $labelPart . "\n";
         if ($content !== '') {
             $output .= $content . "\n";
         }
 
         return $output . $fence . "\n\n";
+    }
+
+    /**
+     * Is this the accessible name the RENDERER derives for this element?
+     */
+    protected function isDerivedAccessibleName(DOMElement $node, string $name, string $value): bool
+    {
+        if (strtolower($name) !== 'aria-label' || $value === '') {
+            return false;
+        }
+        $derived = $this->derivedAccessibleName($node);
+
+        return $derived !== null && $derived === $value;
+    }
+
+    /**
+     * Is this an attribute the RENDERER writes back for this element?
+     *
+     * Asked by the report, and only by it. Every writer already drops these -
+     * the two accessible-name predicates below are the same ones the attribute
+     * loops consult, and `role` is on `$skipAttributes` for every element - so
+     * this answers the different question the report has: whether the drop
+     * COST anything.
+     *
+     * IT MUST NOT BE A SECOND POLICY. `isDerivedAccessibleName()` and
+     * `isConsumedTitleReference()` are called rather than re-derived, so a name
+     * this importer learns to recognize is one the report stops diagnosing in
+     * the same edit. A second copy is what carve-php#1337 and carve-php#1346
+     * each came back to.
+     *
+     * `role` HAS NO SUCH PREDICATE, because no writer needs one: the strip is
+     * unconditional. So the roles are read off the same shape test the name is,
+     * which is why `derivedElementNaming()` returns both.
+     */
+    protected function isDerivedImportAttribute(DOMElement $node, string $name, string $value): bool
+    {
+        $name = strtolower($name);
+        if ($name === 'aria-label') {
+            return $this->isDerivedAccessibleName($node, $name, $value);
+        }
+        if ($name === 'aria-labelledby') {
+            return $this->isConsumedTitleReference($node, $name, $value);
+        }
+        if ($name !== 'role') {
+            return false;
+        }
+
+        return in_array(strtolower(trim($value)), $this->derivedElementNaming($node)['role'], true);
+    }
+
+    /**
+     * The name the renderer would write for this element, or null where it
+     * writes none.
+     */
+    protected function derivedAccessibleName(DOMElement $node): ?string
+    {
+        return $this->derivedElementNaming($node)['aria-label'][0] ?? null;
+    }
+
+    /**
+     * WHAT THE RENDERER DERIVES for this element: the `role` values it can
+     * write, and the accessible name it writes beside them.
+     *
+     * @return array{role: list<string>, aria-label: list<string>}
+     */
+    protected function derivedElementNaming(DOMElement $node): array
+    {
+        $tag = strtolower($node->tagName);
+        $classes = $this->getElementClassList($node);
+        if ($this->structuralClassInProgress !== null) {
+            $classes[] = $this->structuralClassInProgress;
+        }
+        // THE HOST'S OWN MAP FIRST, then the English defaults.
+        //
+        // Matching the defaults alone catches only a document rendered in
+        // English. One rendered with `labels: {admonitionNote: 'Hinweis'}`
+        // carries a value no default can recognize, so the generated name was
+        // kept and laundered into source - and a German document is exactly the
+        // one §16a's map exists to serve (markup-carve/carve#1500 step 2).
+        //
+        // The host that rendered the HTML knows the map it used. Handing the
+        // same map to the importer is the whole fix; a caller that passes
+        // nothing keeps the previous behavior exactly.
+        $labels = $this->labels + HtmlRenderer::LABEL_DEFAULTS;
+
+        // PART 9 §12: an UNTITLED admonition is named by its type word. A titled
+        // one is named by `aria-labelledby`, which `isConsumedTitleReference()`
+        // handles, so only the type word is derived here.
+        if ($tag === 'aside' && in_array('admonition', $classes, true)) {
+            foreach ($classes as $class) {
+                $key = 'admonition' . ucfirst($class);
+                if (isset($labels[$key])) {
+                    // No role: `<aside>` already says what it is, so the core
+                    // renderer writes the name alone.
+                    return ['role' => [], 'aria-label' => [$labels[$key]]];
+                }
+            }
+        }
+
+        // PART 9 §16: the endnotes section.
+        if ($tag === 'section' && $node->getAttribute('role') === 'doc-endnotes') {
+            return ['role' => ['doc-endnotes'], 'aria-label' => [$labels['endnotes']]];
+        }
+
+        // Extensions §13: a tab set and a code group are named as a whole.
+        if (in_array('tabs', $classes, true)) {
+            return ['role' => self::DERIVED_GROUP_ROLES, 'aria-label' => [$labels['tabsGroup']]];
+        }
+        if (in_array('code-group', $classes, true)) {
+            return ['role' => self::DERIVED_GROUP_ROLES, 'aria-label' => [$labels['codeGroup']]];
+        }
+
+        // Extensions §13.2: a css-mode panel is named by its own tab, which is
+        // the `<label>` that reveals it - the nearest preceding sibling one.
+        if (in_array('tabs-panel', $classes, true) || in_array('code-group-panel', $classes, true)) {
+            for ($prev = $node->previousSibling; $prev !== null; $prev = $prev->previousSibling) {
+                if ($prev instanceof DOMElement && strtolower($prev->tagName) === 'label') {
+                    return ['role' => self::DERIVED_PANEL_ROLES, 'aria-label' => [trim($prev->textContent)]];
+                }
+            }
+
+            // A panel cut from its controls derives no NAME - guessing one
+            // would drop a label nothing writes back - but it is still a panel,
+            // and the role is written from the shape rather than from the tab.
+            return ['role' => self::DERIVED_PANEL_ROLES, 'aria-label' => []];
+        }
+
+        // markup-carve/carve#1469: an index back-link is named by the label plus
+        // the term it returns to, plus the ordinal when the term has several.
+        // The term is the item's own display text and the ordinal is in the
+        // href, so the whole name is reconstructible from the element.
+        if ($tag === 'a' && in_array('index-backref', $classes, true)) {
+            $parent = $node->parentNode;
+            if (!$parent instanceof DOMElement || strtolower($parent->tagName) !== 'li') {
+                return self::DERIVES_NOTHING;
+            }
+            $term = '';
+            foreach ($parent->childNodes as $child) {
+                if ($child instanceof DOMElement) {
+                    break;
+                }
+                $term .= $child->textContent;
+            }
+            $term = trim($term);
+            if ($term === '') {
+                return self::DERIVES_NOTHING;
+            }
+            $lead = $labels['indexBackref'];
+            $total = 0;
+            foreach ($parent->childNodes as $child) {
+                if (
+                    $child instanceof DOMElement
+                    && strtolower($child->tagName) === 'a'
+                    && in_array('index-backref', $this->getElementClassList($child), true)
+                ) {
+                    $total++;
+                }
+            }
+            if ($total === 1) {
+                return ['role' => [], 'aria-label' => [$lead . ' ' . $term]];
+            }
+            if (preg_match('/-(\d+)$/', $node->getAttribute('href'), $m) !== 1) {
+                return self::DERIVES_NOTHING;
+            }
+
+            return ['role' => [], 'aria-label' => [$lead . ' ' . $term . ' ' . $m[1]]];
+        }
+
+        if (
+            ($tag === 'pre' || $tag === 'div')
+            && $classes !== []
+            && strtolower($node->getAttribute('role')) === 'img'
+        ) {
+            return ['role' => ['img'], 'aria-label' => [$classes[0]]];
+        }
+
+        return self::DERIVES_NOTHING;
+    }
+
+    /**
+     * Does this attribute point at the admonition title this import consumes?
+     */
+    protected function isConsumedTitleReference(DOMElement $node, string $name, string $value): bool
+    {
+        if (strtolower($name) !== 'aria-labelledby') {
+            return false;
+        }
+        foreach ($node->childNodes as $child) {
+            if (!$child instanceof DOMElement) {
+                continue;
+            }
+            if (strtolower($child->tagName) !== 'p' || !$this->hasClass($child, 'admonition-title')) {
+                continue;
+            }
+            $id = $child->getAttribute('id');
+
+            return $id !== '' && $id === $value;
+        }
+
+        return false;
     }
 
     protected function extractAdmonitionTitle(DOMElement $node): ?string
@@ -2520,22 +3913,28 @@ class HtmlToCarve
      */
     protected function processAdmonitionContent(DOMElement $node): string
     {
-        $output = '';
-        foreach ($node->childNodes as $child) {
-            if ($child instanceof DOMElement) {
-                $tag = strtolower($child->tagName);
-                // Skip the title element (p.admonition-title or summary)
-                if ($tag === 'p' && $this->hasClass($child, 'admonition-title')) {
-                    continue;
-                }
-                if ($tag === 'summary') {
-                    continue;
-                }
-            }
-            $output .= $this->processNode($child);
-        }
+        return $this->processBlock($node, fn (DOMNode $child): bool => $this->isDegradedContainerTitle($child));
+    }
 
-        return trim($output);
+    /**
+     * Is this child the container's own TITLE, degraded to markup by the
+     * renderer rather than written as body content?
+     *
+     * ONE SPELLING, because two readers ask it: the content walk skips it, and
+     * {@see self::liftContainerLabel()} scans past it. A quoted title and a
+     * grouping label are written on the same opener - `::: note "T" [g]` - so
+     * the title's own degraded paragraph sits ahead of the label's, and a lift
+     * that stopped at the first element it did not recognize refused every
+     * container carrying both.
+     */
+    protected function isDegradedContainerTitle(DOMNode $child): bool
+    {
+        if (!$child instanceof DOMElement) {
+            return false;
+        }
+        $tag = strtolower($child->tagName);
+
+        return ($tag === 'p' && $this->hasClass($child, 'admonition-title')) || $tag === 'summary';
     }
 
     /**
@@ -2565,8 +3964,8 @@ class HtmlToCarve
 
         $summary->parentNode?->removeChild($summary);
         $attrs = $this->formatBlockAttributes($node);
-        $content = trim($this->processBlock($node));
-        $fence = $this->colonFenceFor($content);
+        $content = $this->insideColonFence(fn (): string => trim($this->processBlock($node)));
+        $fence = $this->colonFenceFor();
         $output = $attrs . $fence . ' details "' . $title . '"' . "\n";
         if ($content !== '') {
             $output .= $content . "\n";
@@ -2619,25 +4018,49 @@ class HtmlToCarve
         return $title;
     }
 
+    /**
+     * Is this one of the SECTIONING wrappers?
+     */
+    protected function isSectioningWrapper(string $tagName): bool
+    {
+        return in_array($tagName, ['article', 'main', 'header', 'footer', 'nav', 'aside'], true);
+    }
+
     protected function processGenericBlockContainer(DOMElement $node): string
     {
+        $tagName = strtolower($node->tagName);
+
         // `<details>` always builds a colon fence, which a cell cannot hold.
         // Every other tag here already degrades to its content once the cell
         // context has emptied its attributes; this makes the one exception
         // behave like the rest (carve-php#1164).
         if ($this->tableCellDepth > 0) {
-            return $this->degradeToContent($node);
+            return $this->unwrapBlockContainer($node, $tagName);
         }
 
-        $tagName = strtolower($node->tagName);
+        // THE UNMAPPED NAMES ARE KEPT BYTE FOR BYTE IN `roundtrip`
+        // (`markup-carve/carve-php#1713`). `<form>` and its neighbours map to
+        // nothing, and a `::: form` fence is not a `<form>` - it renders as a
+        // div, so the element was gone and the mode's contract with it.
+        if ($tagName !== 'details' && !$this->isSectioningWrapper($tagName)) {
+            $preserved = $this->preservedAsRawHtml($node);
+            if ($preserved !== null) {
+                return $preserved;
+            }
+        }
+
+        // ONLY `<details>` REACHES THE FENCE, and that is the whole of the
+        // change here. `::: details` is a real construct the extension renders
+        // back as a `<details>`; every other name this handler sees renders as
+        // a `<div>` wearing the name, so the fence was never a spelling for it -
+        // see {@see self::isSectioningWrapper()}.
+        if ($tagName !== 'details') {
+            return $this->unwrapBlockContainer($node, $tagName);
+        }
+
         $attrs = $this->formatBlockAttributes($node);
-
-        if ($tagName !== 'details' && $attrs === '') {
-            return $this->degradeToContent($node);
-        }
-
-        $content = trim($this->processBlock($node));
-        $fence = $this->colonFenceFor($content);
+        $content = $this->insideColonFence(fn (): string => trim($this->processBlock($node)));
+        $fence = $this->colonFenceFor();
         $output = $attrs . $fence . ' ' . $tagName . "\n";
         if ($content !== '') {
             $output .= $content . "\n";
@@ -2647,15 +4070,40 @@ class HtmlToCarve
     }
 
     /**
+     * A block container's content, with the container itself declared gone.
+     *
+     * The unwrapping is what this handler always did for a wrapper carrying no
+     * attributes; what it did not do was SAY so, for that case or for the
+     * attributed one it used to write a fence for. Both engines report the row
+     * (carve-php#1721), and this file reports the equivalent unwrap for every
+     * element it has no mapping for - these were the exception.
+     *
+     * The wrapper's own attributes need no row of their own here: they are gone
+     * from the output, so {@see self::inspectImportAttributes()} already asks
+     * the document and finds them missing.
+     *
+     * @param \DOMElement $node
+     * @param string $tagName
+     */
+    protected function unwrapBlockContainer(DOMElement $node, string $tagName): string
+    {
+        if ($tagName !== 'details') {
+            $this->unwrappedBlockContainers[$this->conversionNodePath($node)] = true;
+        }
+
+        return $this->degradeToContent($node);
+    }
+
+    /**
      * Process line block div (with class "line-block") for round-trip
      */
     protected function processLineBlock(DOMElement $node): string
     {
         // Build attributes (excluding 'line-block' class)
         $parts = [];
-        $id = $node->getAttribute('id');
-        if ($id !== '') {
-            $parts[] = '#' . $id;
+        $idPart = $this->idAttributePart($node);
+        if ($idPart !== null) {
+            $parts[] = $idPart;
         }
 
         // Get remaining classes (exclude 'line-block')
@@ -2675,21 +4123,33 @@ class HtmlToCarve
                 continue;
             }
             $value = $attr->value;
+            if (
+                $this->isConsumedTitleReference($node, $name, $value)
+                || $this->isDerivedAccessibleName($node, $name, $value)
+            ) {
+                continue;
+            }
             $parts[] = $value === '' ? $name : $name . '=' . $this->quoteAttributeValue($value);
         }
 
         // Extract lines from the content - handle <br> as line separators
-        $lines = $this->extractLineBlockLines($node);
+        $lines = $this->insideColonFence(fn (): string => implode("\n", $this->extractLineBlockLines($node)));
+        $lines = $lines === '' ? [] : explode("\n", $lines);
 
-        // Choose a fence longer than any colon-only content line, so a verse
-        // line that is itself `:::` (or longer) cannot be read as the closer.
-        $fenceLength = 3;
-        foreach ($lines as $line) {
-            if (preg_match('/^(:{3,})\s*$/', $line, $m) === 1) {
-                $fenceLength = max($fenceLength, strlen($m[1]) + 1);
+        // A CLOSER-SHAPED VERSE LINE IS ESCAPED, NOT WIDENED AROUND. The fence
+        // width is the container's own (`carve fmt`'s inward-widening form, see
+        // {@see colonFenceFor()}), so it cannot also carry the answer to "does
+        // a verse line read as this block's closer" - and the formatter answers
+        // that one with a backslash, which is the spelling that survives at any
+        // width. Widening instead made the whole block one column wider for a
+        // reason that is not about nesting, and left the source outside
+        // `carve fmt`'s image either way (markup-carve/carve-php#1583).
+        $fence = $this->colonFenceFor();
+        foreach ($lines as $index => $line) {
+            if (preg_match('/^:{3,}\s*$/', $line) === 1) {
+                $lines[$index] = '\\' . $line;
             }
         }
-        $fence = str_repeat(':', $fenceLength);
 
         // STRICT (djot): the `:::` fence takes no inline attributes, so any
         // extra id/classes go on a PRECEDING block-attribute line.
@@ -2837,7 +4297,157 @@ class HtmlToCarve
 
         $attrs = $this->formatBlockAttributes($node);
 
+        /*
+         * CARVE SOURCE CANNOT SPELL A PARAGRAPH HOLDING ONLY AN IMAGE, so this
+         * line writes a BLOCK image and the author's `<p>` leaves the document
+         * (carve-php#1667). `resources/examples/edge-cases.md` rules the shape -
+         * "a paragraph whose whole content is one image is still the standalone
+         * image shape, not a wrapped one" - so there is no other output to
+         * write, and `docs/html-import.md` says what is owed instead: the exit
+         * that writes source reports `structure-unspellable`.
+         *
+         * RECORDED HERE, WHERE THE WRITER IS. The inspection walk cannot ask a
+         * DOM-shaped predicate for this and get the same answer: what a `<p>`
+         * HOLDS and what it WRITES are different questions. This one is the
+         * writer's.
+         */
+        $image = $this->loneImportImage($node, $content);
+        if ($image !== null && $this->importParagraphIsWrittenAsABlock($node)) {
+            $this->loneImageParagraphs[$this->conversionNodePath($node)] = [
+                'attributed' => $attrs !== '',
+                'overwritten' => $this->overwrittenImportImageAttributes($node, $image),
+            ];
+        }
+
         return $attrs . $content . "\n\n";
+    }
+
+    /**
+     * The one `<img>` a paragraph WRITES, when it writes nothing else.
+     */
+    protected function loneImportImage(DOMElement $node, string $written): ?DOMElement
+    {
+        $image = $this->soleImportImageDescendant($node);
+        if ($image === null) {
+            return null;
+        }
+
+        return $this->importImageSpelling($image) === $written ? $image : null;
+    }
+
+    /**
+     * The slots that hold INLINE content, so a `<p>` inside one is dissolved
+     * into its run rather than written as a paragraph.
+     *
+     * NOT A LIST OF THE CONTAINERS THAT KEEP A PARAGRAPH - that list is the one
+     * that goes stale silently, because a container added later would be missed
+     * and the miss reads as "the paragraph was dissolved", dropping a row that
+     * was owed. This is the complement: the slots Carve gives no paragraph at
+     * all, whatever the HTML puts in them. A pipe cell is one line of inline
+     * content, a caption line and a definition TERM are inline runs, and a
+     * details opener is a quoted title - so none of them loses a paragraph,
+     * because none of them ever had one to lose.
+     *
+     * Measured, each one: `<td>`, `<th>`, `<caption>`, `<figcaption>`, `<dt>`
+     * and `<summary>` all write `<p><img></p>` as inline content. `<dd>` does
+     * NOT - it writes a block, so it is not here.
+     *
+     * @var array<int, string>
+     */
+    protected const IMPORT_INLINE_ONLY_SLOTS = ['caption', 'dt', 'figcaption', 'summary', 'td', 'th'];
+
+    /**
+     * Is this paragraph written as a block, rather than dissolved into a run?
+     *
+     * ANY ancestor decides, not the nearest: a `<td><div><p><img></p></div></td>`
+     * still writes one line of inline content, so stopping at the `<div>` would
+     * declare a loss the cell never took.
+     */
+    protected function importParagraphIsWrittenAsABlock(DOMElement $node): bool
+    {
+        for ($current = $node->parentNode; $current instanceof DOMElement; $current = $current->parentNode) {
+            if (in_array(strtolower($current->tagName), self::IMPORT_INLINE_ONLY_SLOTS, true)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * The paragraph attribute names the image's own attribute block overwrites.
+     *
+     * The paragraph's attributes are written as a block ABOVE the image and the
+     * image's own `{...}` after it, and BOTH are read onto one node - so a name
+     * the image also sets is the one that survives. `<p id="p"><img id="i">`
+     * writes `{#p}` above `![a](a){#i}` and reads back with `id="i"` alone, so a
+     * message claiming the paragraph's attributes were written on the image
+     * would leave that loss undeclared, which is the same defect one level down.
+     *
+     * CLASSES ARE NOT IN THIS SET: the class slot merges rather than replacing,
+     * so `{.p}` and `{.i}` both reach the rendered element and nothing is lost.
+     * An image's `src`, `alt` and `title` are not either - they go into the
+     * destination, the label and the destination's title slot, none of which is
+     * the attribute block, so they never collide with a paragraph's.
+     *
+     * @return list<string>
+     */
+    protected function overwrittenImportImageAttributes(DOMElement $paragraph, DOMElement $image): array
+    {
+        $imageNames = $this->writtenImportAttributeNames($image, ['src', 'alt', 'title', 'data-djot-ref']);
+        if ($imageNames === []) {
+            return [];
+        }
+
+        $lost = [];
+        foreach ($this->writtenImportAttributeNames($paragraph) as $name) {
+            if (in_array($name, $imageNames, true)) {
+                $lost[] = $name;
+            }
+        }
+        sort($lost);
+
+        return $lost;
+    }
+
+    /**
+     * The attribute NAMES an element writes into a Carve attribute block.
+     *
+     * The same policy {@see self::getElementAttributes()} writes by, asked for
+     * the names alone: `class` is left out because the slot merges, and a name
+     * the writer strips or derives never reaches the block to collide with
+     * anything.
+     *
+     * @param \DOMElement $node
+     * @param array<int, string> $skipAttrs
+     *
+     * @return list<string>
+     */
+    protected function writtenImportAttributeNames(DOMElement $node, array $skipAttrs = []): array
+    {
+        $names = [];
+        if ($node->hasAttribute('id')) {
+            // PRESENT, not non-empty, for the reason
+            // {@see self::idAttributePart()} gives: an explicit `id=""` is
+            // written, so the names policy has to say so too.
+            $names[] = 'id';
+        }
+        /** @var \DOMAttr $attr */
+        foreach ($node->attributes as $attr) {
+            $name = $attr->name;
+            if ($name === 'id' || $name === 'class') {
+                continue;
+            }
+            if (in_array($name, $skipAttrs, true) || $this->isStrippedImportAttribute($name)) {
+                continue;
+            }
+            if ($this->isDerivedAccessibleName($node, $name, $attr->value)) {
+                continue;
+            }
+            $names[] = $name;
+        }
+
+        return $names;
     }
 
     protected function processHeading(DOMElement $node): string
@@ -2854,39 +4464,270 @@ class HtmlToCarve
             return $prefix . $content . "\n\n";
         }
 
-        // Skip ID attribute unless it was explicitly set (marked by data-djot-explicit-id)
-        // Auto-generated IDs should not be preserved in round-trip
         $skipAttrs = ['data-djot-source-level', 'data-djot-explicit-id', 'data-djot-attrs-handled'];
-        if (!$node->hasAttribute('data-djot-explicit-id')) {
+        if ($this->headingIdWasGenerated($node)) {
+            // The renderer derives it again from the same text, so dropping it
+            // is a no-op on the render and carrying it would spell an authored
+            // slot the source never had.
             $skipAttrs[] = 'id';
         }
-        $attrs = $this->formatBlockAttributes($node, $skipAttrs);
+        // THE SLOT ORDER IS THE ELEMENT'S, which is only observable on a
+        // heading: this is the one construct whose writer can be handed an id
+        // and a class in either order and has to write them back in it.
+        $attrs = $this->formatBlockAttributes($node, $skipAttrs, true);
 
         return $attrs . $prefix . $content . "\n\n";
     }
 
     /**
-     * Choose bare vs forced-brace delimiters for the highlight mark (`=`).
-     * A bare delimiter parses only at a word boundary, so emit the bare form
-     * (`=x=`) when the element is whitespace-bounded on both sides (or at the
-     * start/end of its container) and the forced form (`{=x=}`) otherwise, so
-     * an intraword mark still round-trips. Superscript/subscript do not use
-     * this helper: they have no bare form and are always braced.
+     * Whether this heading's `id` is one THIS ENGINE generated, so re-emitting
+     * it would change the render.
+     */
+    protected function headingIdWasGenerated(DOMElement $node): bool
+    {
+        if ($this->importMode !== 'roundtrip' || !$node->hasAttribute('id')) {
+            return false;
+        }
+        if ($node->hasAttribute('data-djot-explicit-id')) {
+            return false;
+        }
+
+        return $this->idInGeneratedPosition($node)
+            && $this->isGeneratedHeadingId($node->getAttribute('id'), trim($node->textContent));
+    }
+
+    /**
+     * Whether `id` sits where `HtmlRenderer` writes a GENERATED one: after
+     * every authored attribute.
+     *
+     * `data-source-line` is the one thing allowed to follow it. That is a
+     * render annotation rather than an authored attribute, and the renderer
+     * emits it last on purpose - `HtmlRenderer::RENDER_ANNOTATIONS` and the
+     * rule beside it, "A RENDER ANNOTATION IS EMITTED LAST - after the
+     * GENERATED attribute, not merely after the authored ones".
+     */
+    protected function idInGeneratedPosition(DOMElement $node): bool
+    {
+        $names = [];
+        /** @var \DOMAttr $attr */
+        foreach ($node->attributes as $attr) {
+            $names[] = $attr->name;
+        }
+        while ($names !== [] && end($names) === 'data-source-line') {
+            array_pop($names);
+        }
+
+        return $names !== [] && end($names) === 'id';
+    }
+
+    /**
+     * Whether `id` is a value this engine's renderer would derive for a heading
+     * whose plain text is `text`.
+     *
+     * THE DEFAULT SLUG ONLY, which is the accepted limit the importer already
+     * states for every other derived attribute: it cannot know which heading-id
+     * options the render used, so a value no default equals is
+     * indistinguishable from an authored one and KEEPING it is the safe side.
+     *
+     * The `-N` tail is `HeadingIdTracker::dedupe()`'s own shape, and it starts
+     * at 2 because the first occurrence takes the bare base. So `-1` is never a
+     * counter this engine wrote, and neither is a leading-zero run nor a tail
+     * holding anything but digits.
+     */
+    protected function isGeneratedHeadingId(string $id, string $text): bool
+    {
+        $base = (new HeadingIdTracker())->normalizeId($text);
+        if ($id === $base) {
+            return true;
+        }
+        if (!str_starts_with($id, $base . '-')) {
+            return false;
+        }
+
+        $count = substr($id, strlen($base) + 1);
+
+        return $count !== ''
+            && $count !== '1'
+            && !str_starts_with($count, '0')
+            && preg_match('/^[0-9]+$/', $count) === 1;
+    }
+
+    /**
+     * The inline elements that convert to a construct of their own rather than
+     * to a text run, so a neighbour of one has no character next to the
+     * delimiter. Each closes with its own punctuation - `/`, `)`, `}`, `"` -
+     * which is never a word character, so a bare delimiter opens beside it.
+     *
+     * `code` is deliberately absent: it converts to a verbatim span, whose
+     * CONTENT is what the writer measures the boundary from, so it is handled
+     * on its own below.
+     *
+     * @var array<int, string>
+     */
+    protected const BOUNDARY_OPAQUE_TAGS = [
+        'a', 'abbr', 'b', 'br', 'cite', 'del', 'dfn', 'em', 'i', 'img',
+        'ins', 'kbd', 'mark', 'math', 'q', 's', 'samp', 'strike', 'strong',
+        'sub', 'sup', 'time', 'u', 'var',
+    ];
+
+    /**
+     * The structural elements `$blockElements` leaves out. A sibling of any of
+     * these ENDS the inline run rather than continuing it, so the delimiter
+     * sits at a block boundary and has no neighbour at all - which is not the
+     * same answer as descending into the block for its last word.
+     *
+     * @var array<int, string>
+     */
+    protected const BOUNDARY_BLOCK_TAGS = [
+        'body', 'caption', 'dd', 'dt', 'figcaption', 'html', 'summary',
+        'tbody', 'td', 'tfoot', 'th', 'thead', 'tr',
+    ];
+
+    /**
+     * Convert one of the five single-character inline kinds, bare or braced.
+     *
+     * A bare delimiter opens and closes only away from a word character, which
+     * is the whole reason the braced form exists: `Sy*rup*-free` renders the
+     * two asterisks as prose and throws the emphasis away, while
+     * `Sy{*rup*}-free` is the same document the HTML was. So the intraword case
+     * takes `{*x*}` and every other case keeps the canonical bare `*x*`.
+     */
+    protected function processBareInlineFormatting(DOMElement $node, string $ch): string
+    {
+        $content = trim($this->processChildren($node));
+        if ($content === '') {
+            return '';
+        }
+
+        [$open, $close] = $this->boundaryDelimiters($node, $ch, $content);
+
+        return $open . $content . $close . $this->formatInlineAttributes($node);
+    }
+
+    /**
+     * Choose bare vs forced-brace delimiters for a single-character inline kind.
+     *
+     * The test is the canonical writer's, `CarveRenderer::renderEmphasis`: a
+     * word character on either side, or content that itself starts or ends with
+     * the delimiter, forces the braces. Anything else keeps the bare form. That
+     * is what makes the importer's output a fixed point of `carve fmt` - the
+     * two would otherwise disagree about which spelling this span wants, and
+     * formatting an imported document would rewrite it.
      *
      * @return array{0: string, 1: string}
      */
-    protected function boundaryDelimiters(DOMElement $node, string $ch): array
+    protected function boundaryDelimiters(DOMElement $node, string $ch, string $content = ''): array
     {
-        $prev = $node->previousSibling;
-        $next = $node->nextSibling;
-        $prevOk = $prev === null
-            || ($prev instanceof DOMText
-                && ($prev->textContent === '' || ctype_space(substr($prev->textContent, -1))));
-        $nextOk = $next === null
-            || ($next instanceof DOMText
-                && ($next->textContent === '' || ctype_space($next->textContent[0])));
+        $needsForced = $this->isWordCharacter($this->boundaryCharacter($node->previousSibling, true))
+            || $this->isWordCharacter($this->boundaryCharacter($node->nextSibling, false))
+            || str_starts_with($content, $ch)
+            || str_ends_with($content, $ch);
 
-        return ($prevOk && $nextOk) ? [$ch, $ch] : ['{' . $ch, $ch . '}'];
+        return $needsForced ? ['{' . $ch, $ch . '}'] : [$ch, $ch];
+    }
+
+    /**
+     * The character a sibling puts next to the delimiter, or '' when it puts
+     * none there.
+     *
+     * Mirrors `CarveRenderer::inlineBoundaryText`, which answers the same
+     * question one layer down: only a text run and a verbatim span contribute a
+     * character, and every other construct contributes its own closing
+     * punctuation, which never blocks a bare delimiter. An element that is not
+     * a construct here - an attribute-less `<span>`, a wrapper the walk does
+     * not know - flattens to its children, so the search descends into it.
+     */
+    protected function boundaryCharacter(?DOMNode $sibling, bool $trailing): string
+    {
+        // How many flattening wrappers the walk has stepped INTO, so it can
+        // step back out of exactly those and no further. Leaving the inline run
+        // is a different answer from finding nothing inside a wrapper.
+        $depth = 0;
+        while ($sibling !== null) {
+            $descend = null;
+            if ($sibling instanceof DOMText) {
+                if ($sibling->textContent !== '') {
+                    return $this->edgeCharacter($sibling->textContent, $trailing);
+                }
+            } elseif ($sibling instanceof DOMComment) {
+                if (
+                    !$this->commentStandsAmongBlocks($sibling)
+                    && !$this->commentHasNoInlineSpelling($sibling->textContent)
+                ) {
+                    return '';
+                }
+            } elseif ($sibling instanceof DOMElement) {
+                $tag = strtolower($sibling->tagName);
+                if (
+                    in_array($tag, $this->blockElements, true)
+                    || in_array($tag, static::BOUNDARY_BLOCK_TAGS, true)
+                ) {
+                    return '';
+                }
+                if ($tag === 'code' && !$this->inPre) {
+                    // A verbatim span is a node even when it holds nothing, and
+                    // its CONTENT is what the writer measures - so an empty one
+                    // contributes '' and ENDS the search rather than being
+                    // stepped over.
+                    return $this->edgeCharacter($sibling->textContent, $trailing);
+                }
+                if (in_array($tag, static::BOUNDARY_OPAQUE_TAGS, true)) {
+                    // An element with nothing in it renders nothing, so it is
+                    // not in the tree the writer measures and the search keeps
+                    // going. A link, a break and an image are nodes whatever
+                    // they contain.
+                    if ($sibling->textContent !== '' || in_array($tag, ['a', 'br', 'img'], true)) {
+                        return '';
+                    }
+                } elseif ($tag === 'span' && $sibling->attributes->length > 0) {
+                    return '';
+                } else {
+                    // Everything left flattens to its own children, so the
+                    // neighbour is whatever they end with.
+                    $descend = $trailing ? $sibling->lastChild : $sibling->firstChild;
+                }
+            }
+            if ($descend !== null) {
+                $sibling = $descend;
+                $depth++;
+
+                continue;
+            }
+            // Nothing here - a comment, an empty text node, an element that
+            // renders nothing, or a wrapper with no children. Step sideways,
+            // climbing back out of the wrappers this walk entered.
+            $step = $trailing ? $sibling->previousSibling : $sibling->nextSibling;
+            while ($step === null && $depth > 0) {
+                $sibling = $sibling->parentNode;
+                $depth--;
+                if ($sibling === null) {
+                    return '';
+                }
+                $step = $trailing ? $sibling->previousSibling : $sibling->nextSibling;
+            }
+            $sibling = $step;
+        }
+
+        return '';
+    }
+
+    protected function edgeCharacter(string $text, bool $trailing): string
+    {
+        if ($text === '') {
+            return '';
+        }
+
+        return $trailing ? substr($text, -1) : $text[0];
+    }
+
+    /**
+     * A byte from the middle of a multi-byte sequence is >= 0x80 and matches
+     * nothing here, which is the right answer: the rule is ASCII-only in every
+     * engine, so `é*b*é` opens.
+     */
+    protected function isWordCharacter(string $character): bool
+    {
+        return $character !== '' && preg_match('/[A-Za-z0-9_]/', $character) === 1;
     }
 
     protected function processInlineFormatting(DOMElement $node, string $open, string $close): string
@@ -2914,20 +4755,6 @@ class HtmlToCarve
         $backticks = StringUtil::findSafeCodeFence($content, 1);
         $attrs = $this->formatInlineAttributes($node);
 
-        // Pad the content away from the fence when it starts or ends with a
-        // backtick of its own.
-        //
-        // BOTH sides or neither. A reader strips one space from each end only
-        // when there is one at each end, so padding a single side left that
-        // space in the content: `<code>`start</code>` came back as
-        // `<code> `start</code>` and `<code>end `</code>` with a trailing space
-        // (markup-carve/carve-php#1224). carve-js and carve-rs both pad
-        // symmetrically.
-        //
-        // Added unconditionally once either side calls for it, because a space
-        // already in the content is CONTENT and the reader eats one from each
-        // end regardless. Skipping the pad on a side that already had a space
-        // therefore consumed the author's own space instead of a pad.
         if (strlen($backticks) > 1) {
             $needsStartSpace = str_starts_with($content, '`');
             $needsEndSpace = str_ends_with($content, '`');
@@ -2980,8 +4807,12 @@ class HtmlToCarve
         // holds in the direction the grammar names.
         $opener = $backticks . $language;
 
+        if (str_ends_with($content, "\n")) {
+            $content = substr($content, 0, -1);
+        }
+
         // Glued, not separated - see processBlockquote() for why.
-        return $attrs . $opener . "\n" . rtrim($content) . "\n" . $backticks . "\n\n";
+        return $attrs . $opener . "\n" . $content . "\n" . $backticks . "\n\n";
     }
 
     protected function extractRoundTripSource(DOMElement $node, string $tagName): ?string
@@ -3009,8 +4840,39 @@ class HtmlToCarve
 
     protected function processLink(DOMElement $node): string
     {
+        // The trusted verbatim escape hatch stays ahead of everything: it
+        // re-emits the element as it stands, `href=""` included, so it carries
+        // no destination back either.
         if ($this->linkRequiresRawHtmlFallback($node)) {
             return $this->processRawHtmlInlineElement($node);
+        }
+
+        // A DESTINATION CARVE CANNOT CARRY IS NOT A DESTINATION
+        // (`docs/html-import.md`). Carve spells a link's destination in one
+        // slot and has NO spelling for an empty one - `[t]()` is literal text -
+        // so writing the empty slot emitted four punctuation characters the
+        // HTML never held, into the middle of the prose. No link node is built:
+        // the element's CONTENT stands in its place, carried by a span where an
+        // attribute survives and bare where none does.
+        //
+        // AND THE DESTINATION IS NOT REBUILT, which is the normative half. This
+        // is what Carve's own renderer emits: PART 9 §25 blanks a dangerous
+        // destination and writes no provenance for it, keeping the visible
+        // text, so any route from a `title`, from the anchor's text or from a
+        // round-trip attribute back to a destination would reconstruct the
+        // exact value a security rule removed. The round trip owes the text.
+        //
+        // AHEAD OF THE ROUND-TRIP BRANCHES, so the clause holds with no
+        // exception to state. None of them can be reached with an empty
+        // destination from this engine's own output - `HeadingReferenceExtension`
+        // rewrites the placeholder to `href="#slug"` before it appends its
+        // attribute, and `InlineFootnotesExtension` and the renderer's footnote
+        // reference both write `href="#fnN"` before theirs - so nothing that
+        // round-trips loses its route here. What the order settles is
+        // hand-written input, where a `data-djot-*` attribute beside a blanked
+        // destination would otherwise rebuild a link the rule says is not one.
+        if ($this->importDestinationIsEmpty($node->getAttribute('href'))) {
+            return $this->unwrapDestinationLessElement($node, $this->processChildren($node), ['href']);
         }
 
         if ($node->hasAttribute('data-djot-heading-ref')) {
@@ -3047,7 +4909,7 @@ class HtmlToCarve
                 $cssClass = 'fn';
             }
 
-            return '[' . $content . ']{.' . $cssClass . '}';
+            return '[' . $this->escapeNoteReferenceLabel($content) . ']{.' . $cssClass . '}';
         }
 
         // The engine's own footnote reference outside round-trip mode:
@@ -3077,7 +4939,7 @@ class HtmlToCarve
             $text = $href;
         }
 
-        $text = $this->escapeLinkOrImageLabel($text);
+        $text = $this->escapeNoteReferenceLabel($this->escapeLinkOrImageLabel($text));
 
         // Check for @mention (round-trip support for MentionsExtension)
         if ($node->hasAttribute('data-username')) {
@@ -3169,6 +5031,25 @@ class HtmlToCarve
             return $this->processRawHtmlInlineElement($node);
         }
 
+        // The same rule as the link one layer up, and it is the SAME shape: an
+        // `<img>` whose `src` names no destination the source can carry builds
+        // no image node either. AN IMAGE'S CONTENT IS ITS ALTERNATIVE TEXT -
+        // that is what every target with no image shows for it, and what a
+        // browser shows for one it cannot load - so the alt text is what stands
+        // in its place.
+        if ($this->importDestinationIsEmpty($src)) {
+            // ESCAPED AS PROSE, not as an image label. The alt value has not
+            // been through `processNode`, so unlike the anchor's content above
+            // it arrives raw - and it is landing in a slot where every Carve
+            // opener is live. Emitted bare, `alt="a *bold* b"` came back as
+            // markup the HTML never held.
+            return $this->unwrapDestinationLessElement(
+                $node,
+                $this->escapeHtmlTextAsCarveProse($rawAlt),
+                ['src', 'alt'],
+            );
+        }
+
         $alt = $this->escapeLinkOrImageLabel($this->escapeLiteralBackslashes($rawAlt));
 
         // Check for reference image (round-trip support)
@@ -3222,6 +5103,59 @@ class HtmlToCarve
         }
 
         return '![' . $alt . '](' . $src . ')' . $attrs;
+    }
+
+    /**
+     * Does this URL attribute name no destination at all?
+     *
+     * EMPTY IS A PROPERTY OF THE STRING, read the way an HTML URL attribute is
+     * read: a value of zero length, or of zero length once leading and trailing
+     * ASCII whitespace is stripped, because that is what a URL parser strips
+     * before resolving one. A value that is merely unusual is not empty and is
+     * kept - the rule is over the DESTINATION, not over the reason it is
+     * missing.
+     *
+     * An ABSENT attribute is the same shape and reaches this the same way:
+     * `DOMElement::getAttribute()` answers `''` for one, and an `<a>` with no
+     * `href` names no destination just as an `<a href="">` does.
+     *
+     * The character list is the URL spec's ASCII whitespace rather than PHP's
+     * default `trim()` set, which omits the form feed and adds a NUL and a
+     * vertical tab that are not whitespace here.
+     *
+     * @param string $value
+     */
+    protected function importDestinationIsEmpty(string $value): bool
+    {
+        return trim($value, " \t\n\f\r") === '';
+    }
+
+    /**
+     * The Carve an element with no destination leaves behind: its content, in a
+     * span where an attribute survives and bare where none does.
+     *
+     * That is the attribute-less `<div>` boundary one layer down, and it is the
+     * same boundary because it is the same question - what is the element still
+     * needed to hold? Nothing here reads the destination slot: `$skipAttrs`
+     * carries it out, and the caller passes the content it wants stood in the
+     * element's place.
+     *
+     * The brackets are escaped ONLY in the span case, where an unescaped `]` in
+     * the content would end the label early. Bare, the content is ordinary
+     * prose and a backslash there would be a character the author never wrote.
+     *
+     * @param \DOMElement $node
+     * @param string $content
+     * @param array<string> $skipAttrs The destination slot, and anything the content already carries.
+     */
+    protected function unwrapDestinationLessElement(DOMElement $node, string $content, array $skipAttrs): string
+    {
+        $attrs = $this->formatInlineAttributes($node, $skipAttrs);
+        if ($attrs === '') {
+            return $content;
+        }
+
+        return '[' . $this->escapeLinkOrImageLabel($content) . ']' . $attrs;
     }
 
     protected function processHr(DOMNode $node): string
@@ -3287,7 +5221,12 @@ class HtmlToCarve
             return $this->processRawHtmlInlineElement($node);
         }
 
-        return '';
+        // A `<math>` with no TeX anywhere is not an equation this importer can
+        // build, and in `roundtrip` it is kept rather than dropped: its
+        // children are a token stream whose concatenation is meaningless, so
+        // the markup is the only thing left that means anything
+        // (`markup-carve/carve-php#1713`).
+        return $this->preservedAsRawHtml($node) ?? '';
     }
 
     /**
@@ -3349,12 +5288,111 @@ class HtmlToCarve
         return ['tier' => 3, 'content' => ''];
     }
 
+    /**
+     * The TeX a Carve-rendered math element carries, or null if it is not one.
+     *
+     * @param \DOMElement $node
+     * @param string $tag The element name this shape is spelled with.
+     *
+     * @return array{content: string, display: bool, classes: array<string>}|null
+     */
+    protected function mathDelimitedContent(DOMElement $node, string $tag): ?array
+    {
+        if (strtolower($node->tagName) !== $tag) {
+            return null;
+        }
+
+        $classes = $this->getElementClassList($node);
+        $mathAt = array_search('math', $classes, true);
+        if ($mathAt === false) {
+            return null;
+        }
+        unset($classes[$mathAt]);
+
+        $display = null;
+        foreach ($classes as $index => $class) {
+            if ($class === 'inline' || $class === 'display') {
+                $display = $class === 'display';
+                unset($classes[$index]);
+
+                break;
+            }
+        }
+        if ($display === null) {
+            return null;
+        }
+
+        foreach ($node->childNodes as $child) {
+            if ($child instanceof DOMElement) {
+                return null;
+            }
+        }
+
+        $text = trim($node->textContent);
+        $open = $display ? '\\[' : '\\(';
+        $close = $display ? '\\]' : '\\)';
+        if (!str_starts_with($text, $open) || !str_ends_with($text, $close)) {
+            return null;
+        }
+
+        $content = trim((string)preg_replace('/\s+/u', ' ', substr($text, strlen($open), -strlen($close))));
+        if ($content === '') {
+            return null;
+        }
+
+        return ['content' => $content, 'display' => $display, 'classes' => array_values($classes)];
+    }
+
+    /**
+     * The attribute block riding a reconstructed math node, in writer slot order.
+     *
+     * The two classes that SPELL the math are consumed by the spelling, exactly
+     * as `<abbr title>`'s title is consumed by `{abbr="…"}`. Everything the
+     * renderer merged in beside them - an authored id, authored classes,
+     * `data-*` - is the author's and comes back.
+     *
+     * @param \DOMElement $node
+     * @param array<string> $classes The classes left after the math pair.
+     */
+    protected function mathAttributeSuffix(DOMElement $node, array $classes): string
+    {
+        $parts = [];
+        $idPart = $this->idAttributePart($node);
+        if ($idPart !== null) {
+            $parts[] = $idPart;
+        }
+        foreach ($classes as $class) {
+            $parts[] = '.' . $class;
+        }
+        /** @var \DOMAttr $attr */
+        foreach ($node->attributes as $attr) {
+            $name = $attr->name;
+            if ($name === 'id' || $name === 'class' || $this->isStrippedImportAttribute($name)) {
+                continue;
+            }
+            $value = $attr->value;
+            $parts[] = $value === '' ? $name : $name . '=' . $this->quoteAttributeValue($value);
+        }
+
+        return $parts === [] ? '' : '{' . implode(' ', $parts) . '}';
+    }
+
+    /**
+     * Carve math is a PREFIX on a code span, and has no closing delimiter.
+     *
+     * The grammar spells it `math_inline = '$', code_span` and
+     * `math_display = "$$", code_span` (§18), so the code span's own closing
+     * backticks end the math. A trailing `$` after them is not part of the
+     * construct: it is the next character of the paragraph, and it came back as
+     * literal text sitting beside the equation - `$`x`$` rendered the math span
+     * and then a stray `$` (carve-php#1543).
+     */
     protected function renderMath(string $content, bool $isDisplay): string
     {
         $delimiter = $isDisplay ? '$$' : '$';
         $backticks = StringUtil::findSafeCodeFence($content, 1);
 
-        return $delimiter . $backticks . $content . $backticks . $delimiter;
+        return $delimiter . $backticks . $content . $backticks;
     }
 
     /**
@@ -3522,37 +5560,41 @@ class HtmlToCarve
 
     protected function processList(DOMElement $node): string
     {
+        $strayBlocks = $this->processStrayListChildren($node);
+
         $this->listDepth++;
+
+        // A NESTED list's stray blocks stay inside the item that holds the
+        // list. Rendered at the outer depth they came out at column zero, which
+        // reparses as a top-level block: it closed the parent item and split
+        // the sublist off into a list of its own. They belong at the same
+        // column the nested list's own markers reach.
+        if ($strayBlocks !== '' && $this->listDepth > 1) {
+            $strayBlocks = (string)preg_replace(
+                '/^(?=.)/m',
+                str_repeat('  ', $this->listDepth - 1),
+                $strayBlocks,
+            );
+        }
+        // Does a sibling list sit immediately before this one, close enough to
+        // merge with it? Read BEFORE anything is emitted, because the answer
+        // goes at the very front of what this list returns.
+        $needsListBoundary = $this->precedingSiblingListWouldMerge($node);
         $isOrdered = strtolower($node->tagName) === 'ol';
         // Recognize both the rendered form (class="task-list") and the TipTap
         // editor form (data-type="taskList").
-        $isTaskList = $node->getAttribute('class') === 'task-list'
-            || $node->getAttribute('data-type') === 'taskList';
+        $isTaskList = $this->isTaskList($node);
         $output = '';
         $counter = 1;
+        $attributeLine = '';
+        $hasAttributeLine = false;
 
         // Get start attribute for ordered lists
         if ($isOrdered && $node->hasAttribute('start')) {
             $counter = (int)$node->getAttribute('start');
         }
 
-        // Get marker from data attribute (for round-trip fidelity)
-        $marker = $node->getAttribute('data-marker');
-        if ($isOrdered) {
-            // Same rule the bullets follow below: two back-to-back <ol>s with
-            // the same numbering style would merge into one loose list on
-            // reparse (`1. a` / `1. b` is one list of two items), and Carve
-            // separates sibling lists by their DELIM - so the delimiter
-            // alternates `.`/`)` across adjacent ordered siblings
-            // (carve-php#1290).
-            $marker = $marker ?: $this->alternatingOrderedDelim($node);
-        } elseif ($marker === '' || $marker === '+') {
-            // No explicit marker (or a stray `+`, which is the continuation
-            // marker, not a Carve bullet): pick `-`/`*` by the parity of
-            // preceding adjacent sibling <ul>s so that two back-to-back bullet
-            // lists stay distinct in Carve instead of merging into one list.
-            $marker = $this->alternatingBulletMarker($node);
-        }
+        $marker = $isOrdered ? $this->resolveOrderedDelim($node) : $this->resolveBulletMarker($node);
 
         $olType = $isOrdered ? $this->orderedListNumberingStyle($node) : null;
 
@@ -3573,7 +5615,12 @@ class HtmlToCarve
                 $skipAttrs[] = 'data-type';
             }
             $listAttrs = $this->formatBlockAttributes($node, $skipAttrs);
-            $output .= $listAttrs . "\n";
+            // HELD BACK, not emitted. PART 9 §17 L7 decides from the BODY
+            // whether this list needs `{loose}` spelled, and the body is not
+            // written yet - so the attribute line is assembled after the items
+            // and spliced in at the end. See the L7 block below the loop.
+            $attributeLine = $listAttrs;
+            $hasAttributeLine = true;
         }
 
         // A LOOSE source list - an item holding an explicit <p> - stays loose:
@@ -3598,11 +5645,16 @@ class HtmlToCarve
         }
 
         $firstItem = true;
+        // COUNTED AS WRITTEN, not as present in the DOM. The loop below skips an
+        // inline-footnote item, so a DOM count would say two where the body
+        // holds one - and L7's whole question is what the BODY spells.
+        $itemsWritten = 0;
         foreach ($node->childNodes as $child) {
             if ($child instanceof DOMElement && strtolower($child->tagName) === 'li') {
                 if ($child->hasAttribute('data-djot-inline-footnote')) {
                     continue;
                 }
+                $itemsWritten++;
 
                 // The blank line between loose items, unless the previous
                 // item's own trailing content (a nested list, a multi-block
@@ -3624,24 +5676,72 @@ class HtmlToCarve
                         ? $child->getAttribute('data-checked') === 'true'
                         : ($checkboxInput?->hasAttribute('checked') ?? false);
                     $checkbox = $isChecked ? '[x] ' : '[ ] ';
+
+                    // THE POINT OF CONSUMPTION, which is the only place that
+                    // knows WHICH input became this marker (carve-php#1705).
+                    // Exactly one does: `getDirectCheckboxInput()` returns the
+                    // first, and a second checkbox in the same item is dropped
+                    // like any other - so recording only this one leaves the
+                    // second's loss reported, which is what the survival budget
+                    // exists to keep.
+                    //
+                    // A TIPTAP ITEM KEEPS ITS STATE IN `data-checked` and wraps
+                    // the input in an empty `<label>` that the content loop
+                    // skips whole. That input is consumed by the marker just the
+                    // same, so it is recorded here too. Reaching the right-hand
+                    // side at all means there was no direct checkbox, which
+                    // inside this branch means the item is a task list.
+                    $consumed = $checkboxInput ?? $this->labelWrappedCheckboxInput($child);
+                    if ($consumed !== null) {
+                        $this->consumedCheckboxInputs[$this->conversionNodePath($consumed)] = true;
+                    }
                 }
 
-                $prefix = $isOrdered
+                $liSkipAttrs = $isTaskList ? ['data-type', 'data-checked'] : [];
+                $liAttrs = $this->getElementAttributes($child, $liSkipAttrs);
+                $attrToken = $liAttrs !== '' ? '{' . $liAttrs . '}' : '';
+
+                $barePrefix = $isOrdered
                     ? $this->orderedListMarkerText($counter, $olType) . $marker . ' '
-                    : $marker . ' ' . $checkbox;
+                    : $marker . ' ';
+                $markerWidth = strlen($barePrefix);
+                $prefix = $isOrdered
+                    ? rtrim($barePrefix) . $attrToken . ' '
+                    : $marker . $attrToken . ' ' . $checkbox;
 
                 // Process list item content, separating nested lists from other content
                 $contentParts = [];
+                // Aligned with `$contentParts`: whether that part still OPENS a
+                // block when written at the item's content column with no blank
+                // line above it. Only such a part may be written tight - see
+                // `TIGHT_ITEM_BLOCK_OPENERS`.
+                $partOpensBlock = [];
                 $inlineBuffer = '';
                 $nestedContent = '';
+                // Whether the nested content BEGINS with the sublist itself. A
+                // stray non-`<li>` child is hoisted in FRONT of the list, so the
+                // nested run can start with a paragraph, which folds into the
+                // lead if nothing separates it.
+                $nestedOpensWithItsList = null;
 
                 foreach ($child->childNodes as $liChild) {
                     if ($liChild instanceof DOMElement) {
                         $childTag = strtolower($liChild->tagName);
                         if ($childTag === 'ul' || $childTag === 'ol') {
                             // Process nested list separately
-                            $nestedContent .= $this->processNode($liChild);
-                        } elseif ($childTag === 'input' && $liChild->getAttribute('type') === 'checkbox') {
+                            $nestedRendered = $this->processNode($liChild);
+                            // ANSWERED BY THE FIRST LIST THAT WRITES SOMETHING,
+                            // not by the first one present. An EMPTY `<ul>` ahead
+                            // of the real one contributes nothing to the run, so
+                            // letting it answer described a run it is not the
+                            // start of: `<li>a<ul></ul><ul><p>x</p><li>b</li></ul></li>`
+                            // would then abut the stray paragraph and fold `x`
+                            // into the lead.
+                            if ($nestedRendered !== '') {
+                                $nestedOpensWithItsList ??= !$this->listHoistsStrayBlocks($liChild);
+                            }
+                            $nestedContent .= $nestedRendered;
+                        } elseif ($childTag === 'input' && $this->isCheckboxInput($liChild)) {
                             // Skip checkbox inputs (handled via $checkbox prefix)
                             continue;
                         } elseif ($isTaskList && $childTag === 'label' && trim($liChild->textContent) === '') {
@@ -3652,9 +5752,13 @@ class HtmlToCarve
                             continue;
                         } elseif (in_array($childTag, $this->blockElements, true)) {
                             $this->flushListItemInlineBuffer($contentParts, $inlineBuffer);
+                            // A flushed inline run is plain text, so it opens
+                            // nothing at the content column.
+                            $partOpensBlock = array_pad($partOpensBlock, count($contentParts), false);
                             $content = trim($this->processNode($liChild));
                             if ($content !== '') {
                                 $contentParts[] = $content;
+                                $partOpensBlock[] = in_array($childTag, self::TIGHT_ITEM_BLOCK_OPENERS, true);
                             }
                         } else {
                             $inlineBuffer .= $this->processNode($liChild);
@@ -3665,13 +5769,9 @@ class HtmlToCarve
                 }
 
                 $this->flushListItemInlineBuffer($contentParts, $inlineBuffer);
+                $partOpensBlock = array_pad($partOpensBlock, count($contentParts), false);
 
-                // Add list item attributes on next line (indented). For TipTap
-                // task items only, drop the editor's data-type/data-checked
-                // markers; ordinary list items keep their attributes.
-                $liSkipAttrs = $isTaskList ? ['data-type', 'data-checked'] : [];
-                $liAttrs = $this->getElementAttributes($child, $liSkipAttrs);
-                $continuation = $indent . str_repeat(' ', strlen($prefix));
+                $continuation = $indent . str_repeat(' ', $markerWidth);
 
                 // An item whose ONLY content is a nested list puts that list
                 // on the marker line, and the nested block below skips its
@@ -3683,12 +5783,16 @@ class HtmlToCarve
                 $markerCarriesNested = $contentParts === [] && $nestedContent !== '';
 
                 if ($contentParts === [] && !$markerCarriesNested) {
-                    $output .= $indent . $prefix . "\n";
-                    if ($liAttrs !== '') {
-                        $output .= $continuation . '{' . $liAttrs . "}\n";
-                    }
+                    // An EMPTY item that carries attributes needs something
+                    // after the abutted brace pair: a marker line ending in
+                    // `-{#x}` is not a marker at all, and comes back as a
+                    // paragraph reading the braces as a tag span. `+` is the
+                    // continuation marker, which is how carve-js spells an
+                    // empty item here too, and it re-parses as `<li id="x">`.
+                    $output .= $indent . $prefix . ($liAttrs !== '' ? '+' : '') . "\n";
                 } elseif ($contentParts !== []) {
                     $firstPart = array_shift($contentParts);
+                    array_shift($partOpensBlock);
                     $firstPartLines = preg_split('/\R/', $firstPart) ?: [''];
                     $firstLine = array_shift($firstPartLines);
 
@@ -3700,9 +5804,6 @@ class HtmlToCarve
                     // content came back as a paragraph reading `-` with the
                     // container loose beside it (markup-carve/carve-php#1224).
                     $output .= $indent . $prefix . $firstLine . "\n";
-                    if ($liAttrs !== '') {
-                        $output .= $continuation . '{' . $liAttrs . "}\n";
-                    }
                     foreach ($firstPartLines as $line) {
                         // A blank line is kept as a blank line, not dropped: it
                         // separates the blocks inside the part, and removing it
@@ -3710,13 +5811,15 @@ class HtmlToCarve
                         $output .= trim($line) === '' ? "\n" : $continuation . $line . "\n";
                     }
 
-                    foreach ($contentParts as $part) {
-                        $output .= "\n" . $this->indentListItemPart($part, $continuation) . "\n";
+                    foreach ($contentParts as $partIndex => $part) {
+                        $tight = !$isLoose && ($partOpensBlock[$partIndex] ?? false);
+                        $output .= ($tight ? '' : "\n") . $this->indentListItemPart($part, $continuation) . "\n";
                     }
                 }
 
-                // Add nested list content with blank line before it (required by
-                // Djot). The recursive render indents nested content by a fixed
+                // Add nested list content, with a blank line before it only
+                // where the list is loose (see the separator note below). The
+                // recursive render indents nested content by a fixed
                 // two columns per depth; a nested list must instead reach the
                 // PARENT item's content column (content-column model, carve#295),
                 // which for an ordered marker (`1. ` -> 3, `10. ` -> 4) is wider
@@ -3725,7 +5828,7 @@ class HtmlToCarve
                 // task checkbox is content, not marker, so a task/bullet item's
                 // content column stays two.
                 if ($nestedContent !== '') {
-                    $markerWidth = $isOrdered ? strlen($prefix) : 2;
+                    // Attributes and the task checkbox add no marker width.
                     $surplus = $markerWidth - 2;
                     if ($surplus > 0) {
                         $pad = str_repeat(' ', $surplus);
@@ -3742,28 +5845,26 @@ class HtmlToCarve
                         // Attributes go ON the marker (`-{.x} - a`), not on a
                         // line below it: the line below is now the nested
                         // list's own second item, so an attribute line there
-                        // would attach to that item instead of this one.
-                        $marker = $liAttrs !== ''
-                            ? rtrim($prefix) . '{' . $liAttrs . '} '
-                            : $prefix;
-                        $output .= $indent . $marker . $firstNested . "\n";
-                        // Attributes widen the marker, and the content column
-                        // moves with it. Without this the following lines sit
-                        // at the UNattributed column and dedent out of the
-                        // item, splitting the nested list off into its own.
-                        $attrSurplus = strlen($marker) - $markerWidth;
-                        if ($attrSurplus > 0) {
-                            $attrPad = str_repeat(' ', $attrSurplus);
-                            $nestedLines = array_map(
-                                static fn (string $line): string => $line === '' ? '' : $attrPad . $line,
-                                $nestedLines,
-                            );
-                        }
+                        // would attach to that item instead of this one. The
+                        // prefix already carries them, ahead of any checkbox.
+                        $output .= $indent . $prefix . $firstNested . "\n";
                         foreach ($nestedLines as $line) {
                             $output .= $line === '' ? "\n" : $line . "\n";
                         }
                     } else {
-                        $output .= "\n" . $nestedContent;
+                        // A SUBLIST BELOW A LEAD IS THE SAME SEPARATOR, and it
+                        // takes the same vote. A nested list is structure rather
+                        // than a paragraph wrapper, so it never loosens on its
+                        // own - `<li>a<ul><li>b</li></ul></li>` is a tight item
+                        // with a tight child, and the blank line written here
+                        // unconditionally spelled a looseness neither list had.
+                        //
+                        // UNLESS A STRAY BLOCK STANDS IN FRONT OF IT. A non-`<li>`
+                        // child is hoisted above the list it was found in, so the
+                        // run starts with a paragraph rather than with a marker,
+                        // and a paragraph written tight folds into the lead.
+                        $tight = !$isLoose && ($nestedOpensWithItsList ?? false);
+                        $output .= ($tight ? '' : "\n") . $nestedContent;
                     }
                 }
 
@@ -3771,75 +5872,343 @@ class HtmlToCarve
             }
         }
 
-        $this->listDepth--;
-
-        // Add trailing newline for top-level lists
-        return $output . ($this->listDepth === 0 ? "\n" : '');
-    }
-
-    /**
-     * Pick `-` or `*` for a bullet list so a run of adjacent sibling <ul>s
-     * alternates markers. Two same-marker bullet lists separated only by a
-     * blank line merge into one list in Carve; alternating keeps them separate.
-     *
-     * The choice is the opposite of the immediately preceding adjacent <ul>'s
-     * actual marker (so an explicit data-marker="*" is respected), or `-` when
-     * there is no preceding adjacent bullet list.
-     *
-     * @param \DOMElement $node The <ul> element
-     *
-     * @return string `-` or `*`
-     */
-    protected function alternatingOrderedDelim(DOMElement $node): string
-    {
-        $prev = $node->previousElementSibling;
-        if ($prev instanceof DOMElement && strtolower($prev->tagName) === 'ol') {
-            return $this->resolveOrderedDelim($prev) === '.' ? ')' : '.';
+        // PART 9 §17 L7: SPELL THE LOOSENESS THE LAYOUT CANNOT SAY.
+        //
+        // A blank line between items is Carve's spelling of looseness, and this
+        // writer emits one between every pair - so a multi-item loose list
+        // already says it. A ONE-ITEM list has no "between items" for that
+        // blank line to stand in, and that is exactly the shape L7 exists for.
+        // A document with a single footnote imports as exactly one item, so it
+        // is the common case rather than a corner: the derived endnotes section
+        // was written tight and the `<p>` the imported tree recorded was lost on
+        // the way back in.
+        //
+        // The DECISION PROCEDURE is shared with `CarveRenderer`, which has
+        // spelled this since the key landed - write the body without the key,
+        // read it back, and emit the key exactly where the looseness did not
+        // survive. Asking it there rather than re-deriving it here is what keeps
+        // the two writers from answering differently.
+        if ($hasAttributeLine) {
+            $needsLoose = CarveRenderer::looseKeyIsNeededForBody($isLoose, $itemsWritten, $output);
+            if ($needsLoose) {
+                // `loose` goes FIRST in the slot order, which is where the
+                // canonical writer puts it, so a document that round-trips
+                // through both writers is stable.
+                $attributeLine = $attributeLine === ''
+                    ? "{loose}\n"
+                    : '{loose ' . mb_substr($attributeLine, 1, null, 'UTF-8');
+            }
+            // THE ATTRIBUTE LINE ENDS ITS OWN LINE, so adding one here wrote a
+            // BLANK line between the attribute and the list it attaches to
+            // (carve-php#1653). `formatBlockAttributes()` returns `"{...}\n"`
+            // and says so in its own docblock; seven of its callers use that
+            // directly and three added a second newline.
+            //
+            // The empty case keeps its newline, which is a DIFFERENT role: a
+            // top-level list with no attribute line opens with one, and the two
+            // roles were conflated in the single statement this replaces.
+            $output = ($attributeLine !== '' ? $attributeLine : "\n") . $output;
         }
 
-        return '.';
+        $this->listDepth--;
+
+        // THE HARD BOUNDARY GOES AHEAD OF EVERYTHING THIS LIST EMITS, so that
+        // three blank lines land between the previous list's last item and this
+        // list's first marker. Stray blocks are the exception: they are emitted
+        // ahead of the list and already stand between the two, so there is no
+        // merge left to prevent.
+        $boundary = $needsListBoundary && $strayBlocks === '' ? self::LIST_BOUNDARY . "\n" : '';
+
+        // Add trailing newline for top-level lists
+        return $boundary . $strayBlocks . $output . ($this->listDepth === 0 ? "\n" : '');
     }
 
     /**
-     * Resolve the delimiter an <ol> emits: its explicit data-marker when set,
-     * otherwise the alternating default.
+     * Render every child of a list that is not an `<li>`, as blocks that go
+     * ahead of the list.
+     *
+     * Delegating to the ordinary node walk settles the kinds that are not
+     * elements at all: the margin between pretty-printed items is blank text
+     * and produces nothing, a comment produces nothing, an ACTIVE element
+     * (`script`, `style`, `template`, `noscript`) is dropped by the walk with
+     * the `element-dropped` every other site gives it, and bare text directly
+     * inside the list comes back as the paragraph it needs.
+     *
+     * @param \DOMElement $node The `<ul>` or `<ol>` element.
+     *
+     * @return string Blocks, blank-line separated and blank-line terminated, or
+     *   the empty string when the list carries nothing but items.
+     */
+    protected function processStrayListChildren(DOMElement $node): string
+    {
+        $blocks = [];
+        foreach ($node->childNodes as $child) {
+            if ($child instanceof DOMElement && strtolower($child->tagName) === 'li') {
+                continue;
+            }
+            if ($child instanceof DOMComment) {
+                // A COMMENT BETWEEN TWO ITEMS IS KEPT NOW
+                // (`markup-carve/carve#1709`). A list holds items, so there is
+                // no Carve position BETWEEN two of them - and the comment takes
+                // the same answer every other stray child of a list takes here:
+                // emitted ahead of the list, with the move declared by
+                // inspectImportListChildren().
+                $blocks[] = $this->blockCommentSource($child->textContent);
+
+                continue;
+            }
+            $rendered = trim($this->processNode($child));
+            if ($rendered === '') {
+                continue;
+            }
+            $blocks[] = $rendered;
+        }
+
+        return $blocks === [] ? '' : implode("\n\n", $blocks) . "\n\n";
+    }
+
+    /**
+     * Might this list write anything ABOVE its own first marker?
+     *
+     * {@see self::processStrayListChildren()} hoists every non-`<li>` child out
+     * in front of the list, so the run this list renders to does not always
+     * begin with a marker line. A tight item may only abut a nested run that
+     * does begin with one (carve-php#1708).
+     *
+     * ASKED OF THE TREE, NOT OF A SECOND RENDER. Rendering the children again to
+     * find out whether they write anything is the exact answer the writer gives,
+     * and it is the wrong way to get it: `processNode()` carries state, and one
+     * of the things it carries APPENDS - a flattened caption pushes onto
+     * `$captionFlattenDiagnostics` every time it runs, so the report would grow
+     * a duplicate row and spend the diagnostic budget twice for a question that
+     * writes nothing.
+     *
+     * SO IT OVER-ANSWERS, deliberately, and only in the safe direction. An
+     * element that renders to nothing is still counted here, which costs a blank
+     * line this writer did not need - a source spelling, which is where the
+     * engine already was. The opposite error abuts a block that IS written and
+     * folds it into the lead, which costs the block. Whitespace between
+     * pretty-printed items is not content and a comment writes nothing, so
+     * neither counts.
+     *
+     * @param \DOMElement $node The nested `<ul>` or `<ol>`.
+     *
+     * @return bool Whether a stray block may be written above the list's markers.
+     */
+    protected function listHoistsStrayBlocks(DOMElement $node): bool
+    {
+        foreach ($node->childNodes as $child) {
+            if ($child instanceof DOMComment) {
+                continue;
+            }
+            if ($child instanceof DOMElement) {
+                if (strtolower($child->tagName) !== 'li') {
+                    return true;
+                }
+
+                continue;
+            }
+            if (trim($child->textContent) !== '') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Resolve the delimiter an `<ol>` emits: its explicit data-marker when set,
+     * otherwise `.`.
+     *
+     * @param \DOMElement $node The `<ol>` element.
+     *
+     * @return string The ordered delimiter, `.` unless the source named one.
      */
     protected function resolveOrderedDelim(DOMElement $node): string
     {
         $marker = $node->getAttribute('data-marker');
-        if ($marker !== '') {
-            return $marker;
-        }
 
-        return $this->alternatingOrderedDelim($node);
-    }
-
-    protected function alternatingBulletMarker(DOMElement $node): string
-    {
-        $prev = $node->previousElementSibling;
-        if ($prev instanceof DOMElement && strtolower($prev->tagName) === 'ul') {
-            return $this->resolveBulletMarker($prev) === '*' ? '-' : '*';
-        }
-
-        return '-';
+        return $marker !== '' ? $marker : '.';
     }
 
     /**
-     * Resolve the bullet marker a <ul> emits: its explicit data-marker when set
-     * (and not the `+` continuation marker), otherwise the alternating default.
+     * Resolve the bullet marker a `<ul>` emits: its explicit data-marker when
+     * set (and not the `+` continuation marker, which is not a Carve bullet),
+     * otherwise `-`.
      *
-     * @param \DOMElement $node The <ul> element
+     * @param \DOMElement $node The `<ul>` element.
      *
-     * @return string `-` or `*`
+     * @return string The bullet marker, `-` unless the source named one.
      */
     protected function resolveBulletMarker(DOMElement $node): string
     {
         $marker = $node->getAttribute('data-marker');
-        if ($marker !== '' && $marker !== '+') {
-            return $marker;
+
+        return $marker !== '' && $marker !== '+' ? $marker : '-';
+    }
+
+    /**
+     * The nearest preceding sibling that puts anything in the emitted source.
+     *
+     * A node that writes nothing does not separate what stands on either side
+     * of it, so it cannot be what the adjacency question is answered against
+     * (carve-php#1617). Returns null when the walk runs out of siblings, and
+     * null when it reaches content that IS written - the caller wants the
+     * element it can compare against, and content that is not an element ends
+     * the walk with the same answer as no sibling at all.
+     *
+     * @param \DOMNode $node The node to walk back from.
+     *
+     * @return \DOMNode|null The sibling that writes something, or null.
+     */
+    protected function precedingSiblingThatWritesSomething(DOMNode $node): ?DOMNode
+    {
+        for ($prev = $node->previousSibling; $prev !== null; $prev = $prev->previousSibling) {
+            if ($prev instanceof DOMComment) {
+                if (
+                    $this->commentStandsAmongBlocks($prev)
+                    && !$this->commentHasNoInlineSpelling($prev->textContent)
+                ) {
+                    return $prev;
+                }
+
+                continue;
+            }
+
+            if ($prev instanceof DOMElement) {
+                if ($this->writesNothing($prev)) {
+                    continue;
+                }
+
+                return $prev;
+            }
+
+            // A text node. Whitespace between two blocks is layout and writes
+            // nothing of its own; anything else is content that separates them.
+            if (trim($prev->textContent) === '') {
+                continue;
+            }
+
+            return $prev;
         }
 
-        return $this->alternatingBulletMarker($node);
+        return null;
+    }
+
+    /**
+     * Does this element put NOTHING in the emitted source?
+     *
+     * Deliberately conservative, and one-directional in its risk. Answering
+     * "writes nothing" for an element that writes something would insert a hard
+     * boundary where content already separates two lists, which is visible
+     * damage; answering "writes something" for an element that writes nothing
+     * only leaves carve-php#1617 unfixed for that shape. So the test asks for
+     * POSITIVE evidence that something reaches the output, and treats anything
+     * it does not recognize as evidence.
+     *
+     * @param \DOMElement $node The element to test.
+     *
+     * @return bool True when nothing this element holds reaches the output.
+     */
+    protected function writesNothing(DOMElement $node): bool
+    {
+        // A dropped-whole subtree never reaches the output, whatever it holds -
+        // a `<script>` is all text and writes none of it.
+        if (in_array(strtolower($node->tagName), self::ACTIVE_ELEMENTS, true)) {
+            return true;
+        }
+
+        if (trim($node->textContent) !== '') {
+            return false;
+        }
+
+        // No text anywhere below. Only an element that stands for itself can
+        // still write something from here.
+        foreach ($node->getElementsByTagName('*') as $descendant) {
+            if (in_array(strtolower($descendant->tagName), self::SELF_STANDING_ELEMENTS, true)) {
+                return false;
+            }
+        }
+
+        return !in_array(strtolower($node->tagName), self::SELF_STANDING_ELEMENTS, true);
+    }
+
+    /**
+     * The code fence this line opens or closes, behind whatever a container
+     * wrote to its left - or null when the line is not a fence delimiter.
+     *
+     * @param string $line The emitted line.
+     *
+     * @return string|null The fence delimiter run, or null when there is none.
+     */
+    protected function codeFenceDelimiter(string $line): ?string
+    {
+        $rest = $line;
+        // One marker per nesting level: ``- - ```` is a fence two items deep.
+        while (
+            preg_match(
+                '/^(?:[ \t]+|>[ \t]?|(?:[-*+]|\d{1,9}[.)]|[a-zA-Z][.)])[ \t]+|:[ \t]{1,2})/',
+                $rest,
+                $prefix,
+            ) === 1
+        ) {
+            $rest = substr($rest, strlen($prefix[0]));
+        }
+
+        return preg_match('/^(`{3,}|~{3,})/', $rest, $fence) === 1 ? $fence[1] : null;
+    }
+
+    /**
+     * Would this list MERGE with the sibling list written immediately before
+     * it, if the two were only parted by the usual blank line?
+     *
+     * @param \DOMElement $node The `<ul>` or `<ol>` element.
+     *
+     * @return bool True when the two lists need the hard boundary between them.
+     */
+    protected function precedingSiblingListWouldMerge(DOMElement $node): bool
+    {
+        $prev = $this->precedingSiblingThatWritesSomething($node);
+        if (!$prev instanceof DOMElement) {
+            return false;
+        }
+
+        $tag = strtolower($node->tagName);
+        if (strtolower($prev->tagName) !== $tag) {
+            return false;
+        }
+
+        if ($tag === 'ol') {
+            return $this->resolveOrderedDelim($prev) === $this->resolveOrderedDelim($node)
+                && $this->orderedListNumberingStyle($prev) === $this->orderedListNumberingStyle($node);
+        }
+
+        if ($tag !== 'ul') {
+            return false;
+        }
+
+        // A TASK LIST IS ITS OWN LIST TYPE. `- [ ] a` and `- b` parse as two
+        // lists however they are laid out, so the marker they share does not
+        // merge them and the boundary would be noise.
+        if ($this->isTaskList($prev) !== $this->isTaskList($node)) {
+            return false;
+        }
+
+        return $this->resolveBulletMarker($prev) === $this->resolveBulletMarker($node);
+    }
+
+    /**
+     * Is this `<ul>` a task list - the rendered `class="task-list"` form or the
+     * TipTap `data-type="taskList"` one?
+     *
+     * @param \DOMElement $node The `<ul>` element.
+     *
+     * @return bool True when the list's items carry checkboxes.
+     */
+    protected function isTaskList(DOMElement $node): bool
+    {
+        return $node->getAttribute('class') === 'task-list'
+            || $node->getAttribute('data-type') === 'taskList';
     }
 
     protected function processListItem(DOMElement $node): string
@@ -3873,6 +6242,42 @@ class HtmlToCarve
     }
 
     /**
+     * The checkbox a TipTap task item hides in the empty `<label>` beside it.
+     *
+     * TipTap keeps the state in `data-checked` on the `<li>` and wraps the input
+     * in a `<label>` that carries no text, which the content loop skips whole.
+     * The input inside it is therefore consumed by the marker exactly as a
+     * direct one is, and has the same claim to saying nothing about itself
+     * (carve-php#1705).
+     *
+     * The empty-label test matches the one the content loop applies, so the two
+     * cannot disagree about which label was skipped: a label carrying text is
+     * accessibility markup that falls through and is processed normally.
+     *
+     * @param \DOMElement $li The task item.
+     *
+     * @return \DOMElement|null The consumed input, or null when there is none.
+     */
+    protected function labelWrappedCheckboxInput(DOMElement $li): ?DOMElement
+    {
+        foreach ($li->childNodes as $child) {
+            if (
+                !$child instanceof DOMElement
+                || strtolower($child->tagName) !== 'label'
+                || trim($child->textContent) !== ''
+            ) {
+                continue;
+            }
+            $input = $this->getDirectCheckboxInput($child);
+            if ($input !== null) {
+                return $input;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Check if a list item contains a checkbox input
      */
     protected function getDirectCheckboxInput(DOMElement $li): ?DOMElement
@@ -3881,13 +6286,34 @@ class HtmlToCarve
             if (
                 $child instanceof DOMElement
                 && strtolower($child->tagName) === 'input'
-                && $child->getAttribute('type') === 'checkbox'
+                && $this->isCheckboxInput($child)
             ) {
                 return $child;
             }
         }
 
         return null;
+    }
+
+    /**
+     * `type` on an `<input>` is an ENUMERATED attribute, and HTML matches an
+     * enumerated keyword ASCII case-insensitively: `<input type="CHECKBOX">` is
+     * a checkbox to every browser, and so is `Checkbox`. Compared exactly, a
+     * real task list imported as an ordinary bullet list and the task state
+     * left the document with nothing said.
+     *
+     * `strtolower()` is the ASCII fold this wants: since PHP 8.2 it is
+     * locale-independent and converts only `A-Z`, which is exactly the rule
+     * HTML states. A Unicode-aware fold would additionally read `CHEC`
+     * + U+212A KELVIN SIGN + `BOX` as the keyword, which no browser does.
+     *
+     * @param \DOMElement $input The `<input>` element to test.
+     *
+     * @return bool Whether it is a checkbox.
+     */
+    protected function isCheckboxInput(DOMElement $input): bool
+    {
+        return strtolower($input->getAttribute('type')) === 'checkbox';
     }
 
     /**
@@ -3899,7 +6325,7 @@ class HtmlToCarve
         foreach ($li->childNodes as $child) {
             // Skip checkbox inputs in task lists
             if ($isTaskList && $child instanceof DOMElement) {
-                if ($child->tagName === 'input' && $child->getAttribute('type') === 'checkbox') {
+                if ($child->tagName === 'input' && $this->isCheckboxInput($child)) {
                     continue;
                 }
             }
@@ -3921,6 +6347,8 @@ class HtmlToCarve
         $headerCells = [];
         /** @var array<int, true> $headerAttributedCells */
         $headerAttributedCells = [];
+        /** @var array<int, string> $headerPrefixes */
+        $headerPrefixes = [];
         $columnCount = 0;
         $captionText = '';
         $alignments = [];
@@ -3934,6 +6362,24 @@ class HtmlToCarve
         // Find all rows
         $trElements = $this->getDirectTableRows($node);
 
+        // Whether this table will spell a column's alignment in a marker run at
+        // all. Only a first row of ALL header cells is promoted to the head,
+        // and only a promoted head carries the markers - so in every other
+        // table the collected alignments are written nowhere, and a cell that
+        // relied on them lost its alignment in silence
+        // (markup-carve/carve#1741). Asked here rather than at the write site
+        // because a cell's attributes are serialized before the promotion is
+        // decided.
+        $emitsColumnAlignment = $this->tableHeadTakesTheAlignmentMarkers($trElements);
+        // Whether the head will be written in the CANONICAL `|=` form, whose
+        // marker run holds both axes. The separator form can only spell the
+        // horizontal one, so a header cell's vertical alignment has to ride its
+        // own prefix there instead.
+        $emitsColumnValign = $emitsColumnAlignment
+            && $node->getAttribute('data-djot-col-widths') === ''
+            && !$this->tableHeadHasASpanMarker($trElements);
+        $valignments = [];
+
         // $rowspanMap[colIndex] = number of remaining rows that col is spanned
         // Used to inject `^` continuation markers at the right positions.
         /** @var array<int, int> $rowspanMap */
@@ -3945,6 +6391,12 @@ class HtmlToCarve
             // THIS converter wrote. Kept rather than re-sniffed off the string,
             // so a cell whose content merely starts with a brace is not glued.
             $attributedCells = [];
+            // The marker run each cell carries of its own - its alignment, its
+            // vertical alignment, or both - keyed the same way. Kept beside the
+            // cell strings rather than glued into them, because the header
+            // builder and the row builder place a run differently.
+            /** @var array<int, string> $cellPrefixes */
+            $cellPrefixes = [];
             // Indexes into $cells the source wrote as `th`. Header is a
             // property of the CELL, not of the row: a row-head column is one
             // `th` beside ordinary data cells, and `|= R | 1 |` spells exactly
@@ -3985,7 +6437,19 @@ class HtmlToCarve
 
                 // Serialize content, excluding colspan/rowspan from cell attributes.
                 $cellContent = $this->serializeTableCellContent($cell);
-                $cellAttrs = $this->getElementAttributes($cell, $this->tableCellSkipAttributes($cell));
+                $cellSkip = $this->tableCellSkipAttributes($cell);
+                $cellAlignment = $this->extractTableCellAlignment($cell);
+                $cellValign = $this->extractTableCellValign($cell);
+                $ownAlignment = $this->importMode === 'safe' || ($emitsColumnAlignment
+                    && ($alignments[$logicalCol] ?? $cellAlignment) === $cellAlignment)
+                    ? TableCell::ALIGN_DEFAULT
+                    : $cellAlignment;
+                $ownValign = $this->importMode === 'safe' || ($emitsColumnValign
+                    && ($valignments[$logicalCol] ?? $cellValign) === $cellValign)
+                    ? ''
+                    : $cellValign;
+                $cellPrefixes[count($cells)] = $this->tableCellMarkerRun($ownAlignment, $ownValign);
+                $cellAttrs = $this->getElementAttributes($cell, $cellSkip);
                 if ($tag === 'th') {
                     // Every `th` gets the marker now. PART 9 §5 T10 binds the
                     // attribute block AFTER the marker run, so `|={#x} R |`
@@ -3998,7 +6462,7 @@ class HtmlToCarve
                     $attributedCells[count($cells)] = true;
                     $cells[] = '{' . $cellAttrs . '} ' . $cellContent;
                 } else {
-                    $cells[] = $cellContent;
+                    $cells[] = $this->escapeSpanMarkerCellPayload($cellContent);
                 }
 
                 $realCells++;
@@ -4006,7 +6470,10 @@ class HtmlToCarve
                     $headerCellCount++;
                 }
                 if (!isset($alignments[$logicalCol])) {
-                    $alignments[$logicalCol] = $this->extractTableCellAlignment($cell);
+                    $alignments[$logicalCol] = $cellAlignment;
+                }
+                if (!isset($valignments[$logicalCol])) {
+                    $valignments[$logicalCol] = $cellValign;
                 }
 
                 // Register rowspan: only the origin column gets `^` in subsequent rows.
@@ -4055,19 +6522,22 @@ class HtmlToCarve
                     // delimiter form the row after it is what makes them
                     // headers, and in the `|=` form the builder below writes
                     // the marker itself.
-                    $headerRow = $this->buildTableRowLine($cells, $attributedCells) . $rowAttrSuffix;
+                    $headerRow = $this->buildTableRowLine($cells, $attributedCells, [], $cellPrefixes) . $rowAttrSuffix;
                     $headerRowAttrs = $rowAttrSuffix;
                     $headerCells = $cells;
                     $headerAttributedCells = $attributedCells;
+                    $headerPrefixes = $cellPrefixes;
                 } else {
-                    $rows[] = $this->buildTableRowLine($cells, $attributedCells, $headerFlags) . $rowAttrSuffix;
+                    $rows[] = $this->buildTableRowLine($cells, $attributedCells, $headerFlags, $cellPrefixes) . $rowAttrSuffix;
                 }
             }
         }
 
         // Table-level attributes (excluding data-djot-col-widths which is for round-trip)
         $tableAttrs = $this->formatBlockAttributes($node, ['data-djot-col-widths']);
-        $output = $tableAttrs . "\n";
+        // Ends its own line - see the note in `processList()` (carve-php#1653).
+        // The empty case keeps the newline it has always opened with.
+        $output = $tableAttrs !== '' ? $tableAttrs : "\n";
 
         if ($headerRow !== null) {
             $colWidthsAttr = $node->getAttribute('data-djot-col-widths');
@@ -4091,11 +6561,14 @@ class HtmlToCarve
                 // source was a GFM table (recorded via data-djot-col-widths).
                 $headerLine = '|';
                 foreach ($headerCells as $i => $cell) {
-                    $marker = $this->tableAlignMarker($alignments[$i] ?? TableCell::ALIGN_DEFAULT);
+                    $marker = $this->tableCellMarkerRun(
+                        $alignments[$i] ?? TableCell::ALIGN_DEFAULT,
+                        $valignments[$i] ?? '',
+                    );
                     // The block is already at the head of an attributed cell's
                     // string and glues to the marker run (T10), so that cell
                     // takes no separating space here.
-                    $headerLine .= '=' . $marker
+                    $headerLine .= '=' . $marker . ($headerPrefixes[$i] ?? '')
                         . (isset($headerAttributedCells[$i]) ? '' : ' ') . $cell . ' |';
                 }
                 $output .= $headerLine . $headerRowAttrs . "\n";
@@ -4217,7 +6690,12 @@ class HtmlToCarve
                 }
 
                 $cells[] = [
-                    'content' => $this->listTableCellContent($cell),
+                    // ONE LEVEL DEEPER, because the cell's content sits inside
+                    // the `::: list-table` fence this method is about to open
+                    // (see {@see colonFenceFor()}): a container written in a
+                    // cell needs the inward-widening width of its own depth,
+                    // not of the document's (raised by codex review).
+                    'content' => $this->insideColonFence(fn (): string => $this->listTableCellContent($cell)),
                     'attributes' => $this->getElementAttributes($cell, $this->tableCellSkipAttributes($cell)),
                     'colspan' => max(1, (int)$cell->getAttribute('colspan')),
                     'rowspan' => max(1, (int)$cell->getAttribute('rowspan')),
@@ -4265,11 +6743,12 @@ class HtmlToCarve
             $attributes[] = 'header-cols=' . $headerCols;
         }
 
+        $fence = $this->colonFenceFor();
         $output = $attributes === [] ? '' : '{' . implode(' ', $attributes) . "}\n";
-        $output .= '::: list-table' . ($caption === '' ? '' : ' "' . str_replace('"', '\\"', $caption) . '"') . "\n";
+        $output .= $fence . ' list-table' . ($caption === '' ? '' : ' "' . str_replace('"', '\\"', $caption) . '"') . "\n";
         $output .= $this->listTableRows($rows);
 
-        return $output . ":::\n\n";
+        return $output . $fence . "\n\n";
     }
 
     /**
@@ -4425,8 +6904,9 @@ class HtmlToCarve
      * @param array<int, string> $cells
      * @param array<int, true> $attributed Indexes of cells opening with an attribute block.
      * @param array<int, true> $header Indexes of cells the source wrote as `th`.
+     * @param array<int, string> $prefixes The marker run each cell carries of its own.
      */
-    protected function buildTableRowLine(array $cells, array $attributed, array $header = []): string
+    protected function buildTableRowLine(array $cells, array $attributed, array $header = [], array $prefixes = []): string
     {
         $line = '|';
 
@@ -4436,8 +6916,13 @@ class HtmlToCarve
             // marker is glued to the pipe, the space goes after it - and an
             // attribute block glues to the marker in turn (PART 9 §5 T10), so
             // an attributed cell takes no space between the two.
+            // THE MARKER RUN COMES AFTER THE KIND MARKER and before the
+            // attribute block, which is the order the grammar binds them in
+            // (PART 9 §5 T10): `|=>{.x} h |` is a right-aligned attributed
+            // header cell, and any other order reads as content.
             $marker = isset($header[$index]) ? '=' : '';
-            $line .= $marker . (isset($attributed[$index]) ? '' : ' ') . $cell . ' |';
+            $line .= $marker . ($prefixes[$index] ?? '')
+                . (isset($attributed[$index]) ? '' : ' ') . $cell . ' |';
         }
 
         return $line;
@@ -4455,6 +6940,17 @@ class HtmlToCarve
      * @var int
      */
     protected int $tableCellDepth = 0;
+
+    /**
+     * How many colon-fenced containers enclose the node being serialized.
+     *
+     * The width of a container's fence is `3 + this`, which is the
+     * inward-widening form `carve fmt` writes - see {@see colonFenceFor()} for
+     * why the direction is not free for an importer even though both parse.
+     *
+     * @var int
+     */
+    protected int $colonFenceDepth = 0;
 
     /**
      * The Carve this conversion emitted, for the inspection walk to observe.
@@ -4560,6 +7056,64 @@ class HtmlToCarve
         return str_replace('|', '\|', $content);
     }
 
+    /**
+     * Take PART 9 §10's grouping `[label]` back off the `<p class="div-label">`
+     * the renderer degraded it to, removing that paragraph from the container.
+     */
+    protected function liftContainerLabel(DOMElement $node): ?string
+    {
+        $paragraph = null;
+        foreach ($node->childNodes as $child) {
+            if ($child instanceof DOMText) {
+                if (trim($child->textContent) === '') {
+                    continue;
+                }
+
+                return null;
+            }
+            if (!$child instanceof DOMElement) {
+                continue;
+            }
+            // The container's own TITLE was degraded the same way, and it is
+            // written ahead of the label on the same opener, so it is scanned
+            // past rather than treated as content in front of the label.
+            if ($this->isDegradedContainerTitle($child)) {
+                continue;
+            }
+            $paragraph = $child;
+
+            break;
+        }
+        if ($paragraph === null || strtolower($paragraph->tagName) !== 'p') {
+            return null;
+        }
+        if (!$this->hasClass($paragraph, 'div-label')) {
+            return null;
+        }
+        foreach ($paragraph->childNodes as $child) {
+            if (!$child instanceof DOMText) {
+                return null;
+            }
+        }
+        /** @var \DOMAttr $attr */
+        foreach ($paragraph->attributes as $attr) {
+            if ($attr->name !== 'class') {
+                return null;
+            }
+        }
+        if ($this->getElementClassList($paragraph) !== ['div-label']) {
+            return null;
+        }
+        $label = $paragraph->textContent;
+        if (str_contains($label, ']') || str_contains($label, "\n")) {
+            return null;
+        }
+
+        $paragraph->parentNode?->removeChild($paragraph);
+
+        return $label;
+    }
+
     protected function findFirstDirectChildByTagName(DOMElement $node, string $tagName): ?DOMElement
     {
         $tagName = strtolower($tagName);
@@ -4621,17 +7175,31 @@ class HtmlToCarve
         // lines. dl-level attributes attach on a preceding block-attribute line.
         // (dt/dd-level attributes have no `::` representation and are dropped.)
         $dlAttrs = $this->formatBlockAttributes($node);
-        $output = $dlAttrs !== '' ? $dlAttrs . "\n" : '';
+        // Ends its own line - see the note in `processList()` (carve-php#1653).
+        // No empty-case newline here: this caller was already conditional, so
+        // the only thing the extra one ever added was the blank line.
+        $output = $dlAttrs;
 
+        // Every entry writes its own description line, so consecutive `::`
+        // lines never end up sharing one: a `<dl>` writes back as ONE list with
+        // the grouping it came in with, and no term acquires the next entry's
+        // description.
         foreach ($this->definitionListEntries($node) as $child) {
             $tag = strtolower($child->tagName);
             if ($tag === 'dt') {
                 $output .= ':: ' . trim($this->processChildren($child)) . "\n";
             } elseif ($tag === 'dd') {
-                $lines = explode("\n", trim($this->processChildren($child)));
-                $output .= ':  ' . array_shift($lines) . "\n";
+                $description = trim($this->processChildren($child));
+                if ($description === '') {
+                    $output .= self::DEFINITION_BODY_MARKER . self::EMPTY_BODY_SENTINEL . "\n";
+
+                    continue;
+                }
+
+                $lines = explode("\n", $description);
+                $output .= self::DEFINITION_BODY_MARKER . array_shift($lines) . "\n";
                 foreach ($lines as $line) {
-                    $output .= '   ' . $line . "\n";
+                    $output .= self::DEFINITION_BODY_INDENT . $line . "\n";
                 }
             }
         }
@@ -4716,14 +7284,318 @@ class HtmlToCarve
         return $this->alignmentClasses[strtolower($matches[1])] ?? null;
     }
 
+    /**
+     * The Carve attributes this element's inline CSS maps to.
+     *
+     * @param \DOMElement $node
+     *
+     * @return array<string, string>
+     */
+    protected function mappedStyleAttributes(DOMElement $node): array
+    {
+        if ($this->isTableCell($node)) {
+            // A CELL TAKES THE MARKER RUN, NOT AN ATTRIBUTE. `|>` is written
+            // back as `style="text-align: right;"` and `{align=right}` as
+            // `align="right"`, so only the marker returns the declaration the
+            // import was handed - and only the marker keeps
+            // `carve -> html -> carve -> html` stable
+            // (markup-carve/carve#1745). processTable() reads the axes off the
+            // cell itself.
+            return [];
+        }
+
+        if ($this->extractAlignmentClass($node) !== null) {
+            // The configured class already carries this element's alignment.
+            // Writing the key as well would spell one source twice, in two
+            // mechanisms - the same reason cells take the native marker instead
+            // of a class.
+            return [];
+        }
+
+        $mapped = [];
+        foreach ($this->styleDeclarations($node->getAttribute('style')) as [$property, $value]) {
+            if ($this->mappedStyleSlot($node, $property, $value) === 'align') {
+                $mapped['align'] = $value;
+            }
+        }
+
+        return $mapped;
+    }
+
+    /**
+     * The Carve attribute names this element's inline CSS fills, whichever
+     * mechanism carries them.
+     *
+     * Asked SEPARATELY from {@see self::mappedStyleAttributes()} because a
+     * cell's axes reach the marker run rather than the attribute block, and a
+     * presentational `align` / `valign` beside them still has to go: CSS beats
+     * the presentational attribute in HTML, and keeping both would spell one
+     * axis twice from one source.
+     *
+     * @param \DOMElement $node
+     *
+     * @return array<string, true>
+     */
+    protected function mappedStyleSlots(DOMElement $node): array
+    {
+        if (!$this->isTableCell($node) && $this->extractAlignmentClass($node) !== null) {
+            return [];
+        }
+
+        $slots = [];
+        foreach ($this->styleDeclarations($node->getAttribute('style')) as [$property, $value]) {
+            $slot = $this->mappedStyleSlot($node, $property, $value);
+            if ($slot !== null) {
+                $slots[$slot] = true;
+            }
+        }
+
+        return $slots;
+    }
+
+    protected function isTableCell(DOMElement $node): bool
+    {
+        $tag = strtolower($node->tagName);
+
+        return $tag === 'td' || $tag === 'th';
+    }
+
+    /**
+     * The property names in this element's inline CSS that reach nothing the
+     * converter writes.
+     *
+     * ASKED OF THE NODE, not of the attribute string, because the alignment has
+     * TWO destinations and only the node knows which one it took: the key-value
+     * above, or the caller-configured class. A string-only version reported a
+     * loss for a declaration the class had just carried.
+     *
+     * @param \DOMElement $node
+     *
+     * @return array<string>
+     */
+    protected function unmappedStyleDeclarations(DOMElement $node): array
+    {
+        $carriedByClass = !$this->isTableCell($node) && $this->extractAlignmentClass($node) !== null;
+        $unmapped = [];
+        foreach ($this->styleDeclarations($node->getAttribute('style')) as [$property, $value]) {
+            if ($carriedByClass && $property === 'text-align') {
+                continue;
+            }
+            if ($this->mappedStyleSlot($node, $property, $value) === null) {
+                $unmapped[] = $property;
+            }
+        }
+
+        return $unmapped;
+    }
+
+    /**
+     * The Carve slot a CSS declaration reaches on this element, or null where
+     * nothing in the language spells it.
+     *
+     * `vertical-align` is a CELL slot and nothing else. Carve has a cell
+     * `valign` and the marker run writes it back as
+     * `style="vertical-align: top;"`, but `valign` is an attribute HTML defines
+     * for table cells alone - putting it on a paragraph would emit something no
+     * reader honours, which looks like a mapping and is not one
+     * (markup-carve/carve#1746).
+     *
+     * @param \DOMElement $node
+     * @param string $property Already lowercased.
+     * @param string $value Already lowercased.
+     */
+    protected function mappedStyleSlot(DOMElement $node, string $property, string $value): ?string
+    {
+        if ($this->importMode === 'safe') {
+            return null;
+        }
+
+        if ($property === 'text-align') {
+            return in_array($value, [TableCell::ALIGN_LEFT, TableCell::ALIGN_RIGHT, TableCell::ALIGN_CENTER], true)
+                ? 'align'
+                : null;
+        }
+
+        if ($property === 'vertical-align' && $this->isTableCell($node)) {
+            return in_array($value, ['top', 'middle', 'bottom'], true) ? 'valign' : null;
+        }
+
+        return null;
+    }
+
+    /**
+     * A `style` attribute split into lowercased property/value pairs.
+     *
+     * @param string $style
+     *
+     * @return array<array{0: string, 1: string}>
+     */
+    protected function styleDeclarations(string $style): array
+    {
+        $declarations = [];
+        foreach (explode(';', $style) as $declaration) {
+            $colon = strpos($declaration, ':');
+            if ($colon === false) {
+                continue;
+            }
+            $property = strtolower(trim(substr($declaration, 0, $colon)));
+            if ($property === '') {
+                continue;
+            }
+            $declarations[] = [$property, strtolower(trim(substr($declaration, $colon + 1)))];
+        }
+
+        return $declarations;
+    }
+
     protected function extractTableCellAlignment(DOMElement $cell): string
     {
+        // NOT MODE-GATED, and that is deliberate. `safe` maps no CSS to an
+        // ATTRIBUTE - markup-carve/carve#1741 says so and
+        // `mappedStyleDeclarationValue()` implements it - but the column marker
+        // is not an attribute mapping. It is how a pipe table SPELLS a column,
+        // it round-trips the declaration byte for byte, and
+        // `TheHtmlRoundTripWithoutTheSidecarTest` pins a sidecar-less
+        // `carve -> html -> carve` on it in the default mode
+        // (markup-carve/carve#1344). Gating it here dropped that reconstruction.
         $style = $cell->getAttribute('style');
         if ($style !== '' && preg_match('/text-align\s*:\s*(left|right|center)\s*;?/i', $style, $matches) === 1) {
             return strtolower($matches[1]);
         }
 
         return TableCell::ALIGN_DEFAULT;
+    }
+
+    /**
+     * Whether this table's head will carry the column alignment markers.
+     *
+     * THE SAME RULE THE PROMOTION USES: only the first row holding cells is a
+     * candidate, and only a row whose cells are ALL headers is promoted. A
+     * table that promotes nothing writes no marker run and no separator row, so
+     * a column alignment collected from its cells has nowhere to go - which is
+     * why the cell keeps its own `{align=...}` there instead.
+     *
+     * @param array<\DOMElement> $trElements
+     */
+    protected function tableHeadTakesTheAlignmentMarkers(array $trElements): bool
+    {
+        foreach ($trElements as $tr) {
+            $cells = 0;
+            $headers = 0;
+            foreach ($tr->childNodes as $cell) {
+                if (!$cell instanceof DOMElement) {
+                    continue;
+                }
+                $tag = strtolower($cell->tagName);
+                if ($tag !== 'th' && $tag !== 'td') {
+                    continue;
+                }
+                $cells++;
+                if ($tag === 'th') {
+                    $headers++;
+                }
+            }
+            if ($cells === 0) {
+                // A row with no cells is not emitted, so the NEXT one is still
+                // the candidate - the same reason the promotion tests
+                // `$rows === []` rather than the row's index.
+                continue;
+            }
+
+            return $headers === $cells;
+        }
+
+        return false;
+    }
+
+    /**
+     * The vertical alignment this cell's inline CSS states, or `''` for none.
+     *
+     * A SIBLING OF {@see self::extractTableCellAlignment()}, and mapped for the
+     * same reason: Carve has a cell `valign`, the marker run writes it back as
+     * `style="vertical-align: top;"`, and refusing it declared a loss the
+     * engine did not have to take (markup-carve/carve#1746).
+     */
+    protected function extractTableCellValign(DOMElement $cell): string
+    {
+        // Unlike the horizontal axis this is NOT carried in `safe`. Nothing
+        // shipped depends on it, so it follows the ruling rather than the
+        // exception the horizontal one inherited.
+        if ($this->importMode === 'safe') {
+            return '';
+        }
+
+        $style = $cell->getAttribute('style');
+        if ($style !== '' && preg_match('/vertical-align\s*:\s*(top|middle|bottom)\s*;?/i', $style, $matches) === 1) {
+            return strtolower($matches[1]);
+        }
+
+        return '';
+    }
+
+    /**
+     * The marker run a cell carrying these axes is written with.
+     *
+     * `?` IS THE INHERITED HORIZONTAL. The vertical marker only exists in the
+     * second position of the run, so a cell stating only a vertical alignment
+     * needs something in the first - and a bare `|^` is not that: it reads as
+     * cell content and comes back as the literal text `^ a`. `|~` alone is the
+     * CENTER horizontal marker, not a vertical one, which is the other way the
+     * run is easy to misspell.
+     */
+    protected function tableCellMarkerRun(string $alignment, string $valign): string
+    {
+        $align = $this->tableAlignMarker($alignment);
+        if ($valign === '') {
+            return $align;
+        }
+
+        $vertical = match ($valign) {
+            'top' => '^',
+            'middle' => '~',
+            'bottom' => 'v',
+            default => '',
+        };
+
+        return ($align === '' ? '?' : $align) . $vertical;
+    }
+
+    /**
+     * Whether the head row would be written with a span marker, which is what
+     * sends the table to the separator form: `|= < |` is not valid Carve for a
+     * colspan continuation, so the head cannot take the `|=` shape.
+     *
+     * Asked of the SOURCE rather than of the built cells, because a cell's
+     * marker run has to be decided before the row is built.
+     *
+     * @param array<\DOMElement> $trElements
+     */
+    protected function tableHeadHasASpanMarker(array $trElements): bool
+    {
+        foreach ($trElements as $tr) {
+            $cells = 0;
+            $spanning = false;
+            foreach ($tr->childNodes as $cell) {
+                if (!$cell instanceof DOMElement) {
+                    continue;
+                }
+                $tag = strtolower($cell->tagName);
+                if ($tag !== 'th' && $tag !== 'td') {
+                    continue;
+                }
+                $cells++;
+                if ((int)$cell->getAttribute('colspan') > 1) {
+                    $spanning = true;
+                }
+            }
+            if ($cells === 0) {
+                continue;
+            }
+
+            return $spanning;
+        }
+
+        return false;
     }
 
     protected function buildTableSeparator(int $width, string $alignment): string
@@ -4743,6 +7615,73 @@ class HtmlToCarve
      * The tight alignment marker glued to a `|=` header cell: `<` left,
      * `>` right, `~` center, empty for default.
      */
+    /**
+     * The parser that reads a cell, so this converter can ask it what a cell it
+     * is about to write would come back as.
+     *
+     * @var \MarkupCarve\Carve\Parser\Block\TableParser|null
+     */
+    protected ?TableParser $cellReader = null;
+
+    /**
+     * Escape a cell payload that would otherwise re-read as a SPAN MARKER.
+     *
+     * PADDING IS NOT AN ESCAPE WHERE THE PRODUCTION ADMITS PADDING (PART 11
+     * §6f). §6e's one space in front of the content puts it out of reach of the
+     * three slots that are read GLUED to the opening pipe, and that argument
+     * holds only where the construct forbids the padding. The span cell is
+     * written WITH the padding inside it:
+     *
+     *     span_cell = rowspan_marker | colspan_marker ;
+     *     rowspan_marker = {space}, '^', {space} ;
+     *     colspan_marker = {space}, '<', {space} ;
+     *
+     * so a cell whose whole payload is `^` or `<` re-reads as a span however it
+     * is padded, and §2 is what applies: omitting the escape changes the
+     * re-parsed AST, so the payload is escaped.
+     *
+     * IT LOSES THE CELL, not a byte of spelling, which is why this is a §1
+     * failure rather than an under-escaped character. An ordinary
+     * `<td>^</td>` under a two-cell row came back as `| ^ |`, and the cell
+     * ABOVE it grew a `rowspan="2"` while the caret's own cell was deleted
+     * outright. In the GFM separator form the same payload in the header row
+     * emits `<th></th>` and the caret is simply gone.
+     *
+     * THE TEST, NOT THE TWO CHARACTERS: the payload is handed to the parser's
+     * OWN span-marker predicates rather than compared against a list here.
+     * Naming `^` and `<` in this file would be an enumeration that goes stale
+     * the next time a cell-level marker is added, and §6e's history is what
+     * that costs - each writer answered the alignment-sigil class with its own
+     * slightly different set of characters.
+     *
+     * ONLY A CONTENT-DERIVED PAYLOAD REACHES THIS. The `^` and `<` this
+     * converter writes for a real `rowspan` / `colspan` are pushed onto the row
+     * directly and are markers on purpose; escaping those would destroy the
+     * span the HTML actually held. An ATTRIBUTED cell is not asked either, for
+     * the reason the parser does not ask it: an attribute block ahead of the
+     * payload already makes the cell content.
+     *
+     * A cell emitted with the glued `=` header marker does not NEED the escape
+     * - `|= ^ |` is already a header cell holding a caret - and it gets one
+     * anyway, because which of the two header forms a row will take is decided
+     * after the cells are built. That spends one idle escape on a rare cell and
+     * renders identically; the other direction deletes the cell.
+     *
+     * @param string $payload
+     */
+    protected function escapeSpanMarkerCellPayload(string $payload): string
+    {
+        $this->cellReader ??= new TableParser();
+        if (
+            !$this->cellReader->isRowspanMarker($payload)
+            && !$this->cellReader->isColspanMarker($payload)
+        ) {
+            return $payload;
+        }
+
+        return str_replace(['^', '<'], ['\^', '\<'], $payload);
+    }
+
     protected function tableAlignMarker(string $alignment): string
     {
         return match ($alignment) {
@@ -4785,6 +7724,18 @@ class HtmlToCarve
             }
         }
 
+        // The engine's own math output: <span class="math inline">\(x\)</span>,
+        // which is also what djot.js and pandoc write. Imported as an attributed
+        // span the equation stopped being an equation - the delimiters became
+        // literal text a re-render escapes as prose, so a typesetter has nothing
+        // left to find (carve-php#1543). Math carries no active content, so
+        // `safe` maps it exactly as `semantic` and `roundtrip` do.
+        $math = $this->mathDelimitedContent($node, 'span');
+        if ($math !== null) {
+            return $this->renderMath($math['content'], $math['display'])
+                . $this->mathAttributeSuffix($node, $math['classes']);
+        }
+
         $content = $this->processChildren($node);
 
         // Use getElementAttributes to get all attributes including data-*
@@ -4792,7 +7743,7 @@ class HtmlToCarve
 
         // If span has any attributes, convert to Djot span syntax
         if ($attrs !== '') {
-            return '[' . $content . ']{' . $attrs . '}';
+            return '[' . $this->escapeNoteReferenceLabel($content) . ']{' . $attrs . '}';
         }
 
         return $content;
@@ -4817,6 +7768,64 @@ class HtmlToCarve
         $backticks = StringUtil::findSafeCodeFence($content, 1);
 
         return $backticks . $content . $backticks . '{=' . $format . '}';
+    }
+
+    /**
+     * The element kept BYTE FOR BYTE, where `roundtrip` is the mode and Carve
+     * has no construct for it (`markup-carve/carve-php#1713`).
+     */
+
+    /**
+     * Does this `<figcaption>` spell anything at all?
+     *
+     * A CAPTION IS WHAT MAKES A FIGURE (PART 9 §4b), so a wrapper whose caption
+     * contributes nothing is not a figure to preserve or to rebuild.
+     *
+     * ASKED OF THE DOM, and that is not a style choice: the obvious test is to
+     * convert the caption and look at the result, and
+     * `processCaptionChildren()` RECORDS DIAGNOSTICS as it runs. Asking it here
+     * and again on the real path reported every flattened element twice, so a
+     * figure whose caption held a list gained three rows for a conversion that
+     * happened once (`markup-carve/carve-php#1713`).
+     */
+    protected function captionSpellsSomething(DOMElement $caption): bool
+    {
+        foreach ($caption->childNodes as $child) {
+            if ($child instanceof DOMElement) {
+                return true;
+            }
+            if ($child instanceof DOMText && !$this->isLayoutOnlyText($child->textContent)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    protected function preservedAsRawHtml(DOMElement $node): ?string
+    {
+        if ($this->importMode !== 'roundtrip') {
+            return null;
+        }
+        $tag = strtolower($node->tagName);
+        // A CELL CANNOT HOLD A BLOCK, and a raw HTML block is one. Inside a
+        // table cell every other block already degrades to its content, so the
+        // inline span is the answer there for both shapes.
+        $block = in_array($tag, self::RAW_PRESERVED_BLOCK_ELEMENTS, true) && $this->tableCellDepth === 0;
+        $this->rawPreservedElements[$this->conversionNodePath($node)] = true;
+        if (!$block) {
+            return $this->processRawHtmlInlineElement($node);
+        }
+
+        $clone = $node->cloneNode(true);
+        if ($clone instanceof DOMElement) {
+            $this->stripDjotDataAttributes($clone);
+        }
+        $html = $clone instanceof DOMElement ? $clone->ownerDocument?->saveHTML($clone) : null;
+        $html = is_string($html) ? rtrim($html, "\n") : '';
+        $fence = StringUtil::findSafeCodeFence($html, 3);
+
+        return $fence . "=html\n" . $html . "\n" . $fence . "\n\n";
     }
 
     protected function processRawHtmlInlineElement(DOMElement $node): string
@@ -4939,7 +7948,7 @@ class HtmlToCarve
             $attrParts[] = $type;
         }
 
-        return '[' . $content . ']{' . implode(' ', $attrParts) . '}';
+        return '[' . $this->escapeNoteReferenceLabel($content) . ']{' . implode(' ', $attrParts) . '}';
     }
 
     /**
@@ -4991,12 +8000,13 @@ class HtmlToCarve
         $output = "\n";
 
         // Find img, blockquote, pre, and figcaption
-        $img = $this->findFirstDirectChildByTagName($node, 'img');
+        $img = $this->figureImageTarget($node);
         $blockquote = $this->findFirstDirectChildByTagName($node, 'blockquote');
         $pre = $this->findFirstDirectChildByTagName($node, 'pre');
         $caption = $this->findFirstDirectChildByTagName($node, 'figcaption');
 
-        if ($this->hasOnlySupportedFigureContent($node) && $img instanceof DOMElement) {
+        if ($img instanceof DOMElement) {
+            $this->recordFiguresPassedOverForTheTarget($node, $img);
             $output .= $this->processImage($img) . "\n";
         } elseif ($this->hasOnlySupportedFigureContent($node) && $blockquote instanceof DOMElement) {
             $output .= $this->processBlockquote($blockquote);
@@ -5008,15 +8018,82 @@ class HtmlToCarve
             // a plain paragraph lost the `^` association (carve-php#1288).
             $output .= $this->processPreBlock($pre);
             $output = rtrim($output) . "\n";
+        } elseif ($this->figureRebuildsAsCaptionedTable($node)) {
+            /** @var \DOMElement $table */
+            $table = $this->findFirstDirectChildByTagName($node, 'table');
+            // TWO CAPTIONS AND ONE SLOT (ruling `markup-carve/carve-js#1488`).
+            // A table that captions itself has taken the slot, so no Carve
+            // spelling reproduces the figure and `roundtrip` keeps the element
+            // whole rather than writing something else.
+            if ($this->tableCaptionsItself($table)) {
+                $preserved = $this->preservedAsRawHtml($node);
+                if ($preserved !== null) {
+                    return $preserved;
+                }
+            }
+            // WRITTEN ONCE. The lossy exit needs to know whether the table
+            // actually WROTE a caption line, and re-running the conversion to
+            // ask would report everything inside the table twice.
+            $written = rtrim($this->processTable($table)) . "\n";
+            if ($caption instanceof DOMElement) {
+                $detached = $this->figureCaptionDetachedFromTheTable($node, $caption, $written);
+                if ($detached !== null) {
+                    return $detached;
+                }
+            }
+            // THE CAPTION GOES ON THE TABLE, which is where it stays a caption.
+            // The rebuild used to reach the generic fallback, which writes a
+            // caption's content as ordinary blocks - so `Cap` left the figure
+            // and landed as its own paragraph, the association gone and the
+            // report empty (carve-php#1722). A `^ ` line after the pipe rows
+            // reads back as the table's `<caption>`, which is the closest the
+            // syntax comes and what carve-js and carve-rs both write.
+            //
+            // The figure itself is still lost - the row below declares it - so
+            // this is a ceiling, not a lossless spelling.
+            $this->captionedTableFigures[$this->conversionNodePath($node)] = true;
+            $output .= $written;
+            $output = rtrim($output) . "\n";
         } else {
+            $caption = $this->findFirstDirectChildByTagName($node, 'figcaption');
+            if (
+                $caption instanceof DOMElement
+                && $this->captionSpellsSomething($caption)
+            ) {
+                $preserved = $this->preservedAsRawHtml($node);
+                if ($preserved !== null) {
+                    return $preserved;
+                }
+            }
+
+            $this->unwrappedFigures[$this->conversionNodePath($node)] = true;
+
             return $this->processGenericFigureContent($node);
         }
 
-        if ($caption instanceof DOMElement) {
-            $output .= $this->formatCaptionText(trim($this->processCaptionChildren($caption)));
+        // A FIGURE IS ITS CAPTION (PART 9 §4b), AND NO CAPTION LINE IS NO
+        // FIGURE. The three arms above write the target and then this line;
+        // without it the output is a bare image, quote or code block, and the
+        // re-render has no `<figure>` in it at all. The target came through, so
+        // the outcome is an unwrapping rather than a drop - and it is the one
+        // outcome of this handler that used to leave the report empty
+        // (carve-php#1723). carve-js and carve-rs both report the row here.
+        $captionLine = $caption instanceof DOMElement
+            ? $this->formatCaptionText(trim($this->processCaptionChildren($caption)))
+            : '';
+        if (trim($captionLine) === '') {
+            // NOTHING TO HANG THE ATTRIBUTES ON. The figure is gone and the
+            // target is a bare image, quote or fence, so a block attribute
+            // line here would land on the TARGET and say the document carried
+            // an id it never carried. Both sibling engines drop them here and
+            // declare the drop, and `element-unwrapped` above is the row that
+            // names what became of the element.
+            $this->unwrappedFigures[$this->conversionNodePath($node)] = true;
+
+            return $output . $captionLine . "\n\n";
         }
 
-        return $output . "\n\n";
+        return "\n" . $this->formatBlockAttributes($node) . ltrim($output, "\n") . $captionLine . "\n\n";
     }
 
     /**
@@ -5034,24 +8111,27 @@ class HtmlToCarve
         // of the group figure - no wrapper element - and the group's own
         // `<figcaption>` is the direct child handled below (a panel's caption
         // sits inside the panel figure, so it never matches here).
-        $content = '';
-        foreach ($node->childNodes as $child) {
-            if ($child instanceof DOMElement && strtolower($child->tagName) === 'figcaption') {
-                continue;
+        $content = $this->insideColonFence(function () use ($node): string {
+            $body = '';
+            foreach ($node->childNodes as $child) {
+                if ($child instanceof DOMElement && strtolower($child->tagName) === 'figcaption') {
+                    continue;
+                }
+                if (
+                    $child instanceof DOMElement
+                    && strtolower($child->tagName) === 'figure'
+                    && $this->hasClass($child, 'carve-figure-panel')
+                ) {
+                    $body .= $this->processFigurePanel($child);
+                } else {
+                    $body .= $this->processNode($child);
+                }
             }
-            if (
-                $child instanceof DOMElement
-                && strtolower($child->tagName) === 'figure'
-                && $this->hasClass($child, 'carve-figure-panel')
-            ) {
-                $content .= $this->processFigurePanel($child);
-            } else {
-                $content .= $this->processNode($child);
-            }
-        }
-        $content = trim($content);
 
-        $fence = $this->colonFenceFor($content);
+            return trim($body);
+        });
+
+        $fence = $this->colonFenceFor();
         $output = "\n" . $attrs . $fence . " figure\n";
         if ($content !== '') {
             $output .= $content . "\n";
@@ -5106,20 +8186,219 @@ class HtmlToCarve
         $classes = array_values(array_diff($this->getElementClassList($node), [$structuralClass]));
         $originalClass = $node->getAttribute('class');
         $node->setAttribute('class', implode(' ', $classes));
+        // The structural class is what NAMES the element - `tabs` is why the
+        // wrapper is called "Tabs" - so the derived-name test has to see it even
+        // while it is lifted off the node for the attribute writer's benefit.
+        // Without this the name is unrecognizable exactly on the constructs that
+        // carry one (markup-carve/carve#1500).
+        $this->structuralClassInProgress = $structuralClass;
         try {
             return $this->formatBlockAttributes($node);
         } finally {
             $node->setAttribute('class', $originalClass);
+            $this->structuralClassInProgress = null;
         }
     }
 
-    protected function hasOnlySupportedFigureContent(DOMElement $node): bool
+    /**
+     * The `<img>` a figure captions, found by what its body WRITES.
+     */
+    protected function figureImageTarget(DOMElement $node): ?DOMElement
+    {
+        $direct = $this->findFirstDirectChildByTagName($node, 'img');
+        if ($this->hasOnlySupportedFigureContent($node) && $direct instanceof DOMElement) {
+            // GUARDED, and it could not be until the generic path stopped
+            // running an inline body into the caption (carve-php#1676). A
+            // caption binds to the BLOCK above it, so a target that wrote no
+            // image swallowed the marker as ordinary text:
+            // `<figure><img src=""><figcaption>cap</figcaption></figure>` wrote
+            // `a` and then `^ cap`, and re-read as ONE paragraph holding the
+            // literal characters `^ cap`. While carve-php#1672 was in flight
+            // this branch was left alone, because the generic path would have
+            // written `acap` - one invented word - which is a worse addition,
+            // not a fix. Both ends are closed now, so the guard applies to the
+            // direct spelling and the wrapped one alike.
+            return $this->importImageSpelling($direct) === null ? null : $direct;
+        }
+
+        $body = $this->soleFigureBodyElement($node);
+        if ($body === null || strtolower($body->tagName) === 'img') {
+            return null;
+        }
+
+        $image = $this->soleImportImageDescendant($body);
+        if ($image === null) {
+            return null;
+        }
+
+        // THE WHOLE PROBE IS THE TRIAL, not just the body write. Asking an
+        // `<img>` what it writes registers a reference definition when it
+        // carries one, so the spelling question has to sit inside the trial too
+        // - see the note on `importTrialWrite()` for the dangling definition
+        // that escaped when it did not.
+        return $this->importTrialWrite(function () use ($body, $image): ?DOMElement {
+            $spelling = $this->importImageSpelling($image);
+
+            return $spelling !== null && trim($this->processNode($body)) === $spelling ? $image : null;
+        });
+    }
+
+    /**
+     * Record the `<figure>` elements the target was reached THROUGH.
+     */
+    protected function recordFiguresPassedOverForTheTarget(DOMElement $figure, DOMElement $target): void
+    {
+        for ($current = $target->parentNode; $current instanceof DOMElement; $current = $current->parentNode) {
+            if ($current === $figure) {
+                return;
+            }
+            if (strtolower($current->tagName) === 'figure') {
+                $this->unwrappedFigures[$this->conversionNodePath($current)] = true;
+            }
+        }
+    }
+
+    /**
+     * What an `<img>` writes, and `null` when what it writes is not an IMAGE.
+     *
+     * A CAPTION NEEDS SOMETHING TO BIND TO. `^ cap` attaches to the block above
+     * it, so a target that wrote no block swallows the marker as ordinary text:
+     * `<figure><img src=""><figcaption>cap</figcaption></figure>` wrote
+     * `a` then `^ cap` and re-read as ONE PARAGRAPH holding the literal
+     * characters `^ cap`. That is an ADDITION, which markup-carve/carve#1636 forbids
+     * outright - a declared ceiling covers what an import LOSES, never text it
+     * invents - so a figure whose body writes no image takes the generic path
+     * and loses the binding instead.
+     *
+     * {@see self::processImage()} has four returns and only two of them are an
+     * image: the inline `![alt](src)` and the reference `![alt][label]`. The
+     * other two write no image at all - a `src` naming no destination unwraps to
+     * the alt text, and an alt the source cannot carry falls back to raw HTML -
+     * so the prefix is the test rather than a copy of those two conditions,
+     * which would go stale the moment a third return was added.
+     */
+    protected function importImageSpelling(DOMElement $image): ?string
+    {
+        $written = trim($this->processImage($image));
+
+        return str_starts_with($written, '![') ? $written : null;
+    }
+
+    /**
+     * The figure's one content child, when it has exactly one.
+     *
+     * Whitespace between the tags is layout rather than content (PART 11 §7),
+     * and the `<figcaption>` is the caption slot rather than the body, so
+     * neither disqualifies a figure from having a single body element.
+     */
+    protected function soleFigureBodyElement(DOMElement $node): ?DOMElement
+    {
+        $body = null;
+        foreach ($node->childNodes as $child) {
+            if ($child instanceof DOMElement) {
+                if (strtolower($child->tagName) === 'figcaption') {
+                    continue;
+                }
+                if ($body !== null) {
+                    return null;
+                }
+                $body = $child;
+
+                continue;
+            }
+            if ($child instanceof DOMText && trim($child->wholeText) !== '') {
+                return null;
+            }
+        }
+
+        return $body;
+    }
+
+    /**
+     * The one `<img>` in a subtree, when the subtree holds exactly one.
+     *
+     * AN EARLY EXIT, NOT A BOUND, and the distinction was measured rather than
+     * assumed: relaxing this to "the first image" changes nothing any test can
+     * see, because a body holding two images does not write one image's
+     * spelling and the comparison in {@see self::figureImageTarget()} rejects
+     * it anyway. What this saves is the trial write on a subtree that obviously
+     * cannot be the shape. The bound itself is the comparison.
+     */
+    protected function soleImportImageDescendant(DOMElement $node): ?DOMElement
+    {
+        $images = $node->getElementsByTagName('img');
+        if ($images->length !== 1) {
+            return null;
+        }
+        $image = $images->item(0);
+
+        return $image instanceof DOMElement ? $image : null;
+    }
+
+    /**
+     * Ask what a node WRITES, and leave nothing behind for having asked.
+     *
+     * @template TResult
+     *
+     * @param \Closure(): TResult $ask
+     *
+     * @return TResult
+     */
+    protected function importTrialWrite(Closure $ask): mixed
+    {
+        $listDepth = $this->listDepth;
+        $inPre = $this->inPre;
+        $preserveTextWhitespace = $this->preserveTextWhitespace;
+        $referenceDefinitions = $this->referenceDefinitions;
+        $footnoteDefinitions = $this->footnoteDefinitions;
+        $noteReferenceTargets = $this->noteReferenceTargets;
+        $abbreviationDefinitions = $this->abbreviationDefinitions;
+        $abbreviationMap = $this->abbreviationMap;
+        $captionFlattenDiagnostics = $this->captionFlattenDiagnostics;
+        $loneImageParagraphs = $this->loneImageParagraphs;
+        $unwrappedFigures = $this->unwrappedFigures;
+        $captionedTableFigures = $this->captionedTableFigures;
+        $unwrappedBlockContainers = $this->unwrappedBlockContainers;
+
+        try {
+            return $ask();
+        } finally {
+            $this->listDepth = $listDepth;
+            $this->inPre = $inPre;
+            $this->preserveTextWhitespace = $preserveTextWhitespace;
+            $this->referenceDefinitions = $referenceDefinitions;
+            $this->footnoteDefinitions = $footnoteDefinitions;
+            $this->noteReferenceTargets = $noteReferenceTargets;
+            $this->abbreviationDefinitions = $abbreviationDefinitions;
+            $this->abbreviationMap = $abbreviationMap;
+            $this->captionFlattenDiagnostics = $captionFlattenDiagnostics;
+            $this->loneImageParagraphs = $loneImageParagraphs;
+            $this->unwrappedFigures = $unwrappedFigures;
+            $this->captionedTableFigures = $captionedTableFigures;
+            $this->unwrappedBlockContainers = $unwrappedBlockContainers;
+        }
+    }
+
+    /**
+     * The tag names of a figure's content children, or null if it holds stray text.
+     *
+     * The caption is not content - it is what the content is captioned WITH -
+     * so it is skipped, and layout-only text between the children is skipped
+     * too. Anything else at text level means the figure is holding words of its
+     * own, which no target arm can carry, and null says so rather than a list
+     * that looks clean.
+     *
+     * @param \DOMElement $node
+     *
+     * @return list<string>|null
+     */
+    protected function figureContentChildren(DOMElement $node): ?array
     {
         $contentChildren = [];
         foreach ($node->childNodes as $child) {
             if (!($child instanceof DOMElement)) {
                 if (trim($child->textContent) !== '') {
-                    return false;
+                    return null;
                 }
 
                 continue;
@@ -5132,11 +8411,95 @@ class HtmlToCarve
             $contentChildren[] = strtolower($child->tagName);
         }
 
-        if (count($contentChildren) !== 1) {
+        return $contentChildren;
+    }
+
+    protected function hasOnlySupportedFigureContent(DOMElement $node): bool
+    {
+        $contentChildren = $this->figureContentChildren($node);
+
+        return $contentChildren !== null
+            && count($contentChildren) === 1
+            && in_array($contentChildren[0], ['img', 'blockquote', 'pre'], true);
+    }
+
+    /**
+     * Does this `<table>` already fill Carve's one caption slot?
+     *
+     * A `^ ` line on a table becomes the table's OWN `<caption>` rather than a
+     * `<figcaption>` beside it, so a table that arrived with a `<caption>` has
+     * taken the slot before the wrapping figure gets to ask for it. Empty is
+     * not taken: `<caption></caption>` writes no `^ ` line, so the slot is free
+     * and the ordinary rebuild below applies unchanged.
+     */
+    protected function tableCaptionsItself(DOMElement $table): bool
+    {
+        $caption = $this->findFirstDirectChildByTagName($table, 'caption');
+
+        return $caption instanceof DOMElement && $this->captionSpellsSomething($caption);
+    }
+
+    /**
+     * TWO CAPTIONS AND ONE SLOT (ruling `markup-carve/carve-js#1488`).
+     *
+     * @return string|null
+     */
+    protected function figureCaptionDetachedFromTheTable(
+        DOMElement $node,
+        DOMElement $caption,
+        string $written,
+    ): ?string {
+        if (!$this->writtenTableCarriesACaption($written)) {
+            return null;
+        }
+
+        // THE CAPTION'S CONTENT AS ORDINARY BLOCKS, which is what this engine
+        // already does wherever a `<figcaption>` lands outside a caption slot
+        // ({@see self::processGenericFigureContent()}): the paragraph it becomes
+        // can hold a list, and flattening one to inline would destroy structure
+        // the output can carry.
+        $detached = trim($this->processChildren($caption));
+
+        // A CAPTION THAT CONVERTS TO NOTHING WAS NOT DETACHED, so it does not
+        // get the row saying it was. What happened is the ORDINARY rebuild: the
+        // table keeps its caption, the wrapper is gone, and
+        // `structure-unspellable` is the row for that.
+        if ($detached === '') {
+            $this->captionedTableFigures[$this->conversionNodePath($node)] = true;
+
+            return "\n" . $this->formatBlockAttributes($node) . ltrim($written, "\n") . "\n";
+        }
+
+        $this->detachedFigureCaptions[$this->conversionNodePath($caption)] = true;
+
+        return "\n" . $this->formatBlockAttributes($node) . ltrim($written, "\n")
+            . "\n" . $detached . "\n\n";
+    }
+
+    /**
+     * Did the written table take Carve's one caption slot?
+     *
+     * A pipe row starts with `|` and a row attribute line with `{`, so a line
+     * opening with `^ ` in a written table is its caption line and nothing else.
+     */
+    protected function writtenTableCarriesACaption(string $written): bool
+    {
+        return preg_match('/^\^ /m', $written) === 1;
+    }
+
+    /**
+     * Does this figure rebuild as a table carrying its caption?
+     *
+     * @param \DOMElement $node
+     */
+    protected function figureRebuildsAsCaptionedTable(DOMElement $node): bool
+    {
+        $caption = $this->findFirstDirectChildByTagName($node, 'figcaption');
+        if (!$caption instanceof DOMElement || !$this->captionSpellsSomething($caption)) {
             return false;
         }
 
-        return in_array($contentChildren[0], ['img', 'blockquote', 'pre'], true);
+        return $this->figureContentChildren($node) === ['table'];
     }
 
     protected function processGenericFigureContent(DOMElement $node): string
@@ -5151,7 +8514,17 @@ class HtmlToCarve
                 // would destroy structure the output can hold.
                 $captionText = trim($this->processChildren($child));
                 if ($captionText !== '') {
-                    $output .= $captionText . "\n\n";
+                    // AND IT IS A BLOCK OF ITS OWN, which is what was missing
+                    // (carve-php#1676). A figure body that writes INLINE content
+                    // leaves no block boundary behind it, so appending the
+                    // caption ran the two together: `<figure><span>b</span>` and
+                    // a caption of `cap` wrote `bcap`, one invented word, and a
+                    // link-wrapped image wrote `[![a](i.png)](u)cap`. A loss
+                    // inside a declared ceiling is permitted; text the input
+                    // never held is not (markup-carve/carve#1636). A BLOCK body
+                    // already ended in a blank line, so this changes nothing
+                    // there.
+                    $output = $this->appendImportBlock($output, $captionText);
                 }
 
                 continue;
@@ -5164,15 +8537,53 @@ class HtmlToCarve
     }
 
     /**
+     * Put one block after whatever has been written, with a boundary between.
+     *
+     * SEPARATE ONLY AT THE JOIN, never between everything. Consecutive INLINE
+     * children of a figure body are ONE run - `<span>b</span><em>c</em>` writes
+     * `b{/c/}` and must keep writing it - so a helper that blank-lined every
+     * contribution would break the body apart while fixing the caption. This
+     * inserts a boundary at the one place a block genuinely starts.
+     */
+    protected function appendImportBlock(string $output, string $block): string
+    {
+        if ($output !== '' && !str_ends_with($output, "\n\n")) {
+            $output = rtrim($output, "\n") . "\n\n";
+        }
+
+        return $output . $block . "\n\n";
+    }
+
+    /**
+     * The `#id` slot's key in the writer's slot map.
+     *
+     * Neither key can collide with a key-value slot, because a key-value slot
+     * is keyed by an HTML attribute NAME and no HTML attribute name may hold a
+     * `#` or a `.`.
+     *
+     * @var string
+     */
+    protected const ATTR_SLOT_ID = '#id';
+
+    /**
+     * The `.class` slot's key in the writer's slot map. One slot, however many
+     * classes it writes - they merge into a single run.
+     *
+     * @var string
+     */
+    protected const ATTR_SLOT_CLASS = '.class';
+
+    /**
      * Format element attributes as Djot block attribute syntax.
      * Returns empty string if no relevant attributes.
      *
      * @param \DOMElement $node The element to extract attributes from
      * @param array<string> $skipAttrs Additional attributes to skip for this element
+     * @param bool $elementSlotOrder Take the slot order from the element's own attribute order
      *
      * @return string Djot attribute block like "{#id .class key=value}\n" or ""
      */
-    protected function formatBlockAttributes(DOMElement $node, array $skipAttrs = []): string
+    protected function formatBlockAttributes(DOMElement $node, array $skipAttrs = [], bool $elementSlotOrder = false): string
     {
         // Inside a cell there is no line for a block attribute block to sit on,
         // so it would be written as literal text. The attribute is dropped
@@ -5182,7 +8593,7 @@ class HtmlToCarve
             return '';
         }
 
-        $attrs = $this->getElementAttributes($node, $skipAttrs);
+        $attrs = $this->getElementAttributes($node, $skipAttrs, $elementSlotOrder);
         if (!$attrs) {
             return '';
         }
@@ -5214,29 +8625,33 @@ class HtmlToCarve
      *
      * @param \DOMElement $node The element to extract attributes from
      * @param array<string> $skipAttrs Additional attributes to skip
+     * @param bool $elementSlotOrder Take the slot order from the element's own attribute order
      *
      * @return string Formatted attributes (without braces) or empty string
      */
-    protected function getElementAttributes(DOMElement $node, array $skipAttrs = []): string
+    protected function getElementAttributes(DOMElement $node, array $skipAttrs = [], bool $elementSlotOrder = false): string
     {
-        $parts = [];
+        $slots = [];
         $allSkip = $skipAttrs;
 
         // Process id first
-        $id = $node->getAttribute('id');
-        if ($id !== '') {
-            $parts[] = '#' . $id;
+        if (!in_array('id', $allSkip, true)) {
+            $idPart = $this->idAttributePart($node);
+            if ($idPart !== null) {
+                $slots[self::ATTR_SLOT_ID] = [$idPart];
+            }
         }
 
         // Process class (if not skipped)
         if (!in_array('class', $allSkip, true)) {
+            $classParts = [];
             $class = $node->getAttribute('class');
             if ($class !== '') {
                 $classes = preg_split('/\s+/', trim($class));
                 if ($classes) {
                     foreach ($classes as $c) {
                         if ($c !== '') {
-                            $parts[] = '.' . $c;
+                            $classParts[] = '.' . $c;
                         }
                     }
                 }
@@ -5244,9 +8659,19 @@ class HtmlToCarve
 
             $alignmentClass = $this->extractAlignmentClass($node);
             if ($alignmentClass !== null) {
-                $parts[] = '.' . $alignmentClass;
+                $classParts[] = '.' . $alignmentClass;
+            }
+            if ($classParts !== []) {
+                $slots[self::ATTR_SLOT_CLASS] = $classParts;
             }
         }
+
+        // The keys a mapped CSS declaration fills, read BEFORE the loop. CSS
+        // beats the presentational attribute in HTML, and it has to beat it in
+        // BOTH source orders - reading it as the loop reached `style` let
+        // `<td align="right" style="text-align:left">` keep both, because the
+        // attribute had already been written by then.
+        $styleMapped = in_array('style', $allSkip, true) ? [] : $this->mappedStyleSlots($node);
 
         // Process other attributes
         /** @var \DOMAttr $attr */
@@ -5258,20 +8683,110 @@ class HtmlToCarve
             if ($name === 'id' || $name === 'class') {
                 continue;
             }
+            if (strtolower($name) === 'style' && !in_array($name, $allSkip, true)) {
+                // A DECLARATION THIS ENGINE CAN SPELL IS NOT A LOSS. `style` was
+                // refused wholesale, so a cell carrying `text-align:right` came
+                // back unaligned - for a value this converter's own renderer
+                // writes from `{align=right}`, byte for byte
+                // (markup-carve/carve#1741). A cell whose column marker already
+                // carries the alignment passes `style` in $skipAttrs and lands
+                // above, so the same information is never spelled twice.
+                foreach ($this->mappedStyleAttributes($node) as $key => $mapped) {
+                    $slots[$key] = [$key . '=' . $this->quoteAttributeValue($mapped)];
+                }
+
+                continue;
+            }
             if (in_array($name, $allSkip, true) || $this->isStrippedImportAttribute($name)) {
+                continue;
+            }
+            if (isset($styleMapped[$name])) {
                 continue;
             }
 
             $value = $attr->value;
+            if ($this->isDerivedAccessibleName($node, $name, $value)) {
+                continue;
+            }
             if ($value === '') {
                 // Boolean attribute
-                $parts[] = $name;
+                $slots[$name] = [$name];
             } else {
-                $parts[] = $name . '=' . $this->quoteAttributeValue($value);
+                $slots[$name] = [$name . '=' . $this->quoteAttributeValue($value)];
+            }
+        }
+
+        $order = $elementSlotOrder ? $this->slotOrderFromElement($node, $slots) : array_keys($slots);
+
+        $parts = [];
+        foreach ($order as $slot) {
+            foreach ($slots[$slot] as $part) {
+                $parts[] = $part;
             }
         }
 
         return implode(' ', $parts);
+    }
+
+    /**
+     * The `#id` slot's written form, or null when the element carries no id.
+     *
+     * PRESENT, NOT NON-EMPTY. An explicit `id=""` is not an absent id: it wins
+     * verbatim and SUPPRESSES the auto slug, and this engine's own renderer
+     * writes `<h1 id="">` back for it. Asking `getAttribute('id') !== ''` could
+     * not tell the two apart - `getAttribute()` answers `''` for both - so the
+     * import dropped the empty id and the re-render gave the heading the anchor
+     * its source explicitly suppressed (carve-php#1698). The loss was in the
+     * VALUE test, which is why it happened beside a class too, where carve-js's
+     * own truthiness defect did not reach.
+     *
+     * An empty id has no `#` spelling, so it rides the key-value slot as
+     * `id=""` - the form carve-js and carve-rs write, and the one this engine's
+     * parser reads back into an explicit empty id.
+     */
+    protected function idAttributePart(DOMElement $node): ?string
+    {
+        if (!$node->hasAttribute('id')) {
+            return null;
+        }
+
+        $id = $node->getAttribute('id');
+
+        return $id === '' ? 'id=' . $this->quoteAttributeValue($id) : '#' . $id;
+    }
+
+    /**
+     * The writer's slot order for $slots, READ OFF THE ELEMENT'S OWN ATTRIBUTE
+     * ORDER.
+     *
+     * @param \DOMElement $node
+     * @param array<string, array<int, string>> $slots
+     *
+     * @return list<string>
+     */
+    protected function slotOrderFromElement(DOMElement $node, array $slots): array
+    {
+        $order = [];
+        /** @var \DOMAttr $attr */
+        foreach ($node->attributes as $attr) {
+            $name = $attr->name;
+            $slot = match ($name) {
+                'id' => self::ATTR_SLOT_ID,
+                'class' => self::ATTR_SLOT_CLASS,
+                default => $name,
+            };
+            if (isset($slots[$slot]) && !in_array($slot, $order, true)) {
+                $order[] = $slot;
+            }
+        }
+
+        foreach (array_keys($slots) as $slot) {
+            if (!in_array($slot, $order, true)) {
+                $order[] = $slot;
+            }
+        }
+
+        return $order;
     }
 
     protected function formatCaptionText(string $captionText): string
@@ -5341,21 +8856,31 @@ class HtmlToCarve
     }
 
     /**
-     * Process the footnotes endnotes section and extract definitions
+     * Rebuild the footnote definitions an endnotes section holds, or refuse the
+     * section entirely.
+     *
+     * @return string|null The source for this section, or null when no note was
+     *   rebuilt and the ordinary section policy should have it.
      */
-    protected function processEndnotesSection(DOMElement $node): string
+    protected function processEndnotesSection(DOMElement $node): ?string
     {
         // Find the <ol> containing footnote definitions
         $ol = $this->findFirstDirectChildByTagName($node, 'ol');
         if (!$ol instanceof DOMElement) {
-            return '';
+            return null;
         }
 
         // Process each <li> footnote definition
         $listItems = $this->getDirectChildElementsByTagName($ol, 'li');
-        foreach ($listItems as $li) {
-            // Skip inline footnotes (handled separately)
+        $rebuilt = [];
+        foreach ($listItems as $index => $li) {
+            // Skip inline footnotes (handled separately). They are CONSUMED, not
+            // refused: the reference site carries the note's whole content, so
+            // the item here is a copy of something already in the document and
+            // leaving it behind would print it twice.
             if ($li->hasAttribute('data-djot-inline-footnote')) {
+                $rebuilt[$index] = true;
+
                 continue;
             }
 
@@ -5371,15 +8896,189 @@ class HtmlToCarve
                 }
             }
 
+            if (!$this->endnoteHasReference($li, $label)) {
+                continue;
+            }
+
             // Extract content, removing the backlink
             $content = $this->processFootnoteContent($li);
             if ($content !== '') {
                 $this->footnoteDefinitions[$label] = $content;
+                $rebuilt[$index] = true;
             }
         }
 
-        // Return empty - footnote definitions are appended at the end
-        return '';
+        if ($rebuilt === []) {
+            return null;
+        }
+
+        if (count($rebuilt) === count($listItems)) {
+            // Every note left; the definitions are appended at the end and the
+            // separator went with them.
+            //
+            // THE POSITION IS MEANING, so it is kept. Definitions collect to
+            // document level whatever the source said, so a section with
+            // content after it would otherwise re-render past that content -
+            // the same characters in the wrong order, with nothing to say so.
+            // Carve spells the position, and `docs/html-import.md` - "An
+            // endnotes section keeps the position it was written at" - has the
+            // import write the placement directive where the section sat.
+            //
+            // Nothing is reported: this is not `structure-unspellable`, since
+            // the language HAS the spelling, which is the whole argument.
+            //
+            // A SECTION THAT IS LAST WRITES NO DIRECTIVE. The definitions
+            // already render there, so the directive would put a construct in
+            // the source that the input did not distinguish.
+            if ($this->hasContentAfterEndnotesSection($node)) {
+                return "::: footnotes\n\n:::\n\n";
+            }
+
+            return '';
+        }
+
+        return $this->processNode($this->endnotesRemainder($ol, $rebuilt));
+    }
+
+    /**
+     * Does anything a reader would see follow this endnotes section?
+     *
+     * The question the placement directive turns on. A section with nothing
+     * after it already renders where the definitions land, so the import writes
+     * no directive; a section with content after it needs one, or the re-render
+     * puts the notes past that content.
+     *
+     * WALKED UP THE ANCESTORS, not only across the section's own siblings: a
+     * section wrapped in a `<div>` that has a paragraph after the wrapper is
+     * still not last, and reading one level would have called it last and moved
+     * the notes past that paragraph.
+     *
+     * WHAT IS WRITTEN, not what is present. Whitespace-only text, comments and
+     * an element `writesNothing()` recognizes - a `<script>`, an empty `<p>` -
+     * all put nothing in the source, so a section they follow is still last and
+     * still writes no directive. This is the same question
+     * `precedingSiblingThatWritesSomething()` asks in the other direction, and
+     * it is asked through the same helper so the two cannot drift.
+     *
+     * `writesNothing()` is conservative the way this caller needs: it treats
+     * what it does not recognize as writing something. Reading a written
+     * element as silent would move the notes past content a reader can see,
+     * where the other error only writes a directive the input did not need.
+     */
+    protected function hasContentAfterEndnotesSection(DOMElement $node): bool
+    {
+        $current = $node;
+        while ($current instanceof DOMElement) {
+            for ($sibling = $current->nextSibling; $sibling !== null; $sibling = $sibling->nextSibling) {
+                if ($sibling instanceof DOMComment) {
+                    continue;
+                }
+
+                if ($sibling instanceof DOMText) {
+                    if (trim($sibling->textContent) === '') {
+                        continue;
+                    }
+
+                    return true;
+                }
+
+                if ($sibling instanceof DOMElement && $this->writesNothing($sibling)) {
+                    continue;
+                }
+
+                return true;
+            }
+
+            $parent = $current->parentNode;
+            $current = $parent instanceof DOMElement ? $parent : null;
+        }
+
+        return false;
+    }
+
+    /**
+     * The endnotes `<ol>` with the items that became footnote definitions taken
+     * out of it, so what is left is emitted as the list it is.
+     *
+     * A CLONE, because the items are only gone from THIS reading: the loss
+     * report walks the original tree to ask what each element's attributes did,
+     * and an element removed from under it would be an element it could not
+     * find.
+     *
+     * @param \DOMElement $ol
+     * @param array<int, true> $rebuilt Indexes of the direct `<li>` children
+     *   that became footnote definitions.
+     */
+    protected function endnotesRemainder(DOMElement $ol, array $rebuilt): DOMElement
+    {
+        $clone = $ol->cloneNode(true);
+        if (!$clone instanceof DOMElement) {
+            return $ol;
+        }
+
+        foreach ($this->getDirectChildElementsByTagName($clone, 'li') as $index => $li) {
+            if (isset($rebuilt[$index])) {
+                $li->parentNode?->removeChild($li);
+            }
+        }
+
+        return $clone;
+    }
+
+    /**
+     * Is there a `role="doc-noteref"` reference in this document for the note
+     * this `<li>` holds?
+     *
+     * THE ROLE, not the shape of the anchor. A reference is authored semantics
+     * (PART 9 §16a writes it, and every producer whose HTML imports as
+     * footnotes without an adapter writes it), where an anchor pointing at the
+     * item is only a link - so the same signal the rest of this converter reads
+     * decides whether the definition has a reader.
+     *
+     * The `#fn{label}` spelling is checked beside the item's own `id` for the
+     * round-trip case, where `data-djot-footnote-label` carries an authored
+     * label and the rendered `id` is derived from it.
+     */
+    protected function endnoteHasReference(DOMElement $li, string $label): bool
+    {
+        $targets = $this->noteReferenceTargets($li->ownerDocument);
+        $id = $li->getAttribute('id');
+
+        return ($id !== '' && isset($targets['#' . $id])) || isset($targets['#fn' . $label]);
+    }
+
+    /**
+     * Every fragment a `role="doc-noteref"` anchor in this document points at,
+     * as a set.
+     *
+     * Collected ONCE per document rather than per note: a section of N notes
+     * asked about M references is N*M anchor reads, and an endnotes section is
+     * exactly the document that has many of both.
+     *
+     * @return array<string, true>
+     */
+    protected function noteReferenceTargets(?DOMDocument $document): array
+    {
+        if ($this->noteReferenceTargets !== null) {
+            return $this->noteReferenceTargets;
+        }
+        if ($document === null) {
+            return [];
+        }
+
+        $targets = [];
+        $xpath = new DOMXPath($document);
+        /** @var \DOMNodeList<\DOMElement> $anchors */
+        $anchors = $xpath->query('//a[@role="doc-noteref"]');
+        foreach ($anchors as $anchor) {
+            $href = $anchor->getAttribute('href');
+            if (str_starts_with($href, '#')) {
+                $targets[$href] = true;
+            }
+        }
+        $this->noteReferenceTargets = $targets;
+
+        return $targets;
     }
 
     /**
@@ -6198,6 +9897,19 @@ class HtmlToCarve
      * `[a \\\\ b]` for a label containing one backslash. The raw `alt` attribute
      * has NOT been through that path, so its call site doubles first.
      */
+
+    /**
+     * Harden a label whose text would open a NOTE REFERENCE.
+     *
+     * @param string $text The label text, already escaped as prose.
+     *
+     * @return string The label, with a colliding caret escaped.
+     */
+    protected function escapeNoteReferenceLabel(string $text): string
+    {
+        return preg_match('/^\\^[^\\]\\r\\n]/u', $text) === 1 ? '\\' . $text : $text;
+    }
+
     protected function escapeLinkOrImageLabel(string $text): string
     {
         return str_replace(
@@ -6220,6 +9932,58 @@ class HtmlToCarve
         return strpbrk($alt, '[]\\') !== false;
     }
 
+    /**
+     * Turn each boundary sentinel line into the three blank lines PART 9
+     * §11 N1a spells the hard list boundary with.
+     *
+     * WHATEVER SITS TO THE SENTINEL'S LEFT IS THE PREFIX, and the blank lines
+     * are written with it: inside a block quote the boundary is three `>` lines,
+     * not three empty ones, which would end the quote instead of splitting the
+     * list inside it. That is why the sentinel opens a line rather than joining
+     * two - every container that indents line by line has already prefixed it
+     * by the time this runs.
+     *
+     * The blank line the walk left on either side is absorbed, so the run is
+     * exactly three however the two lists were laid out - a nested pair arrives
+     * with none, a top-level pair with one on each side.
+     *
+     * @param list<string> $lines The cleaned-up lines.
+     *
+     * @return list<string> The lines with every sentinel expanded.
+     */
+    protected function expandListBoundaries(array $lines): array
+    {
+        $expanded = [];
+        $dropBlank = null;
+        foreach ($lines as $line) {
+            if ($dropBlank !== null) {
+                $blank = $dropBlank;
+                $dropBlank = null;
+                if (rtrim($line) === $blank) {
+                    continue;
+                }
+            }
+
+            $at = strpos($line, self::LIST_BOUNDARY);
+            if ($at === false) {
+                $expanded[] = $line;
+
+                continue;
+            }
+
+            $prefix = rtrim(substr($line, 0, $at));
+            if ($expanded !== [] && rtrim((string)end($expanded)) === $prefix) {
+                array_pop($expanded);
+            }
+            $expanded[] = $prefix;
+            $expanded[] = $prefix;
+            $expanded[] = $prefix;
+            $dropBlank = $prefix;
+        }
+
+        return $expanded;
+    }
+
     protected function cleanup(string $djot): string
     {
         // Remove leading whitespace from lines (except in code blocks and indented content)
@@ -6229,12 +9993,28 @@ class HtmlToCarve
         $inList = false;
         $inFootnote = false;
         $lineBlockFence = 0;
+        // The width of the `%%%` comment fence currently open, or 0.
+        $commentFence = 0;
         $result = [];
+        // Which emitted lines sit inside a fence, so the blank-line collapse
+        // below can leave their blanks alone.
+        $verbatim = [];
 
         foreach ($lines as $line) {
+            // The boundary sentinel passes through untouched, whatever a
+            // container prefix put to its left. It has to be caught ahead of
+            // every other branch: those trim and re-indent, and the expansion
+            // at the end of this method reads the prefix off this line.
+            if (str_contains($line, self::LIST_BOUNDARY)) {
+                $result[] = $line;
+
+                continue;
+            }
+
             // Track line blocks (::: line-block ... :::) so verse indentation
             // is preserved verbatim - the default branch below ltrims lines.
             if ($lineBlockFence > 0) {
+                $verbatim[count($result)] = true;
                 $result[] = $line;
                 if (preg_match('/^(:{3,})\s*$/', $line, $lbm) === 1 && strlen($lbm[1]) >= $lineBlockFence) {
                     $lineBlockFence = 0;
@@ -6244,13 +10024,42 @@ class HtmlToCarve
             }
             if (preg_match('/^(:{3,})\s+\|/', $line, $lbm) === 1) {
                 $lineBlockFence = strlen($lbm[1]);
+                $verbatim[count($result)] = true;
+                $result[] = $line;
+
+                continue;
+            }
+
+            // A `%%%` COMMENT FENCE IS VERBATIM, like the code fence below and
+            // the line block above (`markup-carve/carve#1709`).
+            //
+            // The default branch of this loop LTRIMS, and a comment's body is
+            // the author's bytes: `<!-- c -->` imports as a fence around ` c `,
+            // and without this the leading space was gone before the source was
+            // returned - the same silent content change the comment rule exists
+            // to stop, one layer down in the writer.
+            //
+            // It could not have shown up before, because no importer path wrote
+            // a `%%%` fence until comments were kept.
+            if ($commentFence > 0) {
+                $verbatim[count($result)] = true;
+                $result[] = $line;
+                if (preg_match('/^(%{3,})[ \t]*$/', $line, $cfm) === 1 && strlen($cfm[1]) >= $commentFence) {
+                    $commentFence = 0;
+                }
+
+                continue;
+            }
+            if (preg_match('/^(%{3,})[ \t]*$/', $line, $cfm) === 1) {
+                $commentFence = strlen($cfm[1]);
+                $verbatim[count($result)] = true;
                 $result[] = $line;
 
                 continue;
             }
 
             // Track code blocks
-            if (str_starts_with(trim($line), '```')) {
+            if ($this->codeFenceDelimiter($line) !== null) {
                 $inCodeBlock = !$inCodeBlock;
                 $result[] = $line;
 
@@ -6258,6 +10067,7 @@ class HtmlToCarve
             }
 
             if ($inCodeBlock) {
+                $verbatim[count($result)] = true;
                 $result[] = $line;
 
                 continue;
@@ -6273,7 +10083,7 @@ class HtmlToCarve
             }
 
             // Track definition lists (`:: term` / `:  definition`)
-            if (str_starts_with($line, ':: ') || str_starts_with($line, ':  ')) {
+            if (str_starts_with($line, ':: ') || preg_match('/^: +/', $line) === 1) {
                 $inDefinitionList = true;
                 $inList = false;
                 $inFootnote = false;
@@ -6282,15 +10092,14 @@ class HtmlToCarve
                 continue;
             }
 
-            // Preserve indentation for list items and track list context.
-            //
-            // An ordered marker is not only decimal: `a.`, `A.`, `iv.` and
-            // `IV.` are markers too, and the parser reads them as such. While
-            // only `\d+\.` was recognized here, an alphabetic or Roman item
-            // fell through to the ltrim branch, so a list nested under one lost
-            // its indentation and dedented out of its parent - which only
-            // showed up once anything emitted those markers.
-            if (preg_match('/^(\s*)([-*+]|\d+\.|[A-Za-z]\.|[ivxlcdm]{2,}\.|[IVXLCDM]{2,}\.)\s/', $line, $m)) {
+            if (
+                preg_match(
+                    '/^(\s*)([-*+]|\d+\.|[A-Za-z]\.|[ivxlcdm]{2,}\.|[IVXLCDM]{2,}\.)'
+                    . '(\{(?:[^{}"\']|"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\')*\})?\s/',
+                    $line,
+                    $m,
+                )
+            ) {
                 $result[] = $line;
                 $inDefinitionList = false;
                 $inList = true;
@@ -6347,10 +10156,22 @@ class HtmlToCarve
             $inFootnote = false;
         }
 
-        $djot = implode("\n", $result);
+        // Normalize runs of blank lines to ONE, but never inside a fence: a
+        // blank line there is content, and collapsing it rewrote the payload -
+        // `<pre><code>a\n\n\nb</code></pre>` came back with one blank line
+        // where the source had two (carve-php#1543).
+        $collapsed = [];
+        $previousWasBlank = false;
+        foreach ($result as $index => $line) {
+            $isVerbatim = isset($verbatim[$index]);
+            if (!$isVerbatim && $line === '' && $previousWasBlank) {
+                continue;
+            }
+            $previousWasBlank = !$isVerbatim && $line === '';
+            $collapsed[] = $line;
+        }
 
-        // Normalize multiple blank lines to max 2 (must run after line processing)
-        $djot = preg_replace("/\n{3,}/", "\n\n", $djot) ?? $djot;
+        $djot = implode("\n", $this->expandListBoundaries($collapsed));
 
         // Remove leading/trailing whitespace
         $djot = trim($djot);

@@ -6,8 +6,10 @@ namespace MarkupCarve\Carve\ProseMirror;
 
 use MarkupCarve\Carve\Extension\Frontmatter;
 use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
+use MarkupCarve\Carve\Node\Block\BlockQuote;
 use MarkupCarve\Carve\Node\Block\CodeBlock;
 use MarkupCarve\Carve\Node\Block\Comment;
+use MarkupCarve\Carve\Node\Block\DefinitionList;
 use MarkupCarve\Carve\Node\Block\Div;
 use MarkupCarve\Carve\Node\Block\Figure;
 use MarkupCarve\Carve\Node\Block\FigureGroup;
@@ -122,22 +124,6 @@ class ProseMirrorRenderer
             'content' => $this->renderBlocks($document->getChildren()),
         ];
 
-        // Abbreviation definitions are DOCUMENT state, not children, so they
-        // never reach renderBlocks and used to vanish across the bridge without
-        // being reported (carve-php#519). The occurrence survives - it is a
-        // `carveAbbreviation` mark carrying its title - but the definition it
-        // came from does not, so the writer emits no `*[ABBR]: ...` line and the
-        // next parse of that source has no abbreviation at all. Every expansion
-        // in the document silently stops working.
-        //
-        // They ride on the doc node's attrs, which is where ProseMirror puts
-        // document-level state. The ordering flag travels with them: it decides
-        // whether the definitions are written before the body or after it, and
-        // it is not recoverable from the map alone.
-        // The MAP cannot carry a term defined twice, and the author wrote both
-        // lines, so the authored list rides along beside it. Reading order
-        // matters on the way back: the list is what the writer prints, and the
-        // map is what resolution uses.
         $abbreviations = $document->getAbbreviations();
         if ($abbreviations !== []) {
             $doc['attrs'] = [
@@ -230,10 +216,7 @@ class ProseMirrorRenderer
             // since nothing would report it. Emit it as the leading child.
             $caption = $node->getCaption();
             if ($caption !== null) {
-                $out['content'] = [
-                    ['type' => 'carveCaption', 'content' => $this->renderInlines($caption->getChildren(), [])],
-                    ...$this->renderTableRows($node),
-                ];
+                $out['content'] = array_merge([['type' => 'carveCaption', 'content' => $this->renderInlines($caption->getChildren(), [])]], $this->renderTableRows($node));
 
                 return $out;
             }
@@ -368,22 +351,11 @@ class ProseMirrorRenderer
         if ($rowspan !== 1) {
             $attrs['rowspan'] = $rowspan;
         }
-        // A BLOCKED span marker is content, not a span. `| < | b |` has no cell
-        // to its left to continue into, so the parser keeps the marker on the
-        // cell and renders it empty - and an empty cell is all the editor saw,
-        // so the writer had nothing to put back and the marker was lost in
-        // silence (carve-php#519, class 7). The resolved spans above are
-        // reconstructed from colspan/rowspan and were never the problem.
-        //
-        // `carveSpanMarker` follows `carveSource`: a lossless escape hatch for
-        // the exact thing the author wrote, which the editor carries but does
-        // not interpret.
-        // The cell's OWN alignment marker, which is what the wire spells as
-        // `textAlign` - the name Tiptap's own table extension uses. Without it
-        // an alignment row crossed as an author attribute and came back as
-        // `|={textAlign=left}`, which is an attribute run rather than a marker.
         if ($cell->hasExplicitAlignment() && $cell->getAlignment() !== TableCell::ALIGN_DEFAULT) {
             $attrs['textAlign'] = $cell->getAlignment();
+        }
+        if ($cell->hasExplicitVerticalAlignment() && $cell->getVerticalAlignment() !== TableCell::VALIGN_DEFAULT) {
+            $attrs['verticalAlign'] = $cell->getVerticalAlignment();
         }
         $marker = $cell->getSpanMarker();
         if ($marker !== null && $marker !== '') {
@@ -511,7 +483,7 @@ class ProseMirrorRenderer
                 $out[] = [
                     'type' => 'text',
                     'text' => $node->getContent(),
-                    'marks' => [...$marks, $ownMark],
+                    'marks' => array_merge($marks, [$ownMark]),
                 ];
 
                 continue;
@@ -537,7 +509,7 @@ class ProseMirrorRenderer
                     continue;
                 }
                 // Descend with this mark added rather than emitting a node.
-                foreach ($this->renderInlines($node->getChildren(), [...$marks, $mark]) as $child) {
+                foreach ($this->renderInlines($node->getChildren(), array_merge($marks, [$mark])) as $child) {
                     $out[] = $child;
                 }
 
@@ -661,6 +633,10 @@ class ProseMirrorRenderer
 
         if ($node instanceof Heading) {
             $attrs['level'] = $node->getLevel();
+        } elseif ($node instanceof BlockQuote && $node->isFenced()) {
+            // Fenced and prefixed quotes share one semantic node, but the
+            // canonical writer preserves the authored spelling.
+            $attrs['carveFenced'] = true;
         } elseif ($node instanceof ThematicBreak) {
             $attrs['carveMarker'] = $node->char;
         } elseif ($node instanceof CodeBlock) {
@@ -670,19 +646,6 @@ class ProseMirrorRenderer
             if ($language !== '') {
                 $attrs['language'] = $language;
             }
-            // The fence's own metadata, kept apart from the author attribute
-            // map (carve-php#519). Both were being lost or duplicated because
-            // the two share a name:
-            //
-            //   ``` php [NPM]        the label vanished - nothing carried it
-            //   ``` php "src/x.php"  came back with a `{title=src/x.php}`
-            //                        attribute line ADDED above the fence,
-            //                        because the structural title reached the
-            //                        editor as a plain `title` attribute and
-            //                        the writer then emitted it in both places
-            //
-            // Same shape as carveTyped / carveAttrs on a div: the payload has
-            // to say which values are the construct's own.
             $header = $node->getHeader();
             if ($header !== null) {
                 $attrs['carveHeader'] = $header;
@@ -721,6 +684,21 @@ class ProseMirrorRenderer
             // Looseness decides whether items render their paragraphs, so it is
             // content, not styling: without it a loose list comes back tight.
             $attrs['carveTight'] = $node->isTight();
+        } elseif ($node instanceof DefinitionList) {
+            // PART 9 §17 L7's consumed `loose` boolean, for the same reason as
+            // `carveTight` above and with one difference: it is UNDERIVABLE
+            // rather than merely lossy. A `<dl>` has no blank-line spelling for
+            // a one-block description at any entry count, so a description that
+            // came back without this key renders its content inline and the
+            // `<p>` the author asked for is gone.
+            //
+            // Set only when SPELLED, matching PART 12 §8's `const: true` shape:
+            // an ordinary definition list derives each wrapper from its
+            // description's block count and gains no key that means nothing to
+            // it.
+            if ($node->isLoose()) {
+                $attrs['carveLoose'] = true;
+            }
         } elseif ($node instanceof ListItem) {
             if ($node->isTask()) {
                 $attrs['checked'] = $node->isCompleted();
@@ -736,6 +714,9 @@ class ProseMirrorRenderer
             // author never wrote.
             if ($node->hasExplicitAlignment() && $node->getAlignment() !== TableCell::ALIGN_DEFAULT) {
                 $attrs['alignment'] = $node->getAlignment();
+            }
+            if ($node->hasExplicitVerticalAlignment() && $node->getVerticalAlignment() !== TableCell::VALIGN_DEFAULT) {
+                $attrs['verticalAlignment'] = $node->getVerticalAlignment();
             }
         } elseif ($node instanceof Image) {
             $attrs['src'] = $node->getSource();
@@ -773,23 +754,6 @@ class ProseMirrorRenderer
             if ($node->isAutolink()) {
                 $attrs['carveAutolink'] = true;
             }
-            // The reference SPELLING, for the one reference class the editor
-            // model can resolve on its own.
-            //
-            // `href` alone is what a link renders by, not what it was written
-            // as, so a collapsed `[text][]` came back as `[text](#some-id)` -
-            // a generated id baked into the source on every pass through the
-            // bridge, which is exactly what `fromHeadingReference` exists to
-            // prevent in the canonical writer (carve-php#1006).
-            //
-            // BOTH reference classes carry their spelling now. A heading
-            // reference resolves against a `heading` node the bridge carries; a
-            // `[text][label]` reference resolves against a
-            // `link_reference_definition`, which the bridge carries as
-            // `carveLinkRefDef` - so in each case writing the reference back
-            // reproduces a working link. The converter re-confirms both against
-            // the tree it rebuilt, and a reference whose anchor is gone falls
-            // back to its inline form rather than becoming prose.
             if ($node->isFromHeadingReference()) {
                 $attrs['carveHeadingRef'] = true;
             }
@@ -889,6 +853,14 @@ class ProseMirrorRenderer
                     if (isset($item[$stringField])) {
                         $encoded[$stringField] = $item[$stringField];
                     }
+                }
+                foreach (['number', 'useIndex'] as $integerField) {
+                    if (isset($item[$integerField])) {
+                        $encoded[$integerField] = $item[$integerField];
+                    }
+                }
+                if (isset($item['pos'])) {
+                    $encoded['pos'] = $item['pos'];
                 }
                 $items[] = $encoded;
             }
@@ -1005,17 +977,6 @@ class ProseMirrorRenderer
     /**
      * The atom a MARK WITH NO CONTENT crosses as, or null when the node has
      * content and travels as a mark on its text.
-     *
-     * A ProseMirror mark cannot span zero characters, so walking the children
-     * of `[]{.x}`, `[](https://example.com)`, `{++}` or `{--}` produced nothing
-     * and the construct simply vanished - a document that was only an empty
-     * link came back EMPTY. The map's `markCarrierNodes` section names the atom
-     * that carries them instead, with the mark it stands for and that mark's
-     * own attributes (markup-carve/carve-grammars#240).
-     *
-     * Only the five the map admits as `markType`. An empty `{==}` highlight is
-     * the same shape with no name on the wire, so it stays a reported loss
-     * rather than becoming a vocabulary this schema does not define.
      *
      * @param \MarkupCarve\Carve\Node\Node $node
      * @param array<string, mixed> $mark

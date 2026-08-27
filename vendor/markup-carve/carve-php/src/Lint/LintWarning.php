@@ -14,12 +14,30 @@ namespace MarkupCarve\Carve\Lint;
 class LintWarning
 {
     public function __construct(
-        public readonly int $line,
-        public readonly int $column,
-        public readonly string $rule,
-        public readonly string $message,
-        public readonly int $start,
-        public readonly int $end,
+        /**
+         * @readonly
+         */
+        public int $line,
+        /**
+         * @readonly
+         */
+        public int $column,
+        /**
+         * @readonly
+         */
+        public string $rule,
+        /**
+         * @readonly
+         */
+        public string $message,
+        /**
+         * @readonly
+         */
+        public int $start,
+        /**
+         * @readonly
+         */
+        public int $end,
     ) {
     }
 

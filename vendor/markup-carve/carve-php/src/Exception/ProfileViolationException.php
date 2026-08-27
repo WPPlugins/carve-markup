@@ -15,7 +15,10 @@ class ProfileViolationException extends RuntimeException
     /**
      * @param list<\MarkupCarve\Carve\ProfileViolation> $violations
      */
-    public function __construct(public readonly array $violations)
+    public function __construct(/**
+     * @readonly
+     */
+    public array $violations)
     {
         $messages = array_map(
             fn (ProfileViolation $v) => $v->getMessage(),

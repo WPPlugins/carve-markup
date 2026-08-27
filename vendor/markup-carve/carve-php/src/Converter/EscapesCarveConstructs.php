@@ -70,21 +70,6 @@ trait EscapesCarveConstructs
      * Double every backslash, for a source language that has no backslash
      * escape of its own.
      *
-     * HTML and BBCode do not: a backslash in their text is a character the
-     * author typed, so it has to survive into Carve, where a backslash IS an
-     * escape. Left alone it is read as one and eats the character after it -
-     * `a \\*b* c` lost its backslash, and `x \\ y` became a non-breaking
-     * space (markup-carve/carve-php#1214).
-     *
-     * Runs FIRST, before any delimiter escaping, which is also what keeps the
-     * already-escaped guard honest: after doubling, every backslash run coming
-     * from source text is EVEN, so a delimiter behind one is correctly seen as
-     * unescaped and still gets its own escape.
-     *
-     * Djot and Markdown do not call this. A backslash there is an escape the
-     * author wrote, and doubling it would render the backslash they meant to
-     * disappear.
-     *
      * @param string $text
      */
     protected function escapeLiteralBackslashes(string $text): string
@@ -192,6 +177,47 @@ trait EscapesCarveConstructs
     }
 
     /**
+     * Escape the BLOCK OPENERS a line begins with, for text declared literal.
+     *
+     * @param string $text
+     */
+    protected function escapeLineInitialBlockSyntax(string $text): string
+    {
+        $lines = explode("\n", $text);
+        foreach ($lines as $index => $line) {
+            if (preg_match('/^([ \t]*)(\S.*)$/', $line, $match) !== 1) {
+                continue;
+            }
+            [, $indent, $rest] = $match;
+
+            if (preg_match('/^([-*_])(?:[ \t]*\1){2,}[ \t]*$/', $rest) === 1) {
+                $lines[$index] = $indent . (preg_replace('/([-*_])/', '\\\\$1', $rest) ?? $rest);
+
+                continue;
+            }
+            if (preg_match('/^(`{3,}|~{3,}|:{3,})/', $rest, $fence) === 1) {
+                $run = (string)preg_replace('/./', '\\\\$0', $fence[1]);
+                $lines[$index] = $indent . $run . substr($rest, strlen($fence[1]));
+
+                continue;
+            }
+            if (preg_match('/^([0-9]{1,9}|[A-Za-z])([.)])([ \t]|$)/', $rest, $ordered) === 1) {
+                $lines[$index] = $indent . $ordered[1] . '\\' . substr($rest, strlen($ordered[1]));
+
+                continue;
+            }
+            // `::` IS THE DEFINITION-LIST TERM, and it is the one opener here
+            // that a shorter run of the fence character spells: `:::` and up is
+            // a fence and was caught above, exactly two colons is a term.
+            if (preg_match('/^(?:[-*](?:[ \t]|$)|#{1,6}[ \t]|>|\||::|%%)/', $rest) === 1) {
+                $lines[$index] = $indent . '\\' . $rest;
+            }
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
      * Escape Carve inline constructs that are literal text in the source.
      *
      * @param string $line
@@ -204,22 +230,6 @@ trait EscapesCarveConstructs
 
         $line = preg_replace_callback('/(^|[ \t])%%(?!%)/', fn (array $match): string => $match[1] . '\%%', $line) ?? $line;
 
-        // Braced forms first, so the bare rules below see an escaped `{` and
-        // leave the delimiter inside it alone instead of escaping it twice.
-        //
-        // Scanned rather than replaced wholesale, because the outer match of a
-        // nested `{^a{,b,}c^}` CONSUMES the inner pair, which would then render
-        // as a subscript inside literal text. The scanner resumes inside each
-        // match so the inner pair is reached. The
-        // already-escaped guard is what makes this terminate: a brace behind an
-        // odd backslash run is skipped, so a pass that escapes nothing leaves
-        // the line unchanged and ends the loop.
-        //
-        // The guard COUNTS the run rather than testing one character, because a
-        // source language without a backslash escape has its backslashes
-        // doubled before this runs. In `\\{^x^}` the brace is real and the two
-        // backslashes are one literal one; a single-character lookbehind read
-        // that as an escaped brace and let the superscript through.
         $bracedDelimiters = $this->bracedDelimiterClass($bracedHandled);
         if ($bracedDelimiters !== '') {
             $line = $this->escapeBracedPairs($line, $bracedDelimiters);
@@ -268,46 +278,35 @@ trait EscapesCarveConstructs
             $line = $this->escapeUnlessAlreadyEscaped('/(?<![A-Za-z0-9_])(?<!(?<!\\\\)\{)_(?![_\s])([^_\n]+?)(?<!\s)_(?![A-Za-z0-9_])/', $line);
         }
 
-        // A TAG is the one construct here that is not a pair: `#x` opens on its
-        // own and needs no closer, so nothing downstream can neutralize it and
-        // the brace-escaping above cannot either - `\{#y#}` still rendered a tag
-        // span inside literal braces (carve-php#1191).
-        //
-        // Source languages do not share it. Djot and Markdown both mean literal
-        // text by `#y`, so every `#word` in their prose became a Carve tag, of
-        // which the braced case was only the rarest instance.
-        //
-        // Mirrors the parser's opener rather than approximating it: a tag opens
-        // on a `#` NOT preceded by an alphanumeric and followed by an
-        // alphanumeric or `-`. That leaves a heading alone, since `# ` is
-        // followed by a space, and leaves `a#y` alone, which is not a tag
-        // either.
-        //
-        // `&` joins the exclusion for a reason the tag rule does not care about
-        // but this trait's callers do: `&#8212;` is a NUMERIC CHARACTER
-        // REFERENCE, and escaping its `#` stops it decoding, so `a &#8212; b`
-        // kept the entity instead of becoming an em dash.
         if (!str_contains($bareHandled, '#')) {
             $line = $this->escapeUnlessAlreadyEscaped('/(?<![A-Za-z0-9&])(?<!(?<!\\\\)\{)#(?=[A-Za-z0-9-])/', $line);
         }
 
-        // A MENTION is the tag's sibling and needs the same rule for the same
-        // reason: it opens on its own, so nothing downstream neutralizes it
-        // (carve-php#1380). None of the source languages here means a mention
-        // by that character, so prose that quotes one came back as a span - a
-        // documentation corpus describing Blade and Alpine turned 22 quoted
-        // directives into mentions across 15 of its 380 documents.
-        //
-        // Mirrors `MentionsExtension`'s opener rather than approximating it: a
-        // mention opens on an `@` NOT preceded by an alphanumeric or `_` and
-        // followed by one of those or `-`. The lookbehind is what leaves an
-        // email address alone, since `foo@bar` has a letter before the `@`.
-        //
-        // No brace guard, unlike the tag: `{@x@}` is not an attribute block and
-        // not a braced pair, so there is nothing above for this rule to
-        // duplicate.
         if (!str_contains($bareHandled, '@')) {
             $line = $this->escapeUnlessAlreadyEscaped('/(?<![A-Za-z0-9_])@(?=[A-Za-z0-9_-])/', $line);
+        }
+
+        // THE SYMBOL SIGIL, the third member of that family and the one that
+        // was missing. `a :rocket: b` came back bare and re-parsed as a
+        // `symbol` node, so under a configured symbol map the prose stopped
+        // being the prose the source held. PART 11 §2 already asks for the
+        // escape - omitting it changes the re-parsed AST - and `:` is already
+        // in §5's candidate set, which is why the tag sigil beside it is
+        // hardened and this one was not.
+        //
+        // ONLY THE OPENING COLON is escaped, because only the opening colon
+        // opens anything: the closing one is preceded by a name character, so
+        // the lookbehind declines it and `a \:rocket: b` is the whole escape.
+        //
+        // Mirrors `InlineParser::parseSymbol()` rather than approximating it: a
+        // symbol opens on a `:` NOT preceded by `_` or an alphanumeric and
+        // followed by a name that closes on another `:`, where the first name
+        // character is a letter, a digit, `+` or `-` and the rest adds `_`.
+        // Matching the CLOSER too is what leaves `a : b : c` alone - a colon
+        // that closes no shortcode opens no symbol - and the lookbehind is what
+        // leaves a URL alone, since `http://x` has a letter before its colon.
+        if (!str_contains($bareHandled, ':')) {
+            $line = $this->escapeUnlessAlreadyEscaped('/(?<![A-Za-z0-9_]):(?=[A-Za-z0-9+-][\w+-]*:)/', $line);
         }
 
         return $line;

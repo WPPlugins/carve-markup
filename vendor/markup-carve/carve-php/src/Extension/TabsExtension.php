@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Extension;
 
+use InvalidArgumentException;
 use MarkupCarve\Carve\CarveConverter;
 use MarkupCarve\Carve\Converter\HtmlToCarve;
 use MarkupCarve\Carve\Event\RenderEvent;
@@ -89,14 +90,32 @@ use MarkupCarve\Carve\Util\StringUtil;
  * </div>
  * ```
  *
+ * The radio inputs are the control: they are what a keyboard reaches and what
+ * a screen reader announces. So they are hidden visually and kept in the focus
+ * order and the accessibility tree - `display: none` or `visibility: hidden`
+ * would remove them from both and leave a tab set that cannot be operated
+ * without a mouse. Because the input itself is invisible, the focus ring is
+ * drawn on the label it controls.
+ *
  * Required CSS:
  * ```css
  * .tabs { display: flex; flex-wrap: wrap; }
- * .tabs-radio { display: none; }
+ * .tabs-radio {
+ *   position: absolute;
+ *   width: 1px;
+ *   height: 1px;
+ *   overflow: hidden;
+ *   clip-path: inset(50%);
+ *   white-space: nowrap;
+ * }
  * .tabs-label {
  *   padding: 0.5rem 1rem;
  *   cursor: pointer;
  *   border-bottom: 2px solid transparent;
+ * }
+ * .tabs-radio:focus-visible + .tabs-label {
+ *   outline: 2px solid currentColor;
+ *   outline-offset: 2px;
  * }
  * .tabs-radio:checked + .tabs-label {
  *   border-bottom-color: currentColor;
@@ -123,9 +142,9 @@ use MarkupCarve\Carve\Util\StringUtil;
  *
  * ```html
  * <div class="tabs" role="tablist">
- *   <button role="tab" id="tabset-1-tab-1" aria-selected="true"
+ *   <button type="button" role="tab" id="tabset-1-tab-1" aria-selected="true"
  *           aria-controls="tabset-1-panel-1" class="tabs-tab">First Tab</button>
- *   <button role="tab" id="tabset-1-tab-2" aria-selected="false"
+ *   <button type="button" role="tab" id="tabset-1-tab-2" aria-selected="false"
  *           aria-controls="tabset-1-panel-2" class="tabs-tab" tabindex="-1">Second Tab</button>
  *   <div role="tabpanel" id="tabset-1-panel-1" aria-labelledby="tabset-1-tab-1"
  *        class="tabs-panel">Content for the first tab.</div>
@@ -181,6 +200,7 @@ use MarkupCarve\Carve\Util\StringUtil;
 class TabsExtension implements ResettableExtensionInterface, StaticRenderExtensionInterface
 {
     use ExtensionAttributesTrait;
+    use SingleSelectionTrait;
 
     /**
      * Output mode: 'css' for CSS-only, 'aria' for ARIA with JS
@@ -211,6 +231,9 @@ class TabsExtension implements ResettableExtensionInterface, StaticRenderExtensi
      * @param string $labelClass CSS class for tab labels/buttons
      * @param string $radioClass CSS class for radio inputs (CSS mode only)
      * @param string $idPrefix Prefix for generated IDs
+     * @param string|null $groupLabel Accessible name for the tab set AS A WHOLE; null takes the render's `labels` map under `tabsGroup`
+     *
+     * @throws \InvalidArgumentException
      */
     public function __construct(
         protected string $mode = self::MODE_CSS,
@@ -219,7 +242,19 @@ class TabsExtension implements ResettableExtensionInterface, StaticRenderExtensi
         protected string $labelClass = 'tabs-label',
         protected string $radioClass = 'tabs-radio',
         protected string $idPrefix = 'tabset',
+        protected ?string $groupLabel = null,
     ) {
+        // AN UNKNOWN MODE IS REFUSED, NOT GUESSED (Extensions §13.1). The
+        // dispatch below was `mode === MODE_ARIA ? aria : css`, so `arai` -
+        // or `'ARIA'` - rendered the CSS mode silently and the host had no way
+        // to find out. §2.5 makes the same call for render modes: a guess turns
+        // a typo into different output nobody asked for.
+        if ($mode !== self::MODE_CSS && $mode !== self::MODE_ARIA) {
+            throw new InvalidArgumentException(
+                'TabsExtension mode must be "' . self::MODE_CSS . '" or "'
+                . self::MODE_ARIA . '", got "' . $mode . '"',
+            );
+        }
     }
 
     public function register(CarveConverter $converter): void
@@ -289,7 +324,7 @@ class TabsExtension implements ResettableExtensionInterface, StaticRenderExtensi
             $body = rtrim($tab['content'], "\n");
             $html .= '  <section class="' . StringUtil::escapeHtml($this->tabClass) . "\">\n"
                 . '  <h3 class="' . StringUtil::escapeHtml($this->labelClass) . '">'
-                . StringUtil::escapeHtml($tab['label']) . "</h3>\n"
+                . $renderer->escapeText($tab['label']) . "</h3>\n"
                 . ($body !== '' ? $body . "\n" : '')
                 . "  </section>\n";
         }
@@ -330,9 +365,12 @@ class TabsExtension implements ResettableExtensionInterface, StaticRenderExtensi
             ];
         }
 
-        // If no tab is explicitly selected, select the first one
-        if ($tabs !== [] && !in_array(true, array_column($tabs, 'selected'), true)) {
-            $tabs[0]['selected'] = true;
+        // EXACTLY ONE TAB IS SELECTED (Extensions §13.5): the first one the
+        // document marks, or the first tab where it marks none. Both branches
+        // are the same statement, which is why they are one.
+        $winner = $this->resolveSelectedIndex(array_column($tabs, 'selected'));
+        foreach (array_keys($tabs) as $index) {
+            $tabs[$index]['selected'] = $index === $winner;
         }
 
         return $tabs;
@@ -465,13 +503,24 @@ class TabsExtension implements ResettableExtensionInterface, StaticRenderExtensi
 
             $html .= '<label for="' . StringUtil::escapeHtml($inputId) . '" ';
             $html .= 'class="' . StringUtil::escapeHtml($this->labelClass) . '">';
-            $html .= StringUtil::escapeHtml($tab['label']);
+            $html .= $renderer->escapeText($tab['label']);
             $html .= "</label>\n";
         }
 
-        // Render all tab panels
+        // Render all tab panels, each NAMED BY ITS OWN TAB (Extensions §13.2).
+        //
+        // Under `css` there are no tab roles, so nothing binds a panel to the
+        // control that reveals it: every radio and label is emitted before
+        // every panel, and the panel itself is anonymous. `group` rather than
+        // `tabpanel` because the control IS a radio, and a `<div>` rather than
+        // a `<section>` because one landmark per panel is N landmarks per set.
+        //
+        // The name is DERIVED from the document - it is the tab's own label -
+        // so per §1.5 it takes no `labels` key, exactly as an admonition title
+        // does not: a translated document translates it once, in the document.
         foreach ($tabs as $tab) {
-            $html .= '<div class="' . StringUtil::escapeHtml($this->tabClass) . '">';
+            $html .= '<div class="' . StringUtil::escapeHtml($this->tabClass) . '"'
+                . ' role="group" aria-label="' . $renderer->escapeAttribute($tab['label']) . '">';
             $html .= "\n" . $tab['content'];
             $html .= "</div>\n";
         }
@@ -521,15 +570,24 @@ class TabsExtension implements ResettableExtensionInterface, StaticRenderExtensi
             $selected = $tab['selected'] ? 'true' : 'false';
             $tabindex = $tab['selected'] ? '' : ' tabindex="-1"';
 
-            $html .= '<button role="tab" id="' . $tabId . '" ';
+            // `type="button"`, NOT the implicit `submit` (Extensions §13.3).
+            // A bare `<button>` is a submit button, so a tab set inside a
+            // `<form>` submitted the form instead of switching panels - the one
+            // interaction the mode exists to provide, traded for the one thing
+            // the page never asked for.
+            $html .= '<button type="button" role="tab" id="' . $tabId . '" ';
             $html .= 'aria-selected="' . $selected . '" ';
             $html .= 'aria-controls="' . $panelId . '" ';
             $html .= 'class="' . StringUtil::escapeHtml($this->labelClass) . '"' . $tabindex . '>';
-            $html .= StringUtil::escapeHtml($tab['label']);
+            $html .= $renderer->escapeText($tab['label']);
             $html .= "</button>\n";
         }
 
-        // Render all tab panels
+        // Render all tab panels. NEITHER `role="group"` NOR A NAME here
+        // (Extensions §13.3): the association already exists, so naming the
+        // panel as well would give one element two accessible names and pull it
+        // out of the `tablist` relationship that is the only reason to be in
+        // this mode. §13.2 is a `css`-mode rule, not "every panel gets a name".
         foreach ($tabs as $index => $tab) {
             $tabId = $tabIds[$index]['tab'];
             $panelId = $tabIds[$index]['panel'];
@@ -552,13 +610,23 @@ class TabsExtension implements ResettableExtensionInterface, StaticRenderExtensi
      */
     protected function buildWrapperAttributes(Div $wrapper, HtmlRenderer $renderer, ?string $role = null): string
     {
+        // The CSS mode has no tab/panel roles to associate, so `group` - a
+        // plain grouping - is all it can honestly claim. The ARIA mode passes
+        // `tablist`. Either way the wrapper takes a NAME, which is the half
+        // that was missing (markup-carve/carve#1468).
         return $this->renderExtensionAttributes(
             $wrapper,
             $renderer,
             [$this->wrapperClass],
             [],
             ['tabs'],
-            $role !== null ? ['role' => $role] : [],
+            $this->groupNameAttributes(
+                $wrapper,
+                $renderer,
+                $role ?? 'group',
+                $this->groupLabel ?? $renderer->label('tabsGroup'),
+            ),
+            'div',
         );
     }
 

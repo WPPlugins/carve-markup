@@ -9,8 +9,20 @@ namespace MarkupCarve\Carve\Node\Block;
  */
 class Paragraph extends BlockNode
 {
+    protected bool $blockImage = false;
+
     public function getType(): string
     {
         return 'paragraph';
+    }
+
+    public function isBlockImage(): bool
+    {
+        return $this->blockImage;
+    }
+
+    public function setBlockImage(bool $blockImage): void
+    {
+        $this->blockImage = $blockImage;
     }
 }

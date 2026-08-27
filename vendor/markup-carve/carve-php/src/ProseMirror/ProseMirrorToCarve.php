@@ -66,6 +66,7 @@ use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Inline\Underline;
 use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\HeadingReferenceCollector;
+use MarkupCarve\Carve\Parser\LabelKey;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
 use ReflectionClass;
 use ReflectionNamedType;
@@ -196,8 +197,8 @@ class ProseMirrorToCarve
         // `carveLinkRefDef` nodes the payload carried. A reference whose
         // definition is gone - or points somewhere else now - is not a link
         // any more once written, so it falls back to its inline form, which
-        // always renders correctly. Labels match exactly, the parser's own
-        // rule ("case-sensitive, no whitespace folding").
+        // always renders correctly. Labels use the parser's shared normalized
+        // key while their authored spelling stays on the node.
         $this->confirmLabelReferences($carveDocument, $this->collectLinkReferenceDefinitions($carveDocument));
 
         // Restore document-level abbreviation definitions (carve-php#519). See
@@ -1068,16 +1069,13 @@ class ProseMirrorToCarve
     {
         $definitions = [];
         if ($node instanceof LinkReferenceDefinition) {
-            $definitions[$node->getLabel()] = $node->getHref();
+            $definitions[LabelKey::normalize($node->getLabel())] = $node->getHref();
         }
 
-        // First definition wins on reparse, so a later duplicate must not
-        // shadow it here either.
+        // Link definitions are last-wins after normalization, as on reparse.
         foreach ($node->getChildren() as $child) {
             foreach ($this->collectLinkReferenceDefinitions($child) as $label => $href) {
-                if (!array_key_exists($label, $definitions)) {
-                    $definitions[$label] = $href;
-                }
+                $definitions[$label] = $href;
             }
         }
 
@@ -1091,7 +1089,7 @@ class ProseMirrorToCarve
     protected function confirmLabelReferences(Node $node, array $definitions): void
     {
         if ($node instanceof Link && !$node->isFromHeadingReference() && $node->getReferenceLabel() !== null) {
-            $href = $definitions[$node->getReferenceLabel()] ?? null;
+            $href = $definitions[LabelKey::normalize($node->getReferenceLabel())] ?? null;
             if ($href === null || $href !== $node->getDestination()) {
                 $this->setState($node, 'referenceLabel', null);
                 $this->setState($node, 'rawReferenceLabel', null);
@@ -1102,7 +1100,7 @@ class ProseMirrorToCarve
 
         // An image resolves by the same definitions; its destination is `src`.
         if ($node instanceof Image && $node->getReferenceLabel() !== null) {
-            $href = $definitions[$node->getReferenceLabel()] ?? null;
+            $href = $definitions[LabelKey::normalize($node->getReferenceLabel())] ?? null;
             if ($href === null || $href !== $node->getSource()) {
                 $this->setState($node, 'referenceLabel', null);
                 $this->setState($node, 'rawReferenceLabel', null);
@@ -1450,16 +1448,31 @@ class ProseMirrorToCarve
                     && !array_key_exists('carveFenceTitle', $attrs) => $this->setState($node, 'header', self::asString($value)),
                 $node instanceof ListBlock && $key === 'start' => $this->setState($node, 'start', self::asInt($value)),
                 $node instanceof ListBlock && in_array($key, ['carveTight', 'tight'], true) => $this->setState($node, 'tight', self::asBool($value)),
+                // PART 9 §17 L7's consumed `loose` boolean. `loose` is accepted
+                // beside the prefixed spelling because that is the name PART 12
+                // §8 gives the field, so a payload built from an AST tree reads
+                // back without a rename.
+                $node instanceof DefinitionList && in_array($key, ['carveLoose', 'loose'], true)
+                    => $this->setState($node, 'loose', self::asBool($value)),
                 $node instanceof ListBlock && $key === 'carveBareMarker' => $this->setState($node, 'bareMarker', self::asBool($value)),
                 $node instanceof ListBlock && in_array($key, ['carveOlType', 'carveListStyle'], true) => $this->setState($node, 'style', self::asString($value)),
                 $node instanceof ListBlock && in_array($key, ['carveDelim', 'carveListMarker'], true) => $this->setState($node, 'marker', self::asString($value)),
                 $node instanceof ThematicBreak && $key === 'carveMarker' => true,
+                $node instanceof BlockQuote && $key === 'carveFenced' => $this->setState(
+                    $node,
+                    'fenced',
+                    self::asBool($value),
+                ),
                 $node instanceof TableCell && $key === 'textAlign' && in_array(
                     self::asString($value),
                     [TableCell::ALIGN_LEFT, TableCell::ALIGN_CENTER, TableCell::ALIGN_RIGHT],
                     true,
                 ) => $this->setState($node, 'alignment', self::asString($value))
                     && $this->setState($node, 'hasExplicitAlignment', true),
+                $node instanceof TableCell && in_array($key, ['verticalAlign', 'verticalAlignment'], true)
+                    && in_array(self::asString($value), [TableCell::VALIGN_TOP, TableCell::VALIGN_MIDDLE, TableCell::VALIGN_BOTTOM], true)
+                    => $this->setState($node, 'verticalAlignment', self::asString($value))
+                    && $this->setState($node, 'hasExplicitVerticalAlignment', true),
                 $node instanceof TableCell && $key === 'colspan' => $this->setState($node, 'colspan', self::asInt($value)),
                 $node instanceof TableCell && $key === 'rowspan' => $this->setState($node, 'rowspan', self::asInt($value)),
                 $node instanceof TableCell && $key === 'carveSpanMarker' => $this->setState(
@@ -1683,6 +1696,28 @@ class ProseMirrorToCarve
             foreach (['locatorLabel', 'locatorValue'] as $stringField) {
                 if (is_string($entry[$stringField] ?? null)) {
                     $item[$stringField] = $entry[$stringField];
+                }
+            }
+            foreach (['number', 'useIndex'] as $integerField) {
+                if (is_int($entry[$integerField] ?? null)) {
+                    $item[$integerField] = $entry[$integerField];
+                }
+            }
+            $position = $entry['pos'] ?? null;
+            if (is_array($position)) {
+                $slots = ['startLine', 'endLine', 'startColumn', 'endColumn', 'startOffset', 'endOffset'];
+                $valid = true;
+                $pos = [];
+                foreach ($slots as $slot) {
+                    if (!is_int($position[$slot] ?? null)) {
+                        $valid = false;
+
+                        break;
+                    }
+                    $pos[$slot] = $position[$slot];
+                }
+                if ($valid) {
+                    $item['pos'] = $pos;
                 }
             }
             $items[] = $item;

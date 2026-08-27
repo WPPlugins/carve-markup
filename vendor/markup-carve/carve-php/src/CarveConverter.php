@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve;
 
 use Closure;
+use InvalidArgumentException;
 use LengthException;
 use LogicException;
 use MarkupCarve\Carve\Ast\AstCodec;
 use MarkupCarve\Carve\Ast\SourceLayout;
 use MarkupCarve\Carve\Ast\TextRunCoalescer;
+use MarkupCarve\Carve\Exception\RenderLossException;
 use MarkupCarve\Carve\Extension\BeforeRenderContext;
 use MarkupCarve\Carve\Extension\BeforeRenderExtensionInterface;
 use MarkupCarve\Carve\Extension\ExtensionInterface;
@@ -23,6 +25,8 @@ use MarkupCarve\Carve\Extension\WikilinksExtension;
 use MarkupCarve\Carve\Filter\ProfileFilter;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Parser\BlockParser;
+use MarkupCarve\Carve\Performance\BorrowedExtensionPlan;
+use MarkupCarve\Carve\Performance\BorrowedHtmlLayout;
 use MarkupCarve\Carve\Renderer\AnsiRenderer;
 use MarkupCarve\Carve\Renderer\CarveRenderer;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
@@ -30,6 +34,7 @@ use MarkupCarve\Carve\Renderer\HtmlRenderer;
 use MarkupCarve\Carve\Renderer\MarkdownRenderer;
 use MarkupCarve\Carve\Renderer\PlainTextRenderer;
 use MarkupCarve\Carve\Renderer\RendererInterface;
+use MarkupCarve\Carve\Renderer\RenderLossAwareRendererInterface;
 use MarkupCarve\Carve\Renderer\RenderMode;
 use MarkupCarve\Carve\Renderer\SmartTypographyMode;
 use MarkupCarve\Carve\Renderer\SoftBreakMode;
@@ -43,6 +48,8 @@ use WeakMap;
  */
 class CarveConverter
 {
+    private bool $borrowedHtmlConfiguration = false;
+
     /**
      * Carve specification version implemented by this library.
      *
@@ -66,7 +73,7 @@ class CarveConverter
      *
      * @var string
      */
-    public const LIB_VERSION = '0.1.5';
+    public const LIB_VERSION = '0.1.6';
 
     protected BlockParser $parser;
 
@@ -210,11 +217,12 @@ class CarveConverter
      * @param \MarkupCarve\Carve\SafeMode|bool|null $safeMode Enable safe mode (true for defaults, SafeMode instance for custom config)
      * @param \MarkupCarve\Carve\Profile|null $profile Profile for feature restriction (null = all features allowed)
      * @param \MarkupCarve\Carve\Renderer\SoftBreakMode|null $softBreakMode How to render soft breaks that remain inside a paragraph (HTML renderer only). For local visible line breaks, use `::: \` or a trailing backslash.
-     @param \MarkupCarve\Carve\Renderer\SmartTypographyMode|bool|null $smartTypography Whether smart typography resolves to glyphs. Passing false keeps the author's source runs, so two hyphens stay two hyphens; true and null are the default. Unlike the options above, this one is NOT HTML-only - it reaches a renderer passed in $renderer too.
+     * @param \MarkupCarve\Carve\Renderer\SmartTypographyMode|bool|null $smartTypography Whether smart typography resolves to glyphs. Passing false keeps the author's source runs, so two hyphens stay two hyphens; true and null are the default. Unlike the options above, this one is NOT HTML-only - it reaches a renderer passed in $renderer too.
      * @param bool $roundTripMode Add data attributes for Djot→HTML→Djot round-trips (HTML renderer only)
      * @param string $mode Render mode: RenderMode::INTERACTIVE (default) or RenderMode::STATIC (HTML renderer only)
      * @param array<string, \Closure(string): string> $renderers Build-time renderers for client-script extensions (math/mermaid/chart), source-to-string, used in static mode
      * @param array<string, string> $symbols Trusted HTML replacements for `:name:` symbols (HTML renderer only)
+     * @param array<string, string> $labels Strings the ENGINE writes rather than the author, keyed as in HtmlRenderer::LABEL_DEFAULTS (HTML renderer only)
      * @param \MarkupCarve\Carve\Parser\BlockParser|null $parser Pre-configured parser (ignores warnings/strict if set)
      * @param \MarkupCarve\Carve\Renderer\RendererInterface|null $renderer Pre-configured renderer (ignores xhtml/safeMode/softBreakMode/roundTripMode if set)
      * @param bool $sourceLines Stamp block elements, li, dt, and dd with a `data-source-line` attribute (1-based source line). Opt-in, for editor scroll-sync; ignored when a pre-configured $parser is supplied.
@@ -231,6 +239,7 @@ class CarveConverter
         string $mode = RenderMode::INTERACTIVE,
         array $renderers = [],
         array $symbols = [],
+        array $labels = [],
         ?BlockParser $parser = null,
         ?RendererInterface $renderer = null,
         bool $sourceLines = false,
@@ -250,7 +259,7 @@ class CarveConverter
         if ($renderer !== null) {
             $this->renderer = $renderer;
         } else {
-            $htmlRenderer = new HtmlRenderer($xhtml, $symbols);
+            $htmlRenderer = new HtmlRenderer($xhtml, $symbols, $labels);
             $this->renderer = $htmlRenderer;
 
             // Configure safe mode
@@ -266,19 +275,6 @@ class CarveConverter
             }
         }
 
-        // SMART TYPOGRAPHY REACHES A RENDERER THE CALLER BUILT.
-        //
-        // The options above are documented as ignored when a renderer is
-        // passed, and that is right for them: xhtml, safeMode and
-        // softBreakMode all describe HTML. This one does not. Every renderer
-        // resolves the same node, and plain text and ANSI are reached in this
-        // engine ONLY by passing the renderer in - so ignoring it there would
-        // leave the documented option silently ineffective on exactly the
-        // targets it matters most for (carve#560).
-        //
-        // The boolean spelling is what the documentation shows and what
-        // carve-js takes; the enum is this engine's own vocabulary. Both are
-        // accepted, as safeMode beside it already accepts SafeMode or bool.
         if ($smartTypography !== null) {
             $typographyMode = $smartTypography instanceof SmartTypographyMode
                 ? $smartTypography
@@ -301,6 +297,22 @@ class CarveConverter
         if ($profile !== null) {
             $this->profileFilter = new ProfileFilter();
         }
+
+        $this->borrowedHtmlConfiguration = !$xhtml
+            && !$warnings
+            && !$strict
+            && ($safeMode === null || $safeMode === false)
+            && $profile === null
+            && $softBreakMode === null
+            && ($smartTypography === null || $smartTypography === true || $smartTypography === SmartTypographyMode::Glyph)
+            && !$roundTripMode
+            && $mode === RenderMode::INTERACTIVE
+            && $renderers === []
+            && $symbols === []
+            && $labels === []
+            && $parser === null
+            && $renderer === null
+            && !$sourceLines;
     }
 
     /**
@@ -351,6 +363,7 @@ class CarveConverter
      */
     public function setSafeMode(SafeMode|bool|null $safeMode): self
     {
+        $this->borrowedHtmlConfiguration = false;
         if (!$this->renderer instanceof HtmlRenderer) {
             return $this;
         }
@@ -379,6 +392,7 @@ class CarveConverter
      */
     public function setRenderMode(string $mode): self
     {
+        $this->borrowedHtmlConfiguration = false;
         $validated = RenderMode::validate($mode);
         if ($this->renderer instanceof HtmlRenderer) {
             $this->renderer->setRenderMode($validated);
@@ -409,6 +423,7 @@ class CarveConverter
      */
     public function setRenderers(array $renderers): self
     {
+        $this->borrowedHtmlConfiguration = false;
         if ($this->renderer instanceof HtmlRenderer) {
             $this->renderer->setStaticRenderers($renderers);
         }
@@ -423,6 +438,7 @@ class CarveConverter
      */
     public function setProfile(?Profile $profile): self
     {
+        $this->borrowedHtmlConfiguration = false;
         $this->profile = $profile;
         if ($profile !== null && $this->profileFilter === null) {
             $this->profileFilter = new ProfileFilter();
@@ -447,7 +463,47 @@ class CarveConverter
         // Check max length before parsing
         $this->enforceProfileMaxLength($djot);
 
+        $borrowedPlan = $this->borrowedHtmlPlan($djot);
+        if ($borrowedPlan !== null) {
+            $attempt = (new BorrowedHtmlLayout())->render($djot, false, $borrowedPlan);
+            if ($attempt !== null) {
+                BorrowedExtensionPlan::commit($this->extensions, $attempt['headings']);
+
+                return $attempt['html'];
+            }
+        }
+
         return $this->render($this->parse($djot));
+    }
+
+    /**
+     * Convert with a bounded report of raw formats omitted by this target.
+     */
+    public function convertWithReport(string $source, bool $strictLosses = false, int $maxRenderLosses = 100): RenderResult
+    {
+        $this->enforceProfileMaxLength($source);
+        $this->parser->enablePositionTracking();
+
+        return $this->renderWithReport($this->parse($source), $strictLosses, $maxRenderLosses);
+    }
+
+    /**
+     * @return array{
+     *   headingNumbers: array{minLevel: int}|null,
+     *   headingPermalinks: array{symbol: string, position: string, cssClass: string, ariaLabel: string, levels: array<int>, showOnHover: bool, copyToClipboard: bool}|null,
+     *   externalLinks: array{internalHosts: array<string>, target: string, rel: string, nofollow: bool}|null,
+     *   lowercaseIds: bool,
+     *   mathBlockLanguage: string|null,
+     *   collectHeadings: bool
+     * }|null
+     */
+    private function borrowedHtmlPlan(string $source): ?array
+    {
+        if (!$this->borrowedHtmlConfiguration || $this->outputTransformers !== []) {
+            return null;
+        }
+
+        return BorrowedExtensionPlan::compile($this->extensions, $source);
     }
 
     /**
@@ -466,9 +522,7 @@ class CarveConverter
             throw new RuntimeException("Failed to read file: {$path}");
         }
 
-        $this->enforceProfileMaxLength($content);
-
-        return $this->render($this->parse($content));
+        return $this->convert($content);
     }
 
     /**
@@ -487,24 +541,6 @@ class CarveConverter
                 $extension->afterParse($document);
             }
         }
-
-        // NO UNWRAP HERE. "Links never nest" is a RENDERING rule, so it binds
-        // the renderer and not the encoder (PART 12 §3a, A NESTED LINK AND AN
-        // AUTOLINK STAY NODES). A link or an autolink inside a link's label
-        // reaches the parsed tree as the node the author wrote, and each of the
-        // four render targets unwraps it at its own render seam - every one of
-        // them runs CrossReferenceResolver::resolve(), which is where
-        // enforceLinksNeverNest() lives - so rendered output is unaffected.
-        //
-        // This used to unwrap for every renderer but CarveRenderer, on the
-        // reading that the rule binds the document (carve-php#859). It is
-        // strictly lossier than the case §3a opens with: flattening drops the
-        // inner destination entirely, so `[[x](y)](z)` published a link to `z`
-        // whose only child was the text `x`, `fmt` on the parsed document wrote
-        // `[[x](y)](z)` back while `fmt` through the AST wrote `[x](z)`, and an
-        // autolink came back as a bare URL, which is a different document. HTML
-        // is byte-identical either way, which is why PART 11 §1's invariant held
-        // and nothing caught it (carve#817).
 
         // A PROFILE FILTERS WHAT IS PUBLISHED, not only what is rendered.
         // Filtering used to happen on the render path alone, so a host that
@@ -610,6 +646,44 @@ class CarveConverter
     }
 
     /**
+     * Render an existing AST with a bounded report of actual target drops.
+     *
+     * @throws \InvalidArgumentException
+     * @throws \LogicException
+     * @throws \MarkupCarve\Carve\Exception\RenderLossException
+     */
+    public function renderWithReport(Document $document, bool $strictLosses = false, int $maxRenderLosses = 100): RenderResult
+    {
+        if ($maxRenderLosses < 0) {
+            throw new InvalidArgumentException('Maximum render losses must be non-negative.');
+        }
+        if (!$this->renderer instanceof RenderLossAwareRendererInterface) {
+            $result = new RenderResult($this->render($document), [], 0, false);
+
+            return $result;
+        }
+        $target = match (true) {
+            $this->renderer instanceof HtmlRenderer => 'html',
+            $this->renderer instanceof MarkdownRenderer => 'markdown',
+            $this->renderer instanceof PlainTextRenderer => 'plain',
+            $this->renderer instanceof AnsiRenderer => 'ansi',
+            default => throw new LogicException('Checked rendering requires a renderer with a declared target.'),
+        };
+        $this->renderer->beginRenderLossCollection($target, $maxRenderLosses);
+        try {
+            $value = $this->render($document);
+        } finally {
+            $report = $this->renderer->finishRenderLossCollection();
+        }
+        $result = new RenderResult($value, $report['losses'], $report['totalLosses'], $report['truncated']);
+        if ($strictLosses && $result->totalLosses > 0) {
+            throw new RenderLossException($result);
+        }
+
+        return $result;
+    }
+
+    /**
      * Register a listener for a render event
      *
      * Event names correspond to node types:
@@ -629,6 +703,7 @@ class CarveConverter
      */
     public function on(string $event, Closure $listener): self
     {
+        $this->borrowedHtmlConfiguration = false;
         if ($this->renderer instanceof HtmlRenderer) {
             $this->renderer->on($event, $listener);
         }
@@ -641,6 +716,7 @@ class CarveConverter
      */
     public function off(?string $event = null): self
     {
+        $this->borrowedHtmlConfiguration = false;
         if ($this->renderer instanceof HtmlRenderer) {
             $this->renderer->off($event);
         }
@@ -653,6 +729,8 @@ class CarveConverter
      */
     public function getRenderer(): RendererInterface
     {
+        $this->borrowedHtmlConfiguration = false;
+
         return $this->renderer;
     }
 
@@ -663,6 +741,7 @@ class CarveConverter
      */
     public function getHtmlRenderer(): HtmlRenderer
     {
+        $this->borrowedHtmlConfiguration = false;
         if (!$this->renderer instanceof HtmlRenderer) {
             throw new LogicException('getHtmlRenderer() is only available when using HtmlRenderer');
         }
@@ -677,6 +756,7 @@ class CarveConverter
      */
     public function getHeadingIdTracker(): HeadingIdTracker
     {
+        $this->borrowedHtmlConfiguration = false;
         if (!$this->renderer instanceof HtmlRenderer) {
             throw new LogicException('getHeadingIdTracker() is only supported with HtmlRenderer');
         }
@@ -689,6 +769,8 @@ class CarveConverter
      */
     public function getParser(): BlockParser
     {
+        $this->borrowedHtmlConfiguration = false;
+
         return $this->parser;
     }
 
@@ -710,7 +792,9 @@ class CarveConverter
         $this->assertCompatibleExtension($extension);
         $registeredExtension = $extension instanceof BeforeRenderExtensionInterface ? clone $extension : $extension;
         $this->extensions[] = $registeredExtension;
+        $borrowedHtmlConfiguration = $this->borrowedHtmlConfiguration;
         $registeredExtension->register($this);
+        $this->borrowedHtmlConfiguration = $borrowedHtmlConfiguration;
 
         // An extension offering a static-HTML render path is consulted first in
         // static mode, before its ordinary interactive listener fires.

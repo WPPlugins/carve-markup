@@ -4,7 +4,7 @@
 
 namespace Composer\Autoload;
 
-class ComposerStaticInitbd500183b950a23411b657df001c6545
+class ComposerStaticIniteb17476b35b80552f3585508fd284748
 {
     public static $files = array (
         '6e3fae29631ef280660b3cdad06f25a8' => __DIR__ . '/..' . '/symfony/deprecation-contracts/function.php',
@@ -461,6 +461,7 @@ class ComposerStaticInitbd500183b950a23411b657df001c6545
         'MarkupCarve\\Carve\\Converter\\HeadingId\\MapIds' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Converter/HeadingId/MapIds.php',
         'MarkupCarve\\Carve\\Converter\\HeadingId\\PreservesHeadingIds' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Converter/HeadingId/PreservesHeadingIds.php',
         'MarkupCarve\\Carve\\Converter\\HeadingId\\RenderedHtmlIds' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Converter/HeadingId/RenderedHtmlIds.php',
+        'MarkupCarve\\Carve\\Converter\\HtmlImportAstResult' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Converter/HtmlImportAstResult.php',
         'MarkupCarve\\Carve\\Converter\\HtmlImportDiagnostic' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Converter/HtmlImportDiagnostic.php',
         'MarkupCarve\\Carve\\Converter\\HtmlImportLimitException' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Converter/HtmlImportLimitException.php',
         'MarkupCarve\\Carve\\Converter\\HtmlImportResult' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Converter/HtmlImportResult.php',
@@ -472,7 +473,9 @@ class ComposerStaticInitbd500183b950a23411b657df001c6545
         'MarkupCarve\\Carve\\Exception\\ParseWarning' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Exception/ParseWarning.php',
         'MarkupCarve\\Carve\\Exception\\ProfileViolationException' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Exception/ProfileViolationException.php',
         'MarkupCarve\\Carve\\Exception\\RenderDepthExceededException' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Exception/RenderDepthExceededException.php',
+        'MarkupCarve\\Carve\\Exception\\RenderLossException' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Exception/RenderLossException.php',
         'MarkupCarve\\Carve\\Exception\\SentinelSpaceExhaustedException' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Exception/SentinelSpaceExhaustedException.php',
+        'MarkupCarve\\Carve\\Exception\\SourceUnspellableException' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Exception/SourceUnspellableException.php',
         'MarkupCarve\\Carve\\Extension\\AdmonitionExtension' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Extension/AdmonitionExtension.php',
         'MarkupCarve\\Carve\\Extension\\AsciiHeadingIdsExtension' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Extension/AsciiHeadingIdsExtension.php',
         'MarkupCarve\\Carve\\Extension\\AutolinkExtension' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Extension/AutolinkExtension.php',
@@ -506,6 +509,7 @@ class ComposerStaticInitbd500183b950a23411b657df001c6545
         'MarkupCarve\\Carve\\Extension\\PlusBulletExtension' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Extension/PlusBulletExtension.php',
         'MarkupCarve\\Carve\\Extension\\ResettableExtensionInterface' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Extension/ResettableExtensionInterface.php',
         'MarkupCarve\\Carve\\Extension\\SemanticSpanExtension' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Extension/SemanticSpanExtension.php',
+        'MarkupCarve\\Carve\\Extension\\SingleSelectionTrait' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Extension/SingleSelectionTrait.php',
         'MarkupCarve\\Carve\\Extension\\SmartQuotesExtension' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Extension/SmartQuotesExtension.php',
         'MarkupCarve\\Carve\\Extension\\SpoilerExtension' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Extension/SpoilerExtension.php',
         'MarkupCarve\\Carve\\Extension\\StaticRenderExtensionInterface' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Extension/StaticRenderExtensionInterface.php',
@@ -521,9 +525,11 @@ class ComposerStaticInitbd500183b950a23411b657df001c6545
         'MarkupCarve\\Carve\\Lint\\FigureGroupLinter' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Lint/FigureGroupLinter.php',
         'MarkupCarve\\Carve\\Lint\\LintWarning' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Lint/LintWarning.php',
         'MarkupCarve\\Carve\\Lint\\MarkdownHabitLinter' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Lint/MarkdownHabitLinter.php',
+        'MarkupCarve\\Carve\\Lint\\QuoteFenceLinter' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Lint/QuoteFenceLinter.php',
         'MarkupCarve\\Carve\\Lint\\RetiredSpellingLinter' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Lint/RetiredSpellingLinter.php',
         'MarkupCarve\\Carve\\Lint\\SemanticAttributeLinter' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Lint/SemanticAttributeLinter.php',
         'MarkupCarve\\Carve\\Lint\\SourceOffsets' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Lint/SourceOffsets.php',
+        'MarkupCarve\\Carve\\Lint\\TableColumnLinter' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Lint/TableColumnLinter.php',
         'MarkupCarve\\Carve\\Lint\\TemplateSourceLinter' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Lint/TemplateSourceLinter.php',
         'MarkupCarve\\Carve\\NodeType' => __DIR__ . '/..' . '/markup-carve/carve-php/src/NodeType.php',
         'MarkupCarve\\Carve\\Node\\Block\\AbbreviationDefinition' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Node/Block/AbbreviationDefinition.php',
@@ -590,14 +596,17 @@ class ComposerStaticInitbd500183b950a23411b657df001c6545
         'MarkupCarve\\Carve\\Node\\Inline\\Underline' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Node/Inline/Underline.php',
         'MarkupCarve\\Carve\\Node\\Inline\\UnresolvedReference' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Node/Inline/UnresolvedReference.php',
         'MarkupCarve\\Carve\\Node\\Node' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Node/Node.php',
+        'MarkupCarve\\Carve\\Parser\\AbbreviationLayoutTracker' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/AbbreviationLayoutTracker.php',
         'MarkupCarve\\Carve\\Parser\\BlockParser' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/BlockParser.php',
         'MarkupCarve\\Carve\\Parser\\BlockQuoteLazyMode' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/BlockQuoteLazyMode.php',
         'MarkupCarve\\Carve\\Parser\\Block\\FencedBlockParser' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/Block/FencedBlockParser.php',
         'MarkupCarve\\Carve\\Parser\\Block\\ListParser' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/Block/ListParser.php',
         'MarkupCarve\\Carve\\Parser\\Block\\TableParser' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/Block/TableParser.php',
         'MarkupCarve\\Carve\\Parser\\ContainerPrefix' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/ContainerPrefix.php',
+        'MarkupCarve\\Carve\\Parser\\DefinitionLayoutEvent' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/DefinitionLayoutEvent.php',
         'MarkupCarve\\Carve\\Parser\\HeadingReferenceCollector' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/HeadingReferenceCollector.php',
         'MarkupCarve\\Carve\\Parser\\InlineParser' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/InlineParser.php',
+        'MarkupCarve\\Carve\\Parser\\LabelKey' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/LabelKey.php',
         'MarkupCarve\\Carve\\Parser\\ListContentColumns' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/ListContentColumns.php',
         'MarkupCarve\\Carve\\Parser\\MatcherContext' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/MatcherContext.php',
         'MarkupCarve\\Carve\\Parser\\PositionIndex' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/PositionIndex.php',
@@ -610,11 +619,14 @@ class ComposerStaticInitbd500183b950a23411b657df001c6545
         'MarkupCarve\\Carve\\Parser\\Utility\\BracketScanner' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/Utility/BracketScanner.php',
         'MarkupCarve\\Carve\\Parser\\Utility\\IndentationHelper' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/Utility/IndentationHelper.php',
         'MarkupCarve\\Carve\\Parser\\Utility\\LayoutWork' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Parser/Utility/LayoutWork.php',
+        'MarkupCarve\\Carve\\Performance\\BorrowedExtensionPlan' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Performance/BorrowedExtensionPlan.php',
+        'MarkupCarve\\Carve\\Performance\\BorrowedHtmlLayout' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Performance/BorrowedHtmlLayout.php',
         'MarkupCarve\\Carve\\Profile' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Profile.php',
         'MarkupCarve\\Carve\\ProfileViolation' => __DIR__ . '/..' . '/markup-carve/carve-php/src/ProfileViolation.php',
         'MarkupCarve\\Carve\\ProseMirror\\ProseMirrorRenderer' => __DIR__ . '/..' . '/markup-carve/carve-php/src/ProseMirror/ProseMirrorRenderer.php',
         'MarkupCarve\\Carve\\ProseMirror\\ProseMirrorToCarve' => __DIR__ . '/..' . '/markup-carve/carve-php/src/ProseMirror/ProseMirrorToCarve.php',
         'MarkupCarve\\Carve\\ProseMirror\\SchemaMap' => __DIR__ . '/..' . '/markup-carve/carve-php/src/ProseMirror/SchemaMap.php',
+        'MarkupCarve\\Carve\\RenderResult' => __DIR__ . '/..' . '/markup-carve/carve-php/src/RenderResult.php',
         'MarkupCarve\\Carve\\Renderer\\AnsiRenderer' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/AnsiRenderer.php',
         'MarkupCarve\\Carve\\Renderer\\AsciiTransliterator' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/AsciiTransliterator.php',
         'MarkupCarve\\Carve\\Renderer\\AttributeFallback' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/AttributeFallback.php',
@@ -625,6 +637,8 @@ class ComposerStaticInitbd500183b950a23411b657df001c6545
         'MarkupCarve\\Carve\\Renderer\\MarkdownRenderer' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/MarkdownRenderer.php',
         'MarkupCarve\\Carve\\Renderer\\PlainTextRenderer' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/PlainTextRenderer.php',
         'MarkupCarve\\Carve\\Renderer\\RenderContext' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/RenderContext.php',
+        'MarkupCarve\\Carve\\Renderer\\RenderLossAwareRendererInterface' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/RenderLossAwareRendererInterface.php',
+        'MarkupCarve\\Carve\\Renderer\\RenderLossCollectorTrait' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/RenderLossCollectorTrait.php',
         'MarkupCarve\\Carve\\Renderer\\RenderMode' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/RenderMode.php',
         'MarkupCarve\\Carve\\Renderer\\RendererInterface' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/RendererInterface.php',
         'MarkupCarve\\Carve\\Renderer\\SmartTypographyMode' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/SmartTypographyMode.php',
@@ -638,6 +652,7 @@ class ComposerStaticInitbd500183b950a23411b657df001c6545
         'MarkupCarve\\Carve\\Renderer\\Utility\\EventDispatcherTrait' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/Utility/EventDispatcherTrait.php',
         'MarkupCarve\\Carve\\SafeMode' => __DIR__ . '/..' . '/markup-carve/carve-php/src/SafeMode.php',
         'MarkupCarve\\Carve\\Stamp' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Stamp.php',
+        'MarkupCarve\\Carve\\Transform\\BlockImagePromotion' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Transform/BlockImagePromotion.php',
         'MarkupCarve\\Carve\\Transform\\HeadingLevelShiftTransform' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Transform/HeadingLevelShiftTransform.php',
         'MarkupCarve\\Carve\\Transform\\InlineFootnotesToParenthesesTransform' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Transform/InlineFootnotesToParenthesesTransform.php',
         'MarkupCarve\\Carve\\Transform\\RenderAwareTransformerInterface' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Transform/RenderAwareTransformerInterface.php',
@@ -983,14 +998,15 @@ class ComposerStaticInitbd500183b950a23411b657df001c6545
         'WpCarve\\Plugin' => __DIR__ . '/../..' . '/src/Plugin.php',
         'WpCarve\\Rest\\RenderController' => __DIR__ . '/../..' . '/src/Rest/RenderController.php',
         'WpCarve\\Settings' => __DIR__ . '/../..' . '/src/Settings.php',
+        'WpCarve\\SourceFooter' => __DIR__ . '/../..' . '/src/SourceFooter.php',
     );
 
     public static function getInitializer(ClassLoader $loader)
     {
         return \Closure::bind(function () use ($loader) {
-            $loader->prefixLengthsPsr4 = ComposerStaticInitbd500183b950a23411b657df001c6545::$prefixLengthsPsr4;
-            $loader->prefixDirsPsr4 = ComposerStaticInitbd500183b950a23411b657df001c6545::$prefixDirsPsr4;
-            $loader->classMap = ComposerStaticInitbd500183b950a23411b657df001c6545::$classMap;
+            $loader->prefixLengthsPsr4 = ComposerStaticIniteb17476b35b80552f3585508fd284748::$prefixLengthsPsr4;
+            $loader->prefixDirsPsr4 = ComposerStaticIniteb17476b35b80552f3585508fd284748::$prefixDirsPsr4;
+            $loader->classMap = ComposerStaticIniteb17476b35b80552f3585508fd284748::$classMap;
 
         }, null, ClassLoader::class);
     }

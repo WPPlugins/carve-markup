@@ -356,24 +356,23 @@
         },
         {
             "name": "markup-carve/carve-grammars",
-            "version": "dev-main",
-            "version_normalized": "dev-main",
+            "version": "v0.1.5",
+            "version_normalized": "0.1.5.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/markup-carve/carve-grammars.git",
-                "reference": "7ef51b6ae5f7eff2556d90d8aa64b78d03a92b0f"
+                "reference": "406a75b692f6c32873f1b1c5720fd23fb6a72b26"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/markup-carve/carve-grammars/zipball/7ef51b6ae5f7eff2556d90d8aa64b78d03a92b0f",
-                "reference": "7ef51b6ae5f7eff2556d90d8aa64b78d03a92b0f",
+                "url": "https://api.github.com/repos/markup-carve/carve-grammars/zipball/406a75b692f6c32873f1b1c5720fd23fb6a72b26",
+                "reference": "406a75b692f6c32873f1b1c5720fd23fb6a72b26",
                 "shasum": ""
             },
             "require": {
                 "php": ">=8.1"
             },
-            "time": "2026-08-18T11:49:04+00:00",
-            "default-branch": true,
+            "time": "2026-08-27T01:19:24+00:00",
             "type": "library",
             "installation-source": "dist",
             "notification-url": "https://packagist.org/downloads/",
@@ -404,17 +403,17 @@
         },
         {
             "name": "markup-carve/carve-php",
-            "version": "0.1.5",
-            "version_normalized": "0.1.5.0",
+            "version": "dev-main",
+            "version_normalized": "dev-main",
             "source": {
                 "type": "git",
                 "url": "https://github.com/markup-carve/carve-php.git",
-                "reference": "f30ebd165f89e000b0ecbf9929c5df6acf19abb7"
+                "reference": "17d9339c52b070ddf3941cb704593bf0f4f97a3d"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/markup-carve/carve-php/zipball/f30ebd165f89e000b0ecbf9929c5df6acf19abb7",
-                "reference": "f30ebd165f89e000b0ecbf9929c5df6acf19abb7",
+                "url": "https://api.github.com/repos/markup-carve/carve-php/zipball/17d9339c52b070ddf3941cb704593bf0f4f97a3d",
+                "reference": "17d9339c52b070ddf3941cb704593bf0f4f97a3d",
                 "shasum": ""
             },
             "require": {
@@ -430,7 +429,8 @@
             "suggest": {
                 "ext-intl": "Recommended for heading-ID transliteration: enables ICU romanization of non-Latin scripts (e.g. CJK, Arabic). Without it, a baked map covers Latin/Cyrillic/punctuation identically and other scripts fall back to the generated `section` id."
             },
-            "time": "2026-08-18T11:58:16+00:00",
+            "time": "2026-08-27T23:27:13+00:00",
+            "default-branch": true,
             "bin": [
                 "bin/carve"
             ],
@@ -465,7 +465,7 @@
             ],
             "support": {
                 "issues": "https://github.com/markup-carve/carve-php/issues",
-                "source": "https://github.com/markup-carve/carve-php/tree/0.1.5"
+                "source": "https://github.com/markup-carve/carve-php/tree/main"
             },
             "funding": [
                 {

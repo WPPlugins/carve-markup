@@ -26,7 +26,13 @@ class RenderDepthExceededException extends RuntimeException
      * @param int $limit The depth bound that was reached.
      * @param string $renderer Short name of the renderer that refused.
      */
-    public function __construct(public readonly int $limit, public readonly string $renderer)
+    public function __construct(/**
+     * @readonly
+     */
+    public int $limit, /**
+     * @readonly
+     */
+    public string $renderer)
     {
         parent::__construct(sprintf(
             'The %s renderer refused a tree deeper than its ceiling of %d levels. '

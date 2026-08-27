@@ -187,7 +187,12 @@
     },
     "definition_list": {
       "kind": "node",
-      "pm": "definitionList"
+      "pm": "definitionList",
+      "attrs": {
+        "carveKeyValues": "authored key/values, which is where `{loose}` lives: PART 9 section 17 L7 leaves no blank line that could spell a definition list's looseness, so the boolean is the only spelling",
+        "class": "authored classes",
+        "id": "authored id"
+      }
     },
     "definition_term": {
       "kind": "node",
@@ -500,6 +505,7 @@
   "unmapped": {
     "abbreviation_def": "abbreviation definitions ride on the doc node's attrs",
     "caption_number": "numbered captions are a resolution artifact, not editor content",
+    "citation": "a citation is one item in citation_group and rides in carveCitation's items attribute rather than becoming its own ProseMirror node",
     "raw_text": "raw text is the payload of a raw block, not a node an editor holds",
     "escaped_text": "escaping is a source-level concern; the editor holds the escaped character as text",
     "smart_punctuation": "smart-typography output is lossy on reparse, so it is not modeled",

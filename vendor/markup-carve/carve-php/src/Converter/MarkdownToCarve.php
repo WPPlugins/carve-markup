@@ -103,11 +103,7 @@ class MarkdownToCarve
      */
     public function convert(string $markdown): string
     {
-        // Strip NUL bytes: the inline pass uses a NUL-delimited placeholder
-        // sentinel (\x00P<n>\x00) for protected spans, so an input NUL could
-        // collide with it and crash the restore loop (TypeError). NUL is not
-        // meaningful Markdown content.
-        $markdown = str_replace("\x00", '', $markdown);
+        $markdown = str_replace("\x00", "\u{FFFD}", $markdown);
 
         $allLines = explode("\n", str_replace(["\r\n", "\r"], "\n", $markdown));
         // Frontmatter is opaque metadata in Markdown and in Carve alike - both
@@ -1122,14 +1118,10 @@ class MarkdownToCarve
             }, $line) ?? $line;
         }
 
-        // `*` and `_` are Markdown's own emphasis delimiters, bare and braced
-        // alike, and the passes below rewrite them into Carve. Escaping them
-        // here would freeze `*x*` as literal text before it ever reaches that
-        // rewrite.
-        // `~` joins them: GFM strikethrough is a matching pair of ONE or two
-        // tildes, so `~b~` is struck and the pass below carries it into Carve,
-        // which spells strikethrough the same way. Escaping it here froze it as
-        // literal text, and the double form's rule could then never see it.
+        if (!$this->convertAttributes) {
+            $line = $this->escapeAttributeBlockOpener($line);
+        }
+
         $line = $this->escapePlainCarveInlineSyntax($line, self::HANDLED_MARKDOWN);
 
         $stash = [];
@@ -1206,23 +1198,6 @@ class MarkdownToCarve
     /**
      * Escape the Carve constructs that CommonMark and GFM read as ORDINARY
      * TEXT (markup-carve/carve#1130; the carve-js#1060 rule set).
-     *
-     * `escapePlainCarveInlineSyntax` covers the constructs whose spelling is a
-     * delimiter run. It cannot cover the ones spelled as a bracket, a marker
-     * column or a sigil-plus-code-span, and every one of those reached the
-     * migrated document live. Two are no Markdown construct in ANY flavour, so
-     * they are escaped unconditionally:
-     *
-     *   a $`x+y` c a math span - the source says `$` then a code span
-     *   a !`x` c a literal span - the `!` and the code formatting vanish
-     *   a :term[x] b an extension call - the source says a colon then text
-     *
-     * Three more are real syntax somewhere, so each is escaped unless its
-     * constructor flag opts in: the inline footnote (Pandoc), the abbreviation
-     * definition (PHP Markdown Extra), and the fenced div (Pandoc, Quarto).
-     * The reasoning is the dialect ruling's: under-converting leaves readable
-     * text, while inventing markup the source did not have makes the migrated
-     * document render differently from anything its author saw.
      *
      * @param string $line
      * @param array<string> $protected The protected spans, so a sigil can be checked against the code span it precedes.
@@ -1354,7 +1329,7 @@ class MarkdownToCarve
             }
 
             if ($closed === -1) {
-                $out .= substr($line, $i, $runLength);
+                $out .= $replace(str_repeat('\\`', $runLength));
                 $i += $runLength;
 
                 continue;

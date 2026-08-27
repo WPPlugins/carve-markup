@@ -13,7 +13,7 @@
  *
  * ```js
  * import Prism from 'prismjs';
- * import 'carve-grammars/prism/carve.js'; // registers Prism.languages.carve
+ * import '@markup-carve/carve-grammars/prism/carve.js'; // registers Prism.languages.carve
  *
  * const html = Prism.highlight(src, Prism.languages.carve, 'carve');
  * ```
@@ -83,7 +83,7 @@
  * holds a literal byte order mark: it is invisible, and an editor or a
  * normalizing filter can drop the one character a rule is about.
  *
- * @module carve-grammars/prism/carve
+ * @module @markup-carve/carve-grammars/prism/carve
  */
 (function (Prism) {
     if (!Prism) {
@@ -193,6 +193,8 @@
         },
     };
 
+    var bracedCommentPattern = /\{%(?:[^%\n]|\n(?![ \t\r]*\n)){0,4096}(?:%(?!\})(?:[^%\n]|\n(?![ \t\r]*\n)){0,4096}){0,32}%\}/;
+
     // Shared inline emphasis/markup, referenced from block tokens that contain
     // running text (headings, list items, table cells, quotes).
     var inline = {
@@ -207,20 +209,36 @@
         // Content may contain the delimiter -- `{/a/b/}` is <em>a/b</em> -- so the
         // run ends at the closing `X}`. These MUST precede 'attributes', or
         // `{_path_}` reads as a boolean attribute instead of <u>path</u>.
+        // UNROLLED SO AN UNCLOSED OPENER GIVES UP AT THE NEXT DELIMITER.
+        // Written `[^\n]*?` these scan to end of LINE from every position, so a
+        // document made of openers is quadratic in its own length - the same
+        // defect `{%` had in #298, on nine more rules (#300; `{~` at 145 ms and
+        // `{-`/`{+` at 211-215 ms on 24 KB, x4 per doubling, in a file the
+        // package ships). Each body is now a run that stops at the closer's own
+        // first character, then a bounded repetition of that character NOT
+        // followed by `}` plus another such run. Same language - the content may
+        // still contain the delimiter, so `{/a/b/}` is one <em> - but every step
+        // is forced. Bounds match the `{%` rule's `{0,4096}`/`{0,32}`; a body
+        // past them is simply not matched and the `{` stays plain text, which is
+        // the safe direction.
         'forced-bold': {
-            pattern: /\{\*(?=\S)[^\n]*?\*\}/,
+            pattern: /\{\*(?=\S)[^*\n]{0,4096}(?:\*(?!\})[^*\n]{0,4096}){0,32}\*\}/,
             alias: 'bold',
         },
         'forced-italic': {
-            pattern: /\{\/(?=\S)[^\n]*?\/\}/,
+            pattern: /\{\/(?=\S)[^/\n]{0,4096}(?:\/(?!\})[^/\n]{0,4096}){0,32}\/\}/,
             alias: 'italic',
         },
         'forced-underline': {
-            pattern: /\{_(?=\S)[^\n]*?_\}/,
+            pattern: /\{_(?=\S)[^_\n]{0,4096}(?:_(?!\})[^_\n]{0,4096}){0,32}_\}/,
             alias: 'underline',
         },
         'forced-strike': {
-            pattern: /\{~(?=\S)(?:(?!~>)[^\n])*?~\}/,
+            // `~` is tempered against BOTH `>` and `}` here: `(?!~>)` in the
+            // old form barred a substitution arrow from the body, and the lazy
+            // scan stopped at the first `~}`, so a `~` inside the body is
+            // neither.
+            pattern: /\{~(?=\S)[^~\n]{0,4096}(?:~(?![>}])[^~\n]{0,4096}){0,32}~\}/,
             alias: 'deleted',
         },
         'bold': {
@@ -244,19 +262,71 @@
             alias: 'deleted',
         },
         'highlight': {
-            pattern: /\{=(?=\S)[^\n]*?=\}|(?<![\w=])=(?=\S)[^=\n]+?(?<=\S)=(?![\w=])/,
+            // A BARE `=` THAT BEGINS OR ENDS A SMART-TYPOGRAPHY PATTERN IS NOT
+            // AN OPENER (grammar.ebnf, Inline parsing precedence: "a delimiter
+            // that begins a multi-char smart-typography pattern: `=>` is the
+            // arrow, never a highlight opener - the pattern is consumed
+            // first"). Corpus 386's third paragraph is the shape it cost -
+            // `key => value stays literal, and p <= q is a comparison` renders
+            // with no mark, and the `=` of `=>` reached the `=` of `<=` and
+            // scoped the sentence (carve-grammars#325). The guard is one
+            // character on each side: not AFTER `<`, `>` or `!`, which is
+            // every character the language puts in front of a `=` to make a
+            // comparison (grammar.ebnf `comparison`) or an arrow tail (`<==`);
+            // and not BEFORE `>`, which is `=>` and the tail of `==>`.
+            //
+            // ALL FOUR ARE LOAD-BEARING HERE and only here, which is a fact
+            // about Prism rather than about the language: Prism applies TOKENS
+            // IN THE ORDER THEY ARE DECLARED, and 'highlight' is declared
+            // before 'typography', so this rule reaches a `<=` before the rule
+            // that owns it does. highlight.js and the TextMate family resolve
+            // by POSITION instead, so there the comparison starts one column
+            // earlier and wins on its own; each of those grammars carries only
+            // the characters that changed a measurement when reverted, which
+            // is why the three spellings are not identical.
+            //
+            // The closer is deliberately unguarded - once a highlight is open
+            // the closer wins over the pattern in the engine too, so
+            // `x =y z<= w` marks `y z<`.
+            // ONE SHAPE IT COSTS: `<https://e.example>=hi=`, where the `>`
+            // closes an autolink rather than opening a comparison; a
+            // fixed-width lookbehind cannot tell the two apart, and this takes
+            // the under-colouring side of that trade.
+            // ONE TOKEN, TWO FORMS, so the bare `=x=` alternative shares a
+            // line with the braced one. Its `[^=\n]+?` was never the defect
+            // this rule was fixed for - the class already excludes its own
+            // closer, so an unclosed `=` gives up at the next one - but it is
+            // the last unbounded quantifier on a line that spells a braced
+            // construct, and the derived family check below reads lines. Given
+            // a bound, at the same 4096 the rest of the file uses.
+            pattern: /\{=(?=\S)[^=\n]{0,4096}(?:=(?!\})[^=\n]{0,4096}){0,32}=\}|(?<![\w=<>!])=(?=\S)(?!>)[^=\n]{1,4096}?(?<=\S)=(?![\w=])/,
             alias: 'important',
         },
         // Braced-only: a bare `^` / `,` is literal text (no bare sup/sub).
         'superscript': {
-            pattern: /\{\^(?=\S)[^\n]*?\^\}/,
+            pattern: /\{\^(?=\S)[^\^\n]{0,4096}(?:\^(?!\})[^\^\n]{0,4096}){0,32}\^\}/,
             alias: 'important',
         },
         'subscript': {
-            pattern: /\{,(?=\S)[^\n]*?,\}/,
+            pattern: /\{,(?=\S)[^,\n]{0,4096}(?:,(?!\})[^,\n]{0,4096}){0,32},\}/,
             alias: 'important',
         },
     };
+
+    // A delimited comment is an inline leaf, so it does not split the strong
+    // or emphasis span that contains it. `greedy` lets the outer token reclaim
+    // a comment Prism found first; the nested rule then restores the comment
+    // scope without interpreting its hidden payload.
+    for (var emphasisName of [
+        'bold-italic', 'forced-bold', 'forced-italic', 'forced-underline',
+        'forced-strike', 'bold', 'italic', 'underline', 'strike', 'highlight',
+        'superscript', 'subscript',
+    ]) {
+        inline[emphasisName].greedy = true;
+        inline[emphasisName].inside = {
+            'comment': { pattern: bracedCommentPattern, greedy: true },
+        };
+    }
 
     // Definition-list term: `:: term` (grammar.ebnf `definition_term`).
     // Reused as a nested rule inside 'definition-list' below - not registered
@@ -279,6 +349,59 @@
     // 25-definition-lists-6) and a definition separated from its term by one
     // blank line (corpus 25-definition-lists-7) scoped correctly.
     var otherBlockOpener = /[ \t]*(?:#{1,6} |-{3,}[ \t]*$|\*{3,}[ \t]*$|_{3,}[ \t]*$|`{3,}|~{3,}|:{3,}|>(?: |$)|\^ |\||[-*][ \t]|[-*]\{|\d+[.)][ \t]|[A-Za-z]+[.)][ \t]|\.[ \t])/.source;
+
+    /*
+     * THE PIECES OF AN UNPARTNERED VERBATIM RUN (carve-grammars#312).
+     *
+     * A backtick run with no closing partner still opens a verbatim span in
+     * the engine, and it reaches the end of its PARAGRAPH: `` a `x *b* y ``
+     * renders `<p>a <code>x *b* y</code></p>`, across soft line breaks and
+     * all. Written only as a paired pattern, none of that matched and the
+     * body stayed live markup.
+     *
+     * `notEscaped` is backslash PARITY, not "no backslash before it". An odd
+     * run of backslashes escapes the backtick and there is no span; an even
+     * one is escaped backslashes and the backtick opens as usual - the engine
+     * reads `` a \\`x `` as a literal backslash followed by a code span.
+     * Bounded at 32 pairs, past which the guard gives up and the run opens.
+     *
+     * The `\r` in the blank-line guards is for CRLF input, where a blank line
+     * is `\r\n\r\n` and a guard written on `\n` alone never sees one.
+     *
+     * `maximalRun` and `narrowRun` differ only in width, and the difference is
+     * where the fence ambiguity lives: a bare run of three or more cannot be
+     * told from an unterminated code fence without a container model, so the
+     * bare form takes one or two. Behind a `$`, `$$` or `!` sigil there is no
+     * such ambiguity - a fence never carries one - so those take any width.
+     *
+     * `unpartneredTail` is the rest of the paragraph: to a blank line, and to
+     * any line that opens or closes another block. That second bound is the
+     * one that matters. A span with no closer ahead that ran on would swallow
+     * its container's own closer and every block after it - the hazard
+     * `fencedVerbatim` states in the highlight.js grammar - so `::: note` /
+     * `` a `x `` / `:::` ends the span before the closer. `otherBlockOpener` is
+     * the same line test the definition-list rule below uses, so there is one
+     * answer in this file to "where does a paragraph stop". It is wider than
+     * the engine on one shape: a bullet does not interrupt an open run there
+     * and it does here, which is the span giving ground rather than taking a
+     * line it should not.
+     */
+    var notEscaped = '(?<!(?<!\\\\)(?:\\\\\\\\){0,32}\\\\)';
+    var maximalRun = '(?<!`)`+(?!`)';
+    var narrowRun = '(?<!`)`{1,2}(?!`)';
+    var unpartneredTail =
+        '[^\\n]{0,4096}(?:\\n(?![ \\t\\r]*$)(?!' + otherBlockOpener + ')[^\\n]{0,4096}){0,64}';
+
+    /**
+     * An unpartnered verbatim run behind `sigil`, to the end of its paragraph.
+     *
+     * @param {string} sigil - the construct's prefix, as regex source.
+     * @param {string} run - `maximalRun` or `narrowRun`.
+     * @returns {RegExp} the pattern.
+     */
+    function unpartneredRun(sigil, run) {
+        return RegExp(notEscaped + sigil + run + unpartneredTail, 'm');
+    }
 
     // A definition-list entry: the opening term line plus every following
     // line that is not some OTHER block opener (see above).
@@ -304,7 +427,19 @@
     // is neither, and that is the point: it ends the container and with it an
     // open fence, so the scan for a closer must not cross one (corpus 326-6 -
     // `- %%%` / `c` / `%%%` leaves `c` and the trailing paragraph VISIBLE).
-    var blankOrIndentedLine = '(?:[ \\t]*\\n|[ \\t]+[^\\n]*\\n)';
+    // Both alternatives are DISJOINT and each decomposes ONE way, which is what
+    // keeps the repetition below linear. `[ \t]+[^\n]*\n` was neither: a
+    // whitespace-only line satisfies it AND the blank branch, and `[^\n]`
+    // itself accepts a space, so `  x` splits two ways at the same end
+    // position. A `*?` repetition of that group then had 2^n parses of an n-line
+    // body, and an UNCLOSED fence makes the engine walk all of them before it
+    // gives up - `- %%%` plus 24 indented lines took 421 ms, plus 30 does not
+    // finish (carve-grammars#294). Requiring a NON-BLANK character after the
+    // indent removes both: the branches no longer overlap, and `[ \t]+` can no
+    // longer trade characters with what follows it. The matched LANGUAGE is
+    // unchanged - a whitespace-only indented line is still the blank branch -
+    // so no highlighting moves.
+    var blankOrIndentedLine = '(?:[ \\t]*\\n|[ \\t]+[^ \\t\\n][^\\n]*\\n)';
 
     // A BLOCK-QUOTE marker run, as it appears before a block opener on the same
     // line. `> `, not `>+` and not `>\s`: the separator is a literal space and
@@ -337,6 +472,46 @@
         // `=FORMAT` (```=html), matched by #code-block below - so `%%% html`
         // is a comment and its body must stay scoped as one.
         'comment': [
+            {
+                // Inline comment `{% ... %}`. The body may contain a `%` that
+                // is not the closer's (`{% 50% off %}` is one comment in the
+                // engine), so the scan cannot simply exclude `%` the way the
+                // critic rule excludes `}` - but written `[^\n]*?` it scans to
+                // end of LINE from every position and never finds a closer in
+                // a document made of openers, which is quadratic in the
+                // document (carve-grammars#298: 5.2 ms at 6 KB, 312 ms at
+                // 48 KB, x4 per doubling, and it ships).
+                //
+                // Unrolled instead: a run of non-`%`, then any number of `%`
+                // that is NOT the closer followed by another such run. Same
+                // language - "no newline and no `%}`" - but every step is
+                // forced, so an unclosed `{%` gives up at the next `%` rather
+                // than at the end of the line, and both repetitions are
+                // BOUNDED, which is what `tests/scans-are-bounded-test.js`
+                // pins. The run bound matches the critic comment's `{0,4096}`
+                // next door, and raising it costs nothing on an unclosed
+                // opener - the run stops at the next `%` either way, so the
+                // bound caps a body, not a failure. A body past the bounds
+                // (over 4 KB between two `%`, or over 32 non-closing `%`) is
+                // not matched and the `{%` stays plain text, which is the safe
+                // direction.
+                //
+                // A LINE BREAK IS PART OF THE BODY. `a {% x` / `*b* y %} z`
+                // renders `<p>a  z</p>` - one comment, spanning the break -
+                // and the line-bounded class matched none of it, so the run
+                // inside a hidden comment coloured as bold
+                // (carve-grammars#312). The newline is TEMPERED rather than
+                // admitted: a BLANK line ends the paragraph and therefore the
+                // comment, measured - `a {% x` / `` / `*b* y %} z` is two
+                // paragraphs with the delimiters literal in both.
+                //
+                // The unrolling is untouched by that. `[^%\n]` and
+                // `\n(?![ \t]*\n)` are disjoint, so each character is still
+                // matched by exactly one branch and an unclosed `{%` still
+                // gives up at the next `%` rather than scanning ahead.
+                pattern: bracedCommentPattern,
+                greedy: true,
+            },
             {
                 // A fence may open on a list item's MARKER LINE (`- %%%`), and
                 // then its body is hidden exactly as it is anywhere else - §24
@@ -452,7 +627,29 @@
         'code-block': {
             // Anchored `^[ \t]*` on purpose - no container model here, see the
             // indented-block-openers note in the module docblock (carve-grammars#138).
-            pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*(`{3,}|~{3,})[ \t]*[^\n]{0,512}\n[\s\S]*?^[ \t]*\1[ \t]*$/m,
+            //
+            // THE CLOSER MATCHES ITS OPENER on three counts, and `\1` alone
+            // carried only one of them (carve-grammars#312):
+            //
+            //   SAME CHARACTER, group 3. `\1` already gave that, since it
+            //   repeats the opener's own run.
+            //
+            //   AT LEAST AS LONG, `\2\3*`. PART 9 §2 is `len(close) >=
+            //   len(open)`, and the engine agrees: `~~~` closed by `~~~~` is
+            //   ONE code block. On an exact-width `\1` the fence stayed
+            //   unmatched and `*b*` under it coloured as bold - a payload the
+            //   engine keeps verbatim, scoped as markup.
+            //
+            //   AT THE OPENER'S OWN COLUMN, `\1`. A run indented past the
+            //   opener is CONTENT, which is what lets a fence hold a fence as
+            //   sample text - the shape every document describing Carve in
+            //   Carve is made of. With `[ \t]*` the block ended at the
+            //   indented run and everything after it went live.
+            //
+            // The width rule is the code fence's and not the colon fence's,
+            // which wants an exact length (§12) - the same distinction
+            // `fencedVerbatim` states next to highlight.js's copy of this rule.
+            pattern: /^(?:(?<![\s\S])\uFEFF)?([ \t]*)((`|~)\3{2,})[ \t]*[^\n]{0,512}\n[\s\S]*?^\1\2\3*[ \t]*$/m,
             greedy: true,
             inside: {
                 'punctuation': /^\uFEFF?(?:`{3,}|~{3,})|(?:`{3,}|~{3,})$/,
@@ -506,13 +703,16 @@
                 // modeling everything a heading could theoretically hold.
                 //
                 // NOT the same regex as the top-level 'tag' token below: this
-                // one also excludes a `#` immediately after `</`, because
-                // Prism has no cross-reference token at all
-                // (`auto_text_link = "</#", crossref_id, '>'`,
-                // grammar.ebnf) - without the exclusion this rule claimed the
-                // `#a` inside a heading cross-reference `</#a>` and broke
-                // corpus 118 (`# A </#a>`), which pins the whole thing
-                // staying unscoped. The `(?<!<\/)` is real JS lookbehind
+                // one also excludes a `#` immediately after `</`, because this
+                // nested set does not offer 'cross-ref' - without the
+                // exclusion this rule claimed the `#a` inside a heading
+                // cross-reference `</#a>` and broke corpus 118 (`# A </#a>`),
+                // which pins the whole thing staying unscoped. Until
+                // carve-grammars#307 this comment read "Prism has no
+                // cross-reference token at all", and the exclusion was the
+                // only place in the file that knew the construct existed: at
+                // document level the unguarded 'tag' token coloured every
+                // `</#id>` as a hashtag. The `(?<!<\/)` is real JS lookbehind
                 // (already used elsewhere in this file, e.g. 'highlight'
                 // above) rather than Prism's own single-char lookbehind
                 // trick, because the exclusion needs to see two characters
@@ -610,7 +810,7 @@
         // inside a div body (headings - corpus 170, nested lists, blockquotes)
         // while suppressing only the one construct this fix targets.
         'div': {
-            pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*(:{3,})(?:[ \t]*(?:\||\\)|[ \t]*[a-zA-Z_][\w-]*(?:[ \t]+"[^"\n]*")?(?:[ \t]+\[[^\]\n]*\])?|[ \t]*\[[^\]\n]*\])?[ \t]*$(?:\n[\s\S]*?^[ \t]*\1[ \t]*$)?/m,
+            pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*(:{3,})(?: +(?:\||\\|>)| +[a-zA-Z_][\w-]*(?: +"[^"\n]*")?(?: +\[[^\]\n]*\])?| *\[[^\]\n]*\])?[ \t]*$(?:\n[\s\S]*?^[ \t]*\1[ \t]*$)?/m,
             alias: 'tag',
             inside: {
                 // Any delimiter line (opener OR closer - the same shape as
@@ -628,12 +828,12 @@
                 // as a table row. Leaving nothing ungrabbed on a delimiter
                 // line closes that gap.
                 'div-delimiter': {
-                    pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*:{3,}(?:[ \t]*(?:\||\\)|[ \t]*[a-zA-Z_][\w-]*(?:[ \t]+"[^"\n]*")?(?:[ \t]+\[[^\]\n]*\])?|[ \t]*\[[^\]\n]*\])?[ \t]*$/m,
+                    pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*:{3,}(?: +(?:\||\\|>)| +[a-zA-Z_][\w-]*(?: +"[^"\n]*")?(?: +\[[^\]\n]*\])?| *\[[^\]\n]*\])?[ \t]*$/m,
                     inside: {
                         'punctuation': /:{3,}/,
                         'string': /"[^"\n]*"/,
                         'symbol': /\[[^\]\n]*\]/,
-                        'class-name': /[a-zA-Z_][\w-]*|\||\\/,
+                        'class-name': /[a-zA-Z_][\w-]*|\||\\|>/,
                     },
                 },
             },
@@ -844,13 +1044,37 @@
         // what disambiguates currency: `$5` has no following backtick run and
         // stays literal text.
         'math': [
+            /*
+             * The closing run is the WHOLE run, as in the `code` rule below
+             * and for the same reason: a run longer than the opener's is
+             * content, so pairing the opener with part of a wider run ended
+             * the span early and coloured what followed (carve-grammars#312).
+             * Guarded on BOTH sides here where the `code` rule needs only the
+             * trailing guard: this body is a lazy any-character run, so it can
+             * end ON a backtick and leave the closer as the second half of a
+             * pair, where the `code` rule's body ends on a non-backtick by
+             * construction.
+             */
             {
-                pattern: /\$\$(`+)[\s\S]*?\1/,
+                pattern: /\$\$(`+)[\s\S]*?(?<!`)\1(?!`)/,
                 greedy: true,
                 alias: 'string',
             },
             {
-                pattern: /\$(`+)[\s\S]*?\1/,
+                pattern: /\$(`+)[\s\S]*?(?<!`)\1(?!`)/,
+                greedy: true,
+                alias: 'string',
+            },
+            // ... and with no closing run at all, which is still math and not
+            // a stray `$` before a code span. Any width: the sigil is what
+            // opens it, so there is no fence to be confused with.
+            {
+                pattern: unpartneredRun('\\$\\$', maximalRun),
+                greedy: true,
+                alias: 'string',
+            },
+            {
+                pattern: unpartneredRun('\\$', maximalRun),
                 greedy: true,
                 alias: 'string',
             },
@@ -859,11 +1083,22 @@
         // Inline literal: !`...` - a `!` prefix on a verbatim backtick run,
         // rendered as prose (no <code>). Parallel to the `$`-prefixed math
         // token above; must precede `code` so the leading `!` claims the span.
-        'literal': {
-            pattern: /!(`+)[\s\S]*?\1/,
-            greedy: true,
-            alias: 'string',
-        },
+        'literal': [
+            {
+                // The closing run is the WHOLE run - see the note on `math` above.
+                pattern: /!(`+)[\s\S]*?(?<!`)\1(?!`)/,
+                greedy: true,
+                alias: 'string',
+            },
+            {
+                // ... and with no closing run, which is still a literal: the
+                // engine renders `` !`unclosed `` as `!<code>unclosed</code>`,
+                // so the `!` belongs to this token and not to the prose.
+                pattern: unpartneredRun('!', maximalRun),
+                greedy: true,
+                alias: 'string',
+            },
+        ],
 
         // Raw inline passthrough: `code`{=format}
         'raw-inline': {
@@ -873,10 +1108,72 @@
         },
 
         // Inline code spans
-        'code': {
-            pattern: /(`{1,16})(?:[^`]|[^`][\s\S]{0,4096}?[^`])\1/,
-            greedy: true,
-        },
+        'code': [
+            {
+                /*
+                 * THE CLOSING RUN IS THE WHOLE RUN, which the trailing
+                 * not-a-backtick is what says. A code span closes on a run of
+                 * the SAME length, so a longer run is content: the engine
+                 * reads `` a `*``*b* `` as one span running to the end of the
+                 * paragraph, and this rule paired the opener with the FIRST of
+                 * the two backticks, ended the span early and coloured the
+                 * `*b*` after it (carve-grammars#312). The leading guard is
+                 * the same statement about the opener - a run is entered at
+                 * its own start, never one character in.
+                 */
+                pattern: /(?<!`)(`{1,16})(?:[^`]|[^`][\s\S]{0,4096}?[^`])\1(?!`)/,
+                greedy: true,
+            },
+            {
+                /*
+                 * A BACKTICK RUN WITH NO PARTNER IS STILL A CODE SPAN, and it
+                 * runs to the end of its PARAGRAPH: `` a `x *b* y `` renders
+                 * `<p>a <code>x *b* y</code></p>`, and it keeps going across a
+                 * soft line break (`` a `x `` / `second line` is one code span
+                 * holding both). The pattern above requires a closing run, so
+                 * none of that matched and the body stayed live markup - the
+                 * carve-grammars#312 leak.
+                 *
+                 * NO CLOSER IS LOOKED FOR, because none is left to find: this
+                 * entry runs after the paired pattern in the same token and
+                 * Prism applies the entries of an array in order, so every run
+                 * that HAS a partner is already consumed. A
+                 * `(?![\s\S]*?\1)` lookahead would answer the same question
+                 * at O(n) per backtick, which is the quadratic shape
+                 * carve-grammars#298 and #300 took out of this file.
+                 *
+                 * THE SPAN STOPS WHERE THE BLOCK DOES - at a blank line, and
+                 * at any line that opens or closes another block. Both are
+                 * measured: `` a `x *b* y `` / `` / `next *c*` leaves the
+                 * second paragraph's bold live, and `::: note` / `` a `x *b* y ``
+                 * / `:::` ends the span before the closer rather than eating
+                 * it. That second bound is the one that matters, and it is the
+                 * hazard `fencedVerbatim` states next door: a span with no
+                 * closer ahead that ran on would swallow its container's own
+                 * closer and every block after it. `otherBlockOpener` is the
+                 * same line test the definition-list rule uses, so there is one
+                 * answer in this file to "where does a paragraph stop".
+                 *
+                 * It is wider than the engine on exactly one shape: a bullet
+                 * does NOT interrupt an open run there (`` a `x `` / `- item`
+                 * is one code span holding the bullet), and it does here. That
+                 * is the safe direction - the span gives ground rather than
+                 * taking a line it should not.
+                 *
+                 * `tests/unclosed-delimiter-test.js` pins that an unpartnered
+                 * opener never reaches past the break.
+                 *
+                 * The pieces, and why each is shaped the way it is, are on
+                 * `unpartneredRun` above `Prism.languages.carve`. The width
+                 * bound is the one that matters here: a bare run of three or
+                 * more cannot be told from an unterminated code fence, which
+                 * is a residual this grammar keeps on purpose rather than
+                 * guessing at (tests/opaque-payload-test.js).
+                 */
+                pattern: unpartneredRun('', narrowRun),
+                greedy: true,
+            },
+        ],
 
         // Images: ![alt](src "title"); the title may contain
         // backslash-escaped quotes like the link title.
@@ -887,6 +1184,49 @@
             inside: {
                 'string': /"(?:[^"\\]|\\[\s\S])*"/,
                 'punctuation': /!\[|\]\(|\)/,
+            },
+        },
+
+        // Reference images: ![alt][ref] and the collapsed ![alt][].
+        //
+        // The spec gives an image the same three forms a link has
+        // (grammar.ebnf `reference_image`, `collapsed_reference_image`) and
+        // says only the leading `!` and the `<img src>` output differ. This
+        // file had a rule for the inline form alone, so both reference forms
+        // fell through to 'url' below, which matched from the `[` and scoped
+        // them as a reference LINK with the `!` left as prose. That is worse
+        // than leaving them unscoped: the output says the document holds a
+        // link where it holds an image. It also read IMPLEMENTED on the
+        // construct ledger, because the per-surface naming table asserted a
+        // fold onto 'image' that this grammar did not make.
+        //
+        // BEFORE 'url' for that reason, and after 'image', which needs a `](`
+        // and so cannot claim either of these.
+        //
+        // RESIDUAL, the same one the inline 'image' rule above already has: an
+        // image inside an INLINE NOTE takes the note's scope with it. The note
+        // rule's body is `[^\]\n]{0,512}`, which cannot hold a `]`, so
+        // `^[see ![z][r]]` was never one note token - it was a note ending at
+        // the image's first `]`, with `[r]] b` left as prose. This rule claims
+        // the image instead, so the image is right and the note is unscoped,
+        // which is exactly what `^[see ![z](/i.png)]` has always done one
+        // spelling over. Making the note bracket-balanced (and giving it the
+        // image and link tokens inside) is what fixes both, and it is a change
+        // to the note rule rather than to this one.
+        //
+        // ONE RULE FOR BOTH FORMS: the reference label is `[^\]\n]{0,512}`, whose
+        // `{0,512}` accepts the EMPTY label - the same fold vim-carve and
+        // sublime-carve make for the collapsed reference link
+        // (carve-grammars#318), and the one 'url' already makes here. The alt
+        // text may be empty too, so it uses `bracketText` rather than the
+        // non-empty body: `![][r]` is an image, where `[][r]` is not a link.
+        'reference-image': {
+            pattern: new RegExp('!\\[' + bracketText + '\\]\\[[^\\]\\n]{0,512}\\]'),
+            greedy: true,
+            alias: 'url',
+            inside: {
+                'constant': /(?<=\]\[)[^\]\n]+(?=\]$)/,
+                'punctuation': /!\[|\]\[|\]/,
             },
         },
 
@@ -932,6 +1272,27 @@
         'code-callout': {
             pattern: /<\d+>/,
             alias: 'symbol',
+        },
+
+        // Cross-reference with auto text: </#id> (grammar.ebnf
+        // `auto_text_link`).
+        //
+        // This grammar had no rule for it, and the run was not left alone: the
+        // id begins with `#`, so 'tag' below claimed `#sec-intro` and coloured
+        // the crossref as a hashtag - the same shape tree-sitter-carve#245
+        // found, where a construct parsed as the wrong node made every editor
+        // colour a crossref as a web address. So it sits before 'tag'.
+        //
+        // The id charset is the spec's `crossref_id` - anything that is not
+        // `>`, whitespace or a newline - because an automatic heading id
+        // PRESERVES Unicode and case, so `</#Cafe-Notes>` must scope.
+        'cross-ref': {
+            pattern: /<\/#[^>\s]{1,512}>/,
+            greedy: true,
+            alias: 'url',
+            inside: {
+                'punctuation': /^<\/#|>$/,
+            },
         },
 
         // Inline links: [text](url "title") and reference [text][id]
@@ -992,16 +1353,30 @@
         },
 
         // CriticMarkup: {+ins+} {-del-} {~old~>new~} {#comment#}
+        //
+        // WORSE THAN THE LINE-SCANNING FAMILY ABOVE, WHICH IS WHY THESE TWO WERE
+        // THE SLOWEST ROWS IN THE SWEEP. `[^}]*` excludes neither the closer's
+        // own character NOR the newline, so an unclosed `{+` scanned to the end
+        // of the DOCUMENT rather than the end of the line (#300: 215 ms for `{+`
+        // and 211 ms for `{-` on 24 KB against 42-145 ms for the seven
+        // line-scanning rules). Unrolled the same way, tempered on `+`/`-`
+        // instead of on `\n`, so the run still crosses lines the way `[^}]*`
+        // did and a body may still hold a non-closing `+`.
         'inserted': {
-            pattern: /\{\+[^}]*\+\}/,
+            pattern: /\{\+[^+}]{0,4096}(?:\+(?!\})[^+}]{0,4096}){0,32}\+\}/,
             alias: 'inserted',
         },
         'deleted': {
-            pattern: /\{-[^}]*-\}/,
+            pattern: /\{-[^\-}]{0,4096}(?:-(?!\})[^\-}]{0,4096}){0,32}-\}/,
             alias: 'deleted',
         },
+        // The one `{~ ... ~}` rule the sweep did NOT flag - a substitution's two
+        // halves are each delimited by `~`, so the scan already stops at the
+        // next one. Bounded anyway: it is the last unbounded scan in the braced
+        // family, and the derived check below asserts the family as a whole
+        // rather than a list somebody has to remember to extend.
         'changed': {
-            pattern: /\{~[^~]*~>[^~]*~\}/,
+            pattern: /\{~[^~]{0,4096}~>[^~]{0,4096}~\}/,
             alias: 'important',
         },
         'critic-comment': {
@@ -1065,8 +1440,19 @@
             pattern: /\\(?=\n)/,
             alias: 'constant',
         },
+        // The doubled run is canonical in both arrow families (carve#1442), so
+        // `-->` `<--` `<-->` and `==>` `<==` `<=>` are listed BEFORE the single
+        // forms and before the dash rule - otherwise `-->` scopes as an en dash
+        // followed by a stray `>`. `=>` alone is no longer an arrow and is gone
+        // from the set; `<=` stays, as the comparison it always was.
+        //
+        // A hyphen run that OPENS a word after whitespace is a command-line
+        // flag and stays literal (carve#1443), so `--oneline` is not an en dash
+        // while `1--10`, `Mon--Fri` and `a -- b` still are. That is the guard
+        // around the dash alternatives: preceded by a non-space, or not
+        // followed by a word character.
         'typography': {
-            pattern: /\.\.\.|---|--|<->|<-|->|=>|!=|<=|>=|\+-|\(c\)|\(r\)|\(tm\)/,
+            pattern: /\.\.\.|<-->|<--|-->|<=>|<==|==>|<->|<-|->|(?:(?<=\S)(?:---|--)|(?:---|--)(?!\w))|!=|<=|>=|\+-|\(c\)|\(r\)|\(tm\)/,
             alias: 'constant',
         },
     };
@@ -1123,6 +1509,12 @@
 
     // Allow Carve to be embedded and to embed itself (e.g. inside ```carve).
     Prism.languages.carvemd = Prism.languages.carve;
+
+    // The canonical file extension is a fence word too, and every surface this
+    // package ships answers it (tests/lib/aliases.js). Lowercase because
+    // `Prism.util.getLanguage` lowercases the `language-xxx` class, so an
+    // uppercase key would be assignable and unreachable.
+    Prism.languages.crv = Prism.languages.carve;
 })(
     (typeof globalThis !== 'undefined' && globalThis.Prism)
         ? globalThis.Prism

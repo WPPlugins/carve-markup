@@ -30,7 +30,7 @@ class InlineFootnotesToParenthesesTransform implements TransformerInterface
     {
         foreach ($node->getChildren() as $child) {
             if ($child instanceof Span && $child->hasClass($this->cssClass)) {
-                $replacementChildren = array_values([new Text(' ('), ...$child->getChildren(), new Text(')')]);
+                $replacementChildren = array_values(array_merge([new Text(' (')], $child->getChildren(), [new Text(')')]));
                 $node->replaceChildWithMany($child, $replacementChildren);
 
                 continue;

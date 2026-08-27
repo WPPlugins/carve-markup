@@ -197,6 +197,12 @@
       "end": "^\\s*\\1(?!%)[^\\n]*$",
       "name": "comment.block.carve"
     },
+    "braced_comment": {
+      "comment": "THE PAYLOAD IS NOT CARVE AND MAY SPAN A LINE BREAK. This was a single-line `match`, so a comment written across a break was not recognized at all and the markup inside it coloured - `a {% *b*` over ` %} z` scoped a strong run inside a comment, which is markup-carve/carve#1239 on the surface it was first reported on. 144 of 469 generated documents leaked before this (carve-grammars#320). Prism and highlight.js were given the multi-line reading in carve-grammars#312; this is the same fix on the TextMate side. The region carries the scope and offers no patterns, so everything between the delimiters is comment. A BLANK LINE ENDS IT, which is the bound Prism already uses for this construct - its pattern spells the body as a newline that is not followed by a blank line. A TextMate begin cannot look ahead for its own closer, because the regex sees one line, so without a bound an unclosed opener would scope the rest of the document: the failure the seven recorded unterminated runs in tests/lib/unterminated-fences.js describe. One paragraph is where the engine stops reading this construct too.",
+      "begin": "\\{%",
+      "end": "%\\}|^(?=[ \\t]*$)",
+      "name": "comment.block.inline.carve"
+    },
     "line_comment": {
       "match": "^(?:\\A\\x{FEFF})?\\s*%%(?!%).*$",
       "name": "comment.line.percent.carve"
@@ -206,7 +212,7 @@
       "name": "comment.line.percent.carve"
     },
     "admonition": {
-      "begin": "^(?:\\A\\x{FEFF})?[ \\t]*(:{3,})(?:[ \\t]*(\\||\\\\)|[ \\t]*([a-zA-Z_][\\w-]*)(?:[ \\t]+(\"[^\"\\n]*\"))?(?:[ \\t]+(\\[[^\\]\\n]*\\]))?|[ \\t]*(\\[[^\\]\\n]*\\]))?[ \\t]*$",
+      "begin": "^(?:\\A\\x{FEFF})?[ \\t]*(:{3,})(?: +(\\||\\\\|>)| +([a-zA-Z_][\\w-]*)(?: +(\"[^\"\\n]*\"))?(?: +(\\[[^\\]\\n]*\\]))?| *(\\[[^\\]\\n]*\\]))?[ \\t]*$",
       "beginCaptures": {
         "1": {
           "name": "punctuation.definition.admonition.carve"
@@ -299,7 +305,7 @@
       "comment": "Leading whitespace is ALLOWED, deliberately (carve-grammars#71). The strict column-0 rule makes an indented opener literal text at the top level, but the same opener indented INSIDE a list item is valid and common - verified against carve-rs: at the top level every one of these renders as a paragraph, and at a list item's content column every one opens its real block. List items now provide the block context needed for that distinction: their begin/end rules keep container-only block patterns reachable at the item's content column and close them before a below-content-column line falls back to document text. Restructured from a flat `match` into `begin`/`end` (carve-grammars#125): a div/admonition's opener and closer are on their own lines, so a per-line `match` left the body wide open to the full top-level pattern set - which incorrectly let `#abbreviation` fire inside a div (PART 9: abbreviation definitions are recognized at document level only; the sibling list-item and blockquote cases already read correctly, but only because their own line mechanics happen to block it, not because either detects the container). The closer backreferences the opener's captured colon run (`\\1`), so it closes on an EXACT length match, matching PART 9's colon-fence depth rule (a longer or shorter run does not close it, which is what lets equal-length fences nest and `::::` hold `:::`) - mirrors the `fenced_code` begin/end precedent in this same file. `patterns` is the top-level pattern list minus `#frontmatter` (document-start only) and minus `#abbreviation` (the one construct this fix targets); everything else - headings (corpus 170), nested admonitions/divs via the `#admonition` self-include, lists, blockquotes, tables - keeps working inside a div exactly as before."
     },
     "admonition_in_group": {
-      "begin": "^(?:\\A\\x{FEFF})?[ \\t]*(:{3,})(?:[ \\t]*(\\||\\\\)|[ \\t]*([a-zA-Z_][\\w-]*)(?:[ \\t]+(\"[^\"\\n]*\"))?(?:[ \\t]+(\\[[^\\]\\n]*\\]))?|[ \\t]*(\\[[^\\]\\n]*\\]))?[ \\t]*$",
+      "begin": "^(?:\\A\\x{FEFF})?[ \\t]*(:{3,})(?: +(\\||\\\\|>)| +([a-zA-Z_][\\w-]*)(?: +(\"[^\"\\n]*\"))?(?: +(\\[[^\\]\\n]*\\]))?| *(\\[[^\\]\\n]*\\]))?[ \\t]*$",
       "beginCaptures": {
         "1": {
           "name": "punctuation.definition.admonition.carve"
@@ -609,7 +615,7 @@
       "end": "$",
       "patterns": [
         {
-          "match": "(\\|=)([<~>]?)",
+          "match": "(\\|=)((?:[<~>][\\^~v]|[<~>]))(?= |\\{)",
           "captures": {
             "1": {
               "name": "keyword.operator.table.header.carve"
@@ -620,7 +626,15 @@
           }
         },
         {
-          "match": "(\\|)([<~>])(?=\\s)",
+          "match": "(\\|=)",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.table.header.carve"
+            }
+          }
+        },
+        {
+          "match": "(\\|)((?:[<~>][\\^~v]|[<~>]))(?= |\\{)",
           "captures": {
             "1": {
               "name": "punctuation.separator.table.carve"
@@ -853,13 +867,25 @@
           "include": "#code_inline"
         },
         {
+          "include": "#code_inline_unpartnered"
+        },
+        {
+          "include": "#braced_comment"
+        },
+        {
           "include": "#trailing_comment"
         },
         {
           "include": "#image"
         },
         {
+          "include": "#image_ref"
+        },
+        {
           "include": "#citation"
+        },
+        {
+          "include": "#span"
         },
         {
           "include": "#link_inline"
@@ -881,9 +907,6 @@
         },
         {
           "include": "#critic_sub"
-        },
-        {
-          "include": "#critic_highlight"
         },
         {
           "include": "#critic_comment"
@@ -911,6 +934,9 @@
         },
         {
           "include": "#attributes_empty"
+        },
+        {
+          "include": "#attributes_multiline"
         },
         {
           "include": "#attributes"
@@ -975,6 +1001,18 @@
         }
       },
       "name": "markup.raw.inline.carve"
+    },
+    "code_inline_unpartnered": {
+      "comment": "AN UNPARTNERED RUN IS A CODE SPAN TO THE END OF ITS PARAGRAPH, which is what the engine does with it and what Prism was taught in carve-grammars#312. Without this rule the run was not a code span at all here, so `a `*b*` coloured a strong inside a verbatim payload - 75 of 111 generated documents, and 37 of 73 on a wide run (carve-grammars#320). Tried AFTER the two closed-span rules, so a run that finds its partner on its own line is still the closed span; this one only sees the runs those cannot match. A BLANK LINE ENDS IT: the paragraph is where the engine stops the span, and a TextMate begin has no way to look ahead for a closer it already knows is not there. The opener is `+ rather than a single backtick so a wide unpartnered run is one opener rather than an opener plus payload.",
+      "begin": "(`+)",
+      "beginCaptures": {
+        "1": {
+          "name": "punctuation.definition.raw.carve"
+        }
+      },
+      "end": "^(?=[ \\t]*$)",
+      "name": "markup.raw.inline.carve",
+      "contentName": "markup.raw.inline.carve"
     },
     "code_inline": {
       "match": "(`)([^`\\n]+)(`)",
@@ -1041,6 +1079,30 @@
           "name": "string.other.link.description.carve"
         },
         "7": {
+          "name": "punctuation.definition.link.carve"
+        }
+      }
+    },
+    "image_ref": {
+      "comment": "THE OTHER TWO IMAGE SPELLINGS. The spec gives an image the same three forms a link has (grammar.ebnf `reference_image`, `collapsed_reference_image`) and says only the leading `!` and the `<img src>` output differ. This file had a rule for the inline form alone, so `![alt][ref]` and `![alt][]` fell through to `#link_ref`, which matched from the `[` and scoped them as a reference LINK with the `!` left as prose - the alt text carrying `string.other.link.title.carve`. That is worse than leaving them unscoped: a reader is told the document holds a link where it holds an image. Tried BEFORE `#link_ref` for that reason. The label body is the same four-level unroll `#link_ref` and `#image` carry, and the second bracket's star is what makes the collapsed form the same rule as the full one - the fold vim-carve and sublime-carve make for the link (carve-grammars#318). The alt text may be EMPTY, so it has no `(?!\\])` guard: `![][r]` is an image with no alt text, where `[][r]` is not a link.",
+      "match": "(!\\[)((?:(?:[^\\[\\]\\\\]|\\\\[\\s\\S])|\\[(?:(?:[^\\[\\]\\\\]|\\\\[\\s\\S])|\\[(?:(?:[^\\[\\]\\\\]|\\\\[\\s\\S])|\\[(?:[^\\[\\]\\\\]|\\\\[\\s\\S])*\\])*\\])*\\])*)(\\])(\\[)([^\\]]*)(\\])",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.image.carve"
+        },
+        "2": {
+          "name": "string.other.image.alt.carve"
+        },
+        "3": {
+          "name": "punctuation.definition.image.carve"
+        },
+        "4": {
+          "name": "punctuation.definition.link.carve"
+        },
+        "5": {
+          "name": "constant.other.reference.link.carve"
+        },
+        "6": {
           "name": "punctuation.definition.link.carve"
         }
       }
@@ -1119,12 +1181,10 @@
       "name": "markup.changed.carve",
       "comment": "Editorial substitution requires the `~>` arrow; a `{~x~}` with no arrow is forced strikethrough (PART 9 S22)."
     },
-    "critic_highlight": {
-      "match": "\\{=[^}]*=\\}",
-      "name": "markup.highlight.critic.carve"
-    },
     "critic_comment": {
-      "match": "\\{#[^}]*#\\}",
+      "comment": "THE PAYLOAD IS LITERAL AND MAY SPAN A LINE BREAK. The spec says nothing inside an editorial comment is parsed as markup and no escape is resolved. This was a single-line `match` whose body also excluded `}`, so `{# a } b #}` was not scoped at all and a comment across a break coloured the markup inside it - 87 of 286 generated documents. Same shape and same fix as `braced_comment`. A BLANK LINE ENDS IT, which is the bound Prism already uses for this construct - its pattern spells the body as a newline that is not followed by a blank line. A TextMate begin cannot look ahead for its own closer, because the regex sees one line, so without a bound an unclosed opener would scope the rest of the document: the failure the seven recorded unterminated runs in tests/lib/unterminated-fences.js describe. One paragraph is where the engine stops reading this construct too. AN ATTRIBUTE BLOCK OPENS THE SAME TWO CHARACTERS: `{#id .c key=value}` is an id plus classes, and a begin of `\\{#` alone claimed it and every line after it. The guard rejects the opener when a `}` NOT preceded by `#` closes on the same line, which is what separates an attribute block from a comment whose closer is `#}` - and leaves a multi-line comment, whose first line holds no `}` at all, opening as it should.",
+      "begin": "\\{#(?![^}\\n]*(?<!#)\\})",
+      "end": "#\\}|^(?=[ \\t]*$)",
       "name": "comment.block.critic.carve"
     },
     "forced_strong": {
@@ -1199,6 +1259,18 @@
         }
       }
     },
+    "attributes_multiline": {
+      "begin": "^(\\{)(?=[ \\t]*(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:[ \\t]|$))",
+      "beginCaptures": {
+        "1": { "name": "punctuation.definition.attributes.carve" }
+      },
+      "end": "(\\})[ \\t]*$",
+      "endCaptures": {
+        "1": { "name": "punctuation.definition.attributes.carve" }
+      },
+      "name": "meta.attributes.carve",
+      "comment": "A standalone attribute line may span physical lines. Anchoring the opener at column zero keeps an inline trailing attribute block line-local."
+    },
     "attributes": {
       "match": "(\\{)(\\s*(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:\\s+(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?))*\\s*)(\\})",
       "captures": {
@@ -1215,6 +1287,18 @@
       "name": "meta.attributes.carve",
       "comment": "Strict identifier (spec PART 9 S14): a class/id/key may not start with a digit, so `{2=v}` stays literal text instead of scoping as an attribute block. An unquoted value may contain dots and colons."
     },
+    "span": {
+      "comment": "Balanced bracketed span text followed by a valid attribute block. Kept ahead of links so its text receives a stable span scope rather than only the trailing attributes being visible.",
+      "match": "(\\[)((?!\\])(?:(?:[^\\[\\]\\\\]|\\\\[\\s\\S])|\\[(?:(?:[^\\[\\]\\\\]|\\\\[\\s\\S])|\\[(?:(?:[^\\[\\]\\\\]|\\\\[\\s\\S])|\\[(?:[^\\[\\]\\\\]|\\\\[\\s\\S])*\\])*\\])*\\])*)(\\])(\\{)(\\s*(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:\\s+(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?))*\\s*)(\\})",
+      "captures": {
+        "1": { "name": "punctuation.definition.span.carve" },
+        "2": { "name": "string.other.link.title.carve" },
+        "3": { "name": "punctuation.definition.span.carve" },
+        "4": { "name": "punctuation.definition.attributes.carve" },
+        "5": { "name": "meta.attributes.carve" },
+        "6": { "name": "punctuation.definition.attributes.carve" }
+      }
+    },
     "bold_italic": {
       "match": "(/\\*)([^*]+)(\\*/)",
       "captures": {
@@ -1230,18 +1314,24 @@
       }
     },
     "strong": {
-      "match": "(?<![\\w*])(\\*)(?=\\S)([^*\\n]+?)(?<=\\S)(\\*)(?![\\w*])",
-      "captures": {
+      "begin": "(?<![\\w*])(\\*)(?=\\S)",
+      "end": "(?<=\\S)(\\*)(?![\\w*])",
+      "beginCaptures": {
         "1": {
           "name": "punctuation.definition.bold.carve"
-        },
-        "2": {
-          "name": "markup.bold.carve"
-        },
-        "3": {
+        }
+      },
+      "endCaptures": {
+        "1": {
           "name": "punctuation.definition.bold.carve"
         }
-      }
+      },
+      "contentName": "markup.bold.carve",
+      "patterns": [
+        {
+          "include": "#braced_comment"
+        }
+      ]
     },
     "italic": {
       "match": "(?<![\\w/])(/)(?=\\S)([^/\\n]+?)(?<=\\S)(/)(?![\\w/])",
@@ -1286,6 +1376,7 @@
       }
     },
     "highlight": {
+      "comment": "A BARE `=` THAT BEGINS OR ENDS A SMART-TYPOGRAPHY PATTERN IS NOT A HIGHLIGHT OPENER (grammar.ebnf, Inline parsing precedence: \"a delimiter that begins a multi-char smart-typography pattern: `=>` is the arrow, never a highlight opener - the pattern is consumed first\"). Corpus 386's third paragraph is the shape it costs: `Not an arrow: key => value stays literal, and p <= q is a comparison.` renders with NO mark, and the opener `=` of `=>` reaching the closer `=` of `<=` scoped the whole 68-character sentence as a highlight (carve-grammars#325). That is worse than leaving a run uncoloured, because the output then claims the document holds a construct it does not - the same reason carve-grammars#324 gave for the arrows. THE GUARD IS ONLY WHAT THIS GRAMMAR MEASURABLY NEEDS. The opener may not be FOLLOWED by `>`, which is `=>` and the tail of `==>`; and it may not FOLLOW `!`, which is the `!=` comparison. It needs no guard against `<` or `>` behind it, and carried one until each character was reverted and measured: vscode-textmate resolves by POSITION, so on `a <=b c= d` the typography rule's `<=` starts one column before the highlight rule's `=` and takes it. `!=` is the comparison that rule does NOT carry (its alternation is arrows, dashes and `<=`/`>=`), which is why `!` is the one character here that changes a measurement. A leading `=` needs no guard either - the content class already refuses one. THE CLOSER IS DELIBERATELY NOT GUARDED, and the asymmetry is the engine's: once a highlight is OPEN the closer wins over the pattern, so `x =y z<= w` marks `y z<` and `x =y z=> w` marks `y z`. Measured against the pinned engine, both. ONE SHAPE IT COSTS: an autolink or a cross-reference glued straight to a highlight (`<https://e.example>=hi=`) really does mark, because there the `>` closes the link rather than opening a comparison - a flat token map cannot tell the two apart within a fixed-width lookbehind, and this takes the under-colouring side of that trade on the ticket's own reasoning.",
       "patterns": [
         {
           "match": "(\\{=)(?=\\S)([^\\n]*?)(=\\})",
@@ -1302,7 +1393,7 @@
           }
         },
         {
-          "match": "(?<![=\\w])(=)(?=\\S)([^=\\n]+?)(?<=\\S)(=)(?![=\\w])",
+          "match": "(?<![=!\\w])(=)(?=\\S)(?!>)([^=\\n]+?)(?<=\\S)(=)(?![=\\w])",
           "captures": {
             "1": {
               "name": "punctuation.definition.highlight.carve"
@@ -1419,7 +1510,7 @@
       }
     },
     "smart_typography": {
-      "match": "(---|--|\\.\\.\\.|<->|->|<-|<=|>=)",
+      "match": "(<-->|<--|-->|<=>|<==|==>|---|--|\\.\\.\\.|<->|<-|->|<=|>=)",
       "name": "constant.other.smart_typography.carve"
     },
     "math_inline": {

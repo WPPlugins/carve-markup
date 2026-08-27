@@ -27,32 +27,6 @@ use const JSON_THROW_ON_ERROR;
 /**
  * PART 12 §12(d): AN INGEST VALIDATES THE WHOLE PAYLOAD AGAINST THE AST SCHEMA
  * (markup-carve/carve#881).
- *
- * Types and required fields together, at DECODE, refused with the same typed
- * error §12(a), (b) and (c) already require. Not a fourth list of leniency
- * points: the schema IS the list, it already describes every row that diverged,
- * and those rows were only ever divergent because nothing consulted it.
- *
- * WHY A VALIDATOR RATHER THAN MORE HAND-WRITTEN CHECKS. Ruling the rows one at
- * a time is what produced the state this replaces - a payload whose `text.value`
- * was the number 7 rendered `<p>7</p>`, a `children: null` read as an empty
- * document, and two shapes that failed with a bare `TypeError`, which §9(b)
- * forbids. Every future schema addition becomes a rejection for a producer that
- * has not caught up, and that is the point rather than a side effect: it is what
- * makes the schema the contract instead of a description of it.
- *
- * THE SCHEMA IS VENDORED, as `resources/prosemirror-schema-map.json` already is.
- * The spec repo is a TEST fixture here and is not installed at runtime, so a
- * runtime rule cannot read it from there. `AstSchemaVendoredCopyTest` compares
- * the two byte for byte, so the copy cannot drift.
- *
- * THE KEYWORD SET IS THE ONE THE SCHEMA USES, and no more: `$ref` (local only),
- * `type`, `properties`, `required`, `additionalProperties`, `items`, `const`,
- * `enum`, `anyOf`, `oneOf`, `allOf`, `if`/`then`, `minimum` and `maximum`. A
- * general JSON Schema implementation would be a dependency this package does not
- * have and a much larger surface to be wrong in; a keyword the schema starts
- * using and this does not support would silently accept everything, so
- * `AstSchemaKeywordCoverageTest` walks the schema and fails on an unknown one.
  */
 final class AstSchema
 {
@@ -78,6 +52,7 @@ final class AstSchema
         'if',
         'then',
         'minimum',
+        'exclusiveMinimum',
         'maximum',
     ];
 
@@ -95,20 +70,6 @@ final class AstSchema
     private static ?array $schema = null;
 
     /**
-     * The first way `$payload` fails the schema, or null when it satisfies it.
-     *
-     * FIRST rather than all: the message is an error a producer acts on, and the
-     * rows this clause closes are single mistakes - a `class` map where `attrs`
-     * belongs, a `children` that is null. Reporting every consequence of one
-     * mistake buries it.
-     *
-     * AN APPLICATION TYPE IS EXEMPT, subtree and all. `AstCodec::register()`
-     * is how a consuming application teaches this codec a node class defined
-     * outside the package (docs/ast-json.md), and the schema cannot name a type
-     * it has never heard of - so §12(d) has nothing to say about one. The
-     * exemption is by NAME and only for types actually registered, so it cannot
-     * be used to smuggle a core type past the rule.
-     *
      * @param array<mixed> $payload
      * @param list<string> $exemptTypes
      *
@@ -190,6 +151,7 @@ final class AstSchema
                 'const' => 'checkConst',
                 'enum' => 'checkEnum',
                 'minimum' => 'checkMinimum',
+                'exclusiveMinimum' => 'checkExclusiveMinimum',
                 'maximum' => 'checkMaximum',
                 'required' => 'checkRequired',
             ] as $keyword => $method
@@ -367,8 +329,24 @@ final class AstSchema
         if (!is_array($value)) {
             return null;
         }
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
 
-        if (isset($schema['items']) && is_array($schema['items']) && array_is_list($value)) {
+        if (isset($schema['items']) && is_array($schema['items']) && $arrayIsListFunction($value)) {
             foreach ($value as $index => $item) {
                 $failure = self::check($item, $schema['items'], $root, sprintf('%s[%d]', $path, $index), $exempt);
                 if ($failure !== null) {
@@ -439,20 +417,34 @@ final class AstSchema
 
     private static function isOfType(mixed $value, string $name): bool
     {
-        // THE FIVE NAMES THIS SCHEMA USES, and no more, for the reason
-        // `checkType` gives: `number` and `null` are legal JSON Schema and do
-        // not appear here, so supporting them would add two branches nothing
-        // exercises. `default => false` is what an unsupported name gets, and
-        // a test says the schema contains none.
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
+        // The names this schema uses, and no more; `default => false` is what an
+        // unsupported name gets, and a test says the schema contains none.
         return match ($name) {
             // An empty PHP array is both an empty object and an empty list;
             // `properties`/`items` decide which one was meant.
-            'object' => is_array($value) && (!array_is_list($value) || $value === []),
+            'object' => is_array($value) && (!$arrayIsListFunction($value) || $value === []),
             'array' => is_array($value) && array_is_list($value),
             'string' => is_string($value),
             // `true` and `false` are not integers here, though PHP will happily
             // compare them as such.
             'integer' => is_int($value),
+            'number' => is_int($value) || is_float($value),
             'boolean' => is_bool($value),
             default => false,
         };
@@ -521,6 +513,13 @@ final class AstSchema
         return $value <= $bound
             ? null
             : sprintf('%s is %s, above the schema maximum %s', $path, self::number($value), self::number($bound));
+    }
+
+    private static function checkExclusiveMinimum(mixed $value, mixed $bound, string $path): ?string
+    {
+        return $value > $bound
+            ? null
+            : sprintf('%s is %s, not above the schema exclusive minimum %s', $path, self::number($value), self::number($bound));
     }
 
     /**
@@ -608,9 +607,25 @@ final class AstSchema
         if (is_int($value) || is_float($value)) {
             return sprintf('the number %s', (string)$value);
         }
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
 
         // A DECODED JSON VALUE is a string, a number, a boolean, null or an
         // array - there is no sixth case to fall through to.
-        return is_array($value) && array_is_list($value) && $value !== [] ? 'an array' : 'an object';
+        return is_array($value) && $arrayIsListFunction($value) && $value !== [] ? 'an array' : 'an object';
     }
 }

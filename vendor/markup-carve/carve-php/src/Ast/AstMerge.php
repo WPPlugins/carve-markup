@@ -62,8 +62,24 @@ final class AstMerge
             }
             $out[$key] = self::clean($child, $stripMetadata && $key !== 'keyValues');
         }
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
 
-        if (!array_is_list($out)) {
+        if (!$arrayIsListFunction($out)) {
             ksort($out, SORT_STRING);
         }
 
@@ -157,16 +173,64 @@ final class AstMerge
 
     private static function kind(mixed $value): string
     {
-        if (is_array($value) && !array_is_list($value) && isset($value['type']) && is_string($value['type'])) {
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
+        if (is_array($value) && !$arrayIsListFunction($value) && isset($value['type']) && is_string($value['type'])) {
             return 'node:' . $value['type'];
         }
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
 
-        return is_array($value) ? (array_is_list($value) ? 'array' : 'object') : get_debug_type($value);
+        return is_array($value) ? ($arrayIsListFunction($value) ? 'array' : 'object') : get_debug_type($value);
     }
 
     private static function identityHint(mixed $value): ?string
     {
-        if (!is_array($value) || array_is_list($value) || !isset($value['type']) || !is_string($value['type'])) {
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
+        if (!is_array($value) || $arrayIsListFunction($value) || !isset($value['type']) || !is_string($value['type'])) {
             return null;
         }
         foreach (['label', 'ref', 'name'] as $field) {
@@ -299,7 +363,7 @@ final class AstMerge
 
     /**
      * @param int $index
-@param array{sideToBase: array<int, int>} $match
+     * @param array{sideToBase: array<int, int>} $match
      * @param int $length
      */
     private static function anchor(int $index, array $match, int $length): string
@@ -442,7 +506,7 @@ final class AstMerge
             $addEdges($oursTokens, $oursMoved);
             $addEdges($theirsTokens, $theirsMoved);
         }
-        $tokens = array_fill_keys(array_unique([...$oursTokens, ...$theirsTokens]), true);
+        $tokens = array_fill_keys(array_unique(array_merge($oursTokens, $theirsTokens)), true);
         $incoming = array_fill_keys(array_keys($tokens), 0);
         foreach ($edges as $tos) {
             foreach (array_keys($tos) as $to) {
@@ -474,7 +538,7 @@ final class AstMerge
      * @param mixed $ours
      * @param mixed $theirs
      * @param string $path
-@param list<array<string, mixed>> $conflicts
+     * @param list<array<string, mixed>> $conflicts
      * @param callable|null $resolve
      */
     private static function mergeValue(mixed $base, mixed $ours, mixed $theirs, string $path, array &$conflicts, ?callable $resolve): mixed
@@ -491,12 +555,44 @@ final class AstMerge
         if ($ours === self::missing() || $theirs === self::missing()) {
             return self::conflict('delete-edit', $path, $base, $ours, $theirs, $conflicts, $resolve);
         }
-        if (is_array($base) && array_is_list($base) && is_array($ours) && array_is_list($ours) && is_array($theirs) && array_is_list($theirs)) {
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
+        if (is_array($base) && $arrayIsListFunction($base) && is_array($ours) && array_is_list($ours) && is_array($theirs) && array_is_list($theirs)) {
             return self::mergeSequence($base, $ours, $theirs, $path, $conflicts, $resolve);
         }
-        if (is_array($base) && !array_is_list($base) && is_array($ours) && !array_is_list($ours) && is_array($theirs) && !array_is_list($theirs)) {
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
+        if (is_array($base) && !$arrayIsListFunction($base) && is_array($ours) && !array_is_list($ours) && is_array($theirs) && !array_is_list($theirs)) {
             $out = [];
-            foreach (array_unique([...array_keys($base), ...array_keys($ours), ...array_keys($theirs)]) as $key) {
+            foreach (array_unique(array_merge(array_keys($base), array_keys($ours), array_keys($theirs))) as $key) {
                 if (self::stripMetadata($path) && ($key === 'pos' || $key === 'srcByteLength')) {
                     continue;
                 }

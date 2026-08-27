@@ -280,7 +280,14 @@ class ListParser
             return $this->attributedOffsetPatterns;
         }
 
-        $block = '(?P<attrs>\{(?:[^{}"\']|"[^"]*"|\'[^\']*\')*\})';
+        // A QUOTED VALUE MAY HOLD AN ESCAPED QUOTE, and the two spellings of
+        // this pattern must say so alike (carve-php#1587). `"[^"]*"` stopped at
+        // the backslash's own quote, so `-{title="a\\"b"} x` matched nothing and
+        // the line came back a paragraph - while the same value in a BLOCK
+        // attribute parsed, and carve-js reads the marker form too. The HTML
+        // importer writes an item's attributes on the marker, so any title an
+        // editor export carries a quote in reaches this pattern.
+        $block = '(?P<attrs>\{(?:[^{}"\']|"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\')*\})';
         // THE STRIP'S OWN TAIL, asserted where it sits. `parseListItemMarker()`
         // only strips a block that is followed by ` +NON_WHITESPACE`, and then
         // hands the base parser the marker spliced onto that tail - so a TAB
@@ -289,17 +296,13 @@ class ListParser
         // disagreed on `-{.k} <tab>x`, which a 44,100-document sweep caught and
         // the single-marker matrix did not.
         $strippable = '(?= +' . StringUtil::NON_WHITESPACE_CLASS . ')';
-        // THE STRIP'S OWN BULLET CLASS, WHICH IS NARROWER. The attribute
-        // pre-step in `parseListItemMarker()` spells its markers as
-        // `[-*]|\.|[0-9]+[.)]|[a-zA-Z]+[.)]` - a literal `[-*]`, which the
-        // PlusBulletExtension does not widen. So `+{.k} x` is not a marker
-        // there even with the extension on, and building these from the live
-        // bullet class made the two forms disagree exactly there (raised by
-        // codex review). Mirrored rather than corrected: whether the strip
-        // SHOULD accept a plus bullet is a behavior question, and this change
-        // is required to alter nothing.
+        // The parser's abutting-attribute pre-step reads the live bullet class,
+        // so this offset-only spelling must do the same. Otherwise the parser
+        // accepts `+{.k} x` with PlusBulletExtension while the marker walk
+        // stops before it and the trailing-block tracker answers a different
+        // container shape.
         $patterns = [];
-        foreach ($this->markerTokens('-*') as $name => [$token, $rest]) {
+        foreach ($this->markerTokens() as $name => [$token, $rest]) {
             $patterns[$name] = '/' . $token . $block . $strippable . $rest
                 . '(?=' . StringUtil::NON_WHITESPACE_CLASS . ')/A';
         }
@@ -357,6 +360,36 @@ class ListParser
      */
     public function markerContentOffset(string $line, int $from = 0): ?int
     {
+        return $this->markerHeadAt($line, $from)['content'] ?? null;
+    }
+
+    /**
+     * The marker head at `$from`: WHICH head matched, and where its content
+     * begins.
+     *
+     * {@see self::markerContentOffset()} is this without the name, and every
+     * rule below is that method's - the two were one method until a caller
+     * needed to tell a task's head from a bullet's without re-deriving it
+     * (markup-carve/carve-php#1463). A task's content column is its BULLET's
+     * rather than its checkbox's, so the name is the only way to answer the
+     * width from offsets, and asking the task pattern a second time would be a
+     * second spelling of the rule this class exists to keep single.
+     *
+     * `attrs` is the BYTE WIDTH of the abutting `{...}` block, zero when there
+     * is none. A task's column is its bullet's PLUS that block, because the
+     * block binds to the MARKER rather than to the content (PART 9 §15 A8,
+     * `docs/divergence-from-djot.md` §17; markup-carve/carve#1692), and the
+     * width cannot be recovered from `content` alone once the checkbox has been
+     * counted into it.
+     *
+     * @param string $line A single line, read under the same interior-newline
+     *   condition {@see self::markerContentOffset()} states.
+     * @param int $from Byte offset to match at, anchored.
+     *
+     * @return array{name: string, content: int, attrs: int}|null
+     */
+    public function markerHeadAt(string $line, int $from = 0): ?array
+    {
         foreach ($this->offsetPatterns() as $name => $pattern) {
             if (preg_match($pattern, $line, $m, 0, $from) !== 1) {
                 continue;
@@ -377,7 +410,7 @@ class ListParser
                 continue;
             }
 
-            return $from + strlen($m[0]);
+            return ['name' => $name, 'content' => $from + strlen($m[0]), 'attrs' => 0];
         }
 
         // AN ABUTTING ATTRIBUTE BLOCK, tried second because the two spellings
@@ -400,7 +433,11 @@ class ListParser
                 continue;
             }
 
-            return $from + strlen($m[0]);
+            return [
+                'name' => $name,
+                'content' => $from + strlen($m[0]),
+                'attrs' => strlen($m['attrs']),
+            ];
         }
 
         return null;
@@ -411,7 +448,7 @@ class ListParser
      *
      * @param string $line The line to parse
      *
-     * @return array{type: string, marker: string, content: string, start?: int, checked?: bool, taskMarker?: string, style?: string, marker_indent?: int, ambiguous?: bool, alpha_start?: int, alpha_style?: string, bareMarker?: bool, attributes?: array<string, string>}|null
+     * @return array{type: string, marker: string, content: string, start?: int, checked?: bool, taskMarker?: string, style?: string, marker_indent?: int, ambiguous?: bool, alpha_start?: int, alpha_style?: string, bareMarker?: bool, attributes?: array<string, string>, attributesWidth?: int}|null
      */
     public function parseListItemMarker(string $line): ?array
     {
@@ -421,9 +458,16 @@ class ListParser
         // match, and attach the parsed attributes to the returned info. A space
         // before the brace does NOT match here -- it stays ordinary content.
         $itemAttributes = [];
+        // The block's BYTE WIDTH, kept separately from the attributes it
+        // yields: `{}` is a valid block that yields none, and a task item's
+        // content column has to count the block either way, because what moves
+        // the column is the block BINDING to the marker (PART 9 §15 A8) rather
+        // than the attributes it happens to carry (markup-carve/carve#1692).
+        $attributesWidth = 0;
+        $bullet = '[' . $this->bulletMarkerClass . ']';
         if (
             preg_match(
-                '/^([-*]|\.|[0-9]+[.)]|[a-zA-Z]+[.)])(\{(?:[^{}"\']|"[^"]*"|\'[^\']*\')*\})( +' . StringUtil::NON_WHITESPACE_CLASS . '.*)$/',
+                '/^(' . $bullet . '|\.|[0-9]+[.)]|[a-zA-Z]+[.)])(\{(?:[^{}"\']|"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\')*\})( +' . StringUtil::NON_WHITESPACE_CLASS . '.*)$/',
                 $line,
                 $am,
             )
@@ -441,6 +485,7 @@ class ListParser
             // carve-js and carve-rs leave the line a paragraph.
             if (($parsed !== [] && AttributeParser::isValidInlinePayload($body)) || $body === '') {
                 $itemAttributes = $parsed;
+                $attributesWidth = strlen($am[2]);
                 $line = $am[1] . $am[3];
             }
         }
@@ -448,6 +493,9 @@ class ListParser
         $info = $this->parseListItemMarkerBase($line);
         if ($info !== null && $itemAttributes !== []) {
             $info['attributes'] = $itemAttributes;
+        }
+        if ($info !== null && $attributesWidth !== 0) {
+            $info['attributesWidth'] = $attributesWidth;
         }
 
         return $info;

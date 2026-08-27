@@ -27,6 +27,8 @@ trait ExtensionAttributesTrait
      * @param array<string> $excludeAttrs Attribute names to drop entirely.
      * @param array<string> $excludeClasses Author classes to drop from the merged value.
      * @param array<string, string> $defaultAttrs Added only when the author did not set them.
+     * @param string|null $tag The element being written, so a text-alignment
+     *   `align` renders its CSS declaration (markup-carve/carve#1755).
      */
     protected function renderExtensionAttributes(
         Node $node,
@@ -35,6 +37,7 @@ trait ExtensionAttributesTrait
         array $excludeAttrs = [],
         array $excludeClasses = [],
         array $defaultAttrs = [],
+        ?string $tag = null,
     ): string {
         $stored = $node->getAttributes();
         if ($excludeAttrs !== []) {
@@ -107,6 +110,82 @@ trait ExtensionAttributesTrait
             }
         }
 
-        return $renderer->renderAttributeArray($ordered);
+        return $renderer->renderAttributeArray($ordered, $tag);
+    }
+
+    /**
+     * The `role` and the accessible name for a wrapper an extension builds.
+     *
+     * @param \MarkupCarve\Carve\Node\Node $node
+     * @param \MarkupCarve\Carve\Renderer\HtmlRenderer $renderer
+     * @param string $role The role to claim when the author claimed none.
+     * @param string $groupLabel The resolved name; empty suppresses the name.
+     *
+     * @return array<string, string>
+     */
+    protected function groupNameAttributes(Node $node, HtmlRenderer $renderer, string $role, string $groupLabel): array
+    {
+        $authored = $this->authoredAttributeNames($node, $renderer);
+
+        $attrs = [];
+        if (!isset($authored['role'])) {
+            $attrs['role'] = $role;
+        }
+
+        // Union, so the role stays ahead of the name it belongs to.
+        return $attrs + $this->accessibleNameAttributes($node, $renderer, $groupLabel);
+    }
+
+    /**
+     * The accessible name alone, for an element whose role is already implicit.
+     *
+     * @param \MarkupCarve\Carve\Node\Node $node
+     * @param \MarkupCarve\Carve\Renderer\HtmlRenderer $renderer
+     * @param string $label The resolved name; empty suppresses it.
+     *
+     * @return array<string, string>
+     */
+    protected function accessibleNameAttributes(Node $node, HtmlRenderer $renderer, string $label): array
+    {
+        $authored = $this->authoredAttributeNames($node, $renderer);
+        if (
+            $label === ''
+            || isset($authored['aria-label'])
+            || isset($authored['aria-labelledby'])
+        ) {
+            return [];
+        }
+
+        return ['aria-label' => $label];
+    }
+
+    /**
+     * The lower-cased names of the author's attributes that SURVIVE hardening.
+     *
+     * Read through the same hardening and safe-mode filtering
+     * {@see self::renderExtensionAttributes()} applies, so a value safe mode is
+     * about to strip counts as absent. Reading the raw node instead would let a
+     * host blocking `aria-label` suppress the author's name AND ours, and leave
+     * the element anonymous: the exact defect the name exists to fix.
+     *
+     * @param \MarkupCarve\Carve\Node\Node $node
+     * @param \MarkupCarve\Carve\Renderer\HtmlRenderer $renderer
+     *
+     * @return array<string, bool>
+     */
+    protected function authoredAttributeNames(Node $node, HtmlRenderer $renderer): array
+    {
+        $surviving = $renderer->sanitizeAttributes($node->getAttributes());
+        $safeMode = $renderer->getSafeMode();
+        if ($safeMode !== null) {
+            $surviving = $safeMode->filterAttributes($surviving);
+        }
+
+        $authored = [];
+        foreach (array_keys($surviving) as $name) {
+            $authored[strtolower((string)$name)] = true;
+        }
+
+        return $authored;
     }
 }

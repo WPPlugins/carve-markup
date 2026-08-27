@@ -72,8 +72,9 @@ use MarkupCarve\Carve\Util\StringUtil;
  * - Plain text email fallbacks
  * - Word count / reading time estimation
  */
-class PlainTextRenderer implements RendererInterface
+class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInterface
 {
+    use RenderLossCollectorTrait;
     use AbbreviationBudgetTrait;
     use DerivedLabelTrait;
     use EventDispatcherTrait;
@@ -164,27 +165,6 @@ class PlainTextRenderer implements RendererInterface
 
     /**
      * Every abbreviation definition the author wrote, as source lines.
-     *
-     * PART 11 §10a: a definition NOTHING references is still emitted by this
-     * target. HTML drops it because it has nowhere to put one; Markdown, plain
-     * text and the terminal do not get to drop content the author wrote, and
-     * dropping it made the output depend on whether a reference exists
-     * elsewhere in the document (carve#589).
-     *
-     * They live on the document rather than in `children` here, so unlike
-     * carve-js and carve-rs this renderer places them itself - before the body
-     * or after it, following where the author put them.
-     *
-     * FROM THE NODES, not from the document's side list. A profile removes the
-     * AbbreviationDefinition NODE; the list is a second source of truth, so
-     * reading it emitted the line for a definition the host had denied - on this
-     * target and not on HTML, where the line never appears anyway
-     * (carve-php#858). Same shape as the numbering that lived in the render
-     * context (#843) and the profile that reached only the render path (#853).
-     *
-     * The expansion still comes from the map, and must: denying the definition
-     * denies the definition, and the inline `abbreviation` it feeds is a separate
-     * profile entry that keeps rendering.
      */
 
     /**
@@ -364,8 +344,8 @@ class PlainTextRenderer implements RendererInterface
 
         $this->renderDepth++;
         try {
-            if ($this->hasAnyListeners()) {
-                $eventName = 'render.' . $node->getType();
+            $eventName = 'render.' . $node->getType();
+            if ($this->hasListenersFor($eventName)) {
                 $event = new RenderEvent($node);
                 $this->dispatchEvent($eventName, $event);
                 $this->dispatchEvent('render.*', $event);
@@ -401,7 +381,7 @@ class PlainTextRenderer implements RendererInterface
                 // rendered output moving on a tree change that must not move it
                 // (markup-carve/carve#1276).
                 $node instanceof CitationDefinition => '',
-                $node instanceof RawBlock => '', // Skip raw blocks (format-specific)
+                $node instanceof RawBlock => $this->dropRaw($node, 'block'),
                 $node instanceof BlockQuote => $this->renderBlockQuote($node),
                 $node instanceof ListBlock => $this->renderList($node),
                 $node instanceof ListItem => $this->renderListItem($node),
@@ -444,7 +424,7 @@ class PlainTextRenderer implements RendererInterface
                 $node instanceof CaptionNumber => $node->getNumber() === null ? '#' : (string)$node->getNumber(),
                 $node instanceof SoftBreak => $this->softBreakMode === SoftBreakMode::Space ? ' ' : "\n",
                 $node instanceof HardBreak => "\n",
-                $node instanceof RawInline => '', // Skip raw inlines (format-specific)
+                $node instanceof RawInline => $this->dropRaw($node, 'inline'),
                 // §27: always emitted (unlike raw passthrough above), as plain prose.
                 $node instanceof LiteralInline => $this->stripControls($node->getContent()),
                 $node instanceof RawText => $this->stripControls($node->getContent()),
@@ -700,7 +680,7 @@ class PlainTextRenderer implements RendererInterface
         $output = '';
         foreach ($node->getChildren() as $child) {
             if ($child instanceof Caption) {
-                $output = rtrim($output, "\n") . $sep . trim($this->renderChildren($child), StringUtil::TRIMMABLE_WHITESPACE) . "\n\n";
+                $output = rtrim($output, "\n") . $sep . rtrim($this->renderChildren($child), StringUtil::TRIMMABLE_WHITESPACE) . "\n\n";
             } else {
                 $output .= $this->renderNode($child);
             }
@@ -914,6 +894,13 @@ class PlainTextRenderer implements RendererInterface
     protected function renderLink(Link $node): string
     {
         return $this->renderChildren($node);
+    }
+
+    protected function dropRaw(RawBlock|RawInline $node, string $nodeType): string
+    {
+        $this->recordRawFormatDropped($node, $node->getFormat(), $nodeType);
+
+        return '';
     }
 
     /**

@@ -19,13 +19,33 @@ class ReferenceDefinition
      *   canonical writer needs the distinction: a heading-derived reference has
      *   no definition line to reproduce, so the authored `[text][]` form is the
      *   only record of what the author wrote.
+     * @param string|null $rawLabel authored label spelling for canonical output
      */
     public function __construct(
-        public readonly string $url,
-        public readonly array $attributes = [],
-        public readonly int $line = 0,
-        public readonly ?string $title = null,
-        public readonly bool $fromHeading = false,
+        /**
+         * @readonly
+         */
+        public string $url,
+        /**
+         * @readonly
+         */
+        public array $attributes = [],
+        /**
+         * @readonly
+         */
+        public int $line = 0,
+        /**
+         * @readonly
+         */
+        public ?string $title = null,
+        /**
+         * @readonly
+         */
+        public bool $fromHeading = false,
+        /**
+         * @readonly
+         */
+        public ?string $rawLabel = null,
     ) {
     }
 }

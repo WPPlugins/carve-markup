@@ -4,12 +4,24 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Converter;
 
-final readonly class HtmlImportDiagnostic
+final class HtmlImportDiagnostic
 {
     public function __construct(
+        /**
+         * @readonly
+         */
         public string $code,
+        /**
+         * @readonly
+         */
         public string $message,
+        /**
+         * @readonly
+         */
         public string $severity,
+        /**
+         * @readonly
+         */
         public ?string $path = null,
     ) {
     }

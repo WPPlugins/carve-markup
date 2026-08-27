@@ -643,6 +643,10 @@
             "$ref": "#/$defs/blockNode"
           }
         },
+        "fenced": {
+          "description": "True when the quote was authored as a ::: > container rather than with > line markers. The two spellings are one node; this records which one, so the canonical writer can write back what it read. Absent on a >-prefixed quote.",
+          "const": true
+        },
         "attrs": {
           "$ref": "#/$defs/attrs"
         },
@@ -677,13 +681,18 @@
     },
     "citation": {
       "type": "object",
-      "title": "Citation item",
-      "description": "One `@key` inside a citation group. A plain object, like `definition_item`.",
+      "title": "citation (inline)",
+      "description": "One positioned `@key` node inside a citation group.",
       "required": [
+        "type",
         "key",
-        "suppressAuthor"
+        "suppressAuthor",
+        "pos"
       ],
       "properties": {
+        "type": {
+          "const": "citation"
+        },
         "key": {
           "type": "string"
         },
@@ -725,6 +734,10 @@
         "useIndex": {
           "type": "integer",
           "description": "Per-key, document-wide use-site index (1-based); drives back-link anchors."
+        },
+        "pos": {
+          "$ref": "#/$defs/pos",
+          "description": "The complete citation item, from its optional prefix through its optional suffix."
         }
       },
       "additionalProperties": false
@@ -965,6 +978,10 @@
               }
             ]
           }
+        },
+        "loose": {
+          "const": true,
+          "description": "The looseness was SPELLED, with PART 9 §17 L7's consumed `loose` boolean, so every description renders its children as blocks. Absent means each description derives its own wrapper from its block count, which is what every other definition list does. Only the spelled fact is published, because only it is underivable: a `<dl>` has no blank-line spelling for a one-block description at any entry count, so a serialized tree could not otherwise say which of the two spellings it came from (carve#1624)."
         },
         "attrs": {
           "$ref": "#/$defs/attrs"
@@ -1420,7 +1437,7 @@
     "image": {
       "type": "object",
       "title": "image (block or inline)",
-      "description": "Also valid in BLOCK position: a lone image paragraph is a block-level image.",
+      "description": "Also valid in BLOCK position: a lone image paragraph is a block-level image. This covers the DIRECT spelling `![alt](src)` and both reference spellings, `![alt][ref]` and the collapsed `![alt][]`, once they resolve - a reference that resolves to nothing has no destination and stays inside its paragraph. Read the PUBLISHED tree when checking this: an engine may promote during reference resolution rather than in its block pass, so a parse-only tree can still show the paragraph (carve#1663). Where it does, `paragraph.blockImage` carries the answer - a consumer reads that field rather than re-deriving promotion from the paragraph's contents (PART 12 section 23).",
       "required": [
         "type",
         "src",
@@ -1470,6 +1487,7 @@
             "abbreviation",
             "autolink",
             "caption_number",
+            "citation",
             "citation_group",
             "code",
             "comment",
@@ -1506,6 +1524,21 @@
         }
       },
       "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "citation"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/citation"
+          }
+        },
         {
           "if": {
             "properties": {
@@ -2376,6 +2409,11 @@
             "$ref": "#/$defs/inlineNode"
           }
         },
+        "blockImage": {
+          "const": true,
+          "description": "Set by the BLOCK-IMAGE PROMOTION phase, and by nothing else (PART 9R R7, PART 12 section 23): this paragraph's whole content resolves to a single image, so it is a block-level image and not a paragraph. Present ONLY as `true` - a paragraph that is not a block image omits the field rather than carrying `false`.\n\nIt is a resolution result published alongside the authored construct, the same added-alongside rule that lets a resolved reference link keep `href` beside `ref` and `rawRef` (section 3a). A consumer READS it instead of re-deriving it: absent means the producer did not run the phase, not that the paragraph is ordinary, and an ingesting consumer runs promotion itself only where the field is absent.",
+          "type": "boolean"
+        },
         "attrs": {
           "$ref": "#/$defs/attrs"
         },
@@ -2748,9 +2786,41 @@
             "$ref": "#/$defs/inlineNode"
           }
         },
+        "columns": {
+          "type": "array",
+          "description": "Optional positional column metadata imported from, authored through table-level aligns/valigns/widths attributes, or destined for a richer table model. Entry N describes column N; the array MAY be shorter than the widest row. A cell's explicit value wins over the corresponding column value.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "align": {
+                "enum": [
+                  "left",
+                  "right",
+                  "center"
+                ],
+                "description": "Horizontal alignment inherited by cells in this column when they carry no explicit alignment."
+              },
+              "valign": {
+                "enum": [
+                  "top",
+                  "middle",
+                  "bottom"
+                ],
+                "description": "Vertical alignment inherited by cells in this column when they carry no explicit vertical alignment."
+              },
+              "width": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1,
+                "description": "The column's fraction of the table width, in the interval (0, 1]. Widths need not sum to 1."
+              }
+            },
+            "additionalProperties": false
+          }
+        },
         "rowGroups": {
           "type": "object",
-          "description": "Optional explicit head/body/foot partition of `rows`, imported from or destined for a format whose table model has one. It PARTITIONS `rows` and never repeats them: the counts consume `rows` in order, head first, then each body, then the foot, and they MUST account for every row exactly once. Carve 0.1 source has no spelling for this field; absent means the implicit structure every renderer already derives - the leading run of header rows as the head, everything after it as one body, no foot, no row-head columns. HTML, plain and ANSI output ignore it.",
+          "description": "Optional explicit head/body/foot partition of `rows`, imported from or destined for a format whose table model has one. It PARTITIONS `rows` and never repeats them: the counts consume `rows` in order, head first, then each body, then the foot, and they MUST account for every row exactly once. ListTable can author a leading head, header-led body groups, a foot, and leading row-header columns; partitions without those source landmarks remain interchange-only. Absent means the implicit structure every renderer already derives.",
           "required": [
             "headRows",
             "bodies",
@@ -2846,6 +2916,14 @@
             "center"
           ],
           "description": "Explicit per-cell alignment; absent means the cell inherits its column's."
+        },
+        "valign": {
+          "enum": [
+            "top",
+            "middle",
+            "bottom"
+          ],
+          "description": "Explicit per-cell vertical alignment; absent means the cell inherits its column's."
         },
         "attrs": {
           "$ref": "#/$defs/attrs"

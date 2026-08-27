@@ -379,7 +379,7 @@ class ColorSwatchExtension implements ExtensionInterface
         return $this->renderExtensionAttributes(
             $node,
             $renderer,
-            [$baseClass, ...$extraClasses],
+            array_merge([$baseClass], $extraClasses),
             $omitAttrs,
             [],
             $defaults,

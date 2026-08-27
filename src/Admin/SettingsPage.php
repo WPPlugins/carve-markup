@@ -154,6 +154,15 @@ class SettingsPage
         $this->grid();
         $this->number($s, 'heading_shift', __('Heading shift', 'carve-markup'), __('Demote headings by N levels (0-5).', 'carve-markup'));
         $this->toggle($s, 'permalinks_enabled', __('Heading permalinks', 'carve-markup'), __('Add click-to-copy anchors to headings.', 'carve-markup'));
+        $this->toggle($s, 'heading_numbers', __('Number headings', 'carve-markup'), __('Prefix each heading with its section number (1, 1.1, 1.2).', 'carve-markup'));
+        $this->gridEnd();
+        $this->group(__('Links', 'carve-markup'));
+        $this->grid();
+        $this->toggle($s, 'external_links', __('Mark external links', 'carve-markup'), __('Add rel="noopener noreferrer" to links pointing off this site.', 'carve-markup'));
+        $this->toggle($s, 'external_links_new_tab', __('Open external links in a new tab', 'carve-markup'), '', 'external_links');
+        $this->toggle($s, 'external_links_nofollow', __('Add nofollow to external links', 'carve-markup'), '', 'external_links');
+        $this->toggle($s, 'mentions_enabled', __('Link mentions and tags', 'carve-markup'), __('Turn @name into an author archive link and #tag into a tag archive link.', 'carve-markup'));
+        $this->toggle($s, 'wikilinks_enabled', __('Resolve wiki links', 'carve-markup'), __('Turn [[Page Title]] into a link to the matching post or page. Unresolved links stay in the text so a theme can style them as broken.', 'carve-markup'));
         $this->gridEnd();
         $this->group(__('Table of contents', 'carve-markup'));
         $this->grid();
@@ -210,6 +219,23 @@ class SettingsPage
         $this->toggle($s, 'paste_ingest', __('Paste ingest', 'carve-markup'), __('Convert pasted Markdown/Djot/BBCode/HTML to Carve.', 'carve-markup'));
         $this->toggle($s, 'frontmatter_meta', __('Frontmatter to meta', 'carve-markup'), __('Map frontmatter to post meta and SEO fields.', 'carve-markup'));
         $this->toggle($s, 'render_cache', __('Render cache', 'carve-markup'), __('Cache rendered HTML on save.', 'carve-markup'));
+        $this->gridEnd();
+        $this->group(__('Attribution & source', 'carve-markup'), __('Shown only on public, singular Carve posts and pages. Publishing source can reveal comments or metadata that rendered HTML omits.', 'carve-markup'));
+        $this->grid();
+        $this->toggle($s, 'attribution_enabled', __('Written with Carve', 'carve-markup'), __('Add a compact footer linking to the Carve project.', 'carve-markup'));
+        $this->toggle($s, 'attribution_plugin_link', __('WordPress plugin link', 'carve-markup'), __('Also link to the official Carve Markup listing on WordPress.org.', 'carve-markup'));
+        $this->select(
+            $s,
+            'source_access',
+            __('Publish original .crv source', 'carve-markup'),
+            [
+                'none' => __('Do not publish', 'carve-markup'),
+                'view' => __('View inline', 'carve-markup'),
+                'download' => __('Download', 'carve-markup'),
+                'both' => __('View and download', 'carve-markup'),
+            ],
+            __('Independent from attribution. The stored source is exposed losslessly, not reconstructed from HTML.', 'carve-markup'),
+        );
         $this->gridEnd();
         $this->panelEnd();
 

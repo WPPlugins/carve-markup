@@ -13,19 +13,24 @@ use MarkupCarve\Carve\Event\RenderEvent;
 use MarkupCarve\Carve\Extension\CitationsExtension;
 use MarkupCarve\Carve\Extension\CodeGroupExtension;
 use MarkupCarve\Carve\Extension\DetailsExtension;
+use MarkupCarve\Carve\Extension\ExternalLinksExtension;
 use MarkupCarve\Carve\Extension\FencedRenderExtension;
 use MarkupCarve\Carve\Extension\HeadingLevelShiftExtension;
+use MarkupCarve\Carve\Extension\HeadingNumbersExtension;
 use MarkupCarve\Carve\Extension\HeadingPermalinksExtension;
 use MarkupCarve\Carve\Extension\ImgFenceExtension;
 use MarkupCarve\Carve\Extension\ListTableExtension;
+use MarkupCarve\Carve\Extension\MentionsExtension;
 use MarkupCarve\Carve\Extension\SemanticSpanExtension;
 use MarkupCarve\Carve\Extension\SmartQuotesExtension;
 use MarkupCarve\Carve\Extension\SpoilerExtension;
 use MarkupCarve\Carve\Extension\TableOfContentsExtension;
 use MarkupCarve\Carve\Extension\TabNormalizeExtension;
 use MarkupCarve\Carve\Extension\TabsExtension;
+use MarkupCarve\Carve\Extension\WikilinksExtension;
 use MarkupCarve\Carve\Profile;
 use MarkupCarve\Carve\Renderer\PlainTextRenderer;
+use MarkupCarve\Carve\Renderer\RenderMode;
 use MarkupCarve\Carve\Renderer\SoftBreakMode;
 use MarkupCarve\Carve\SafeMode;
 use MarkupCarve\MediaEmbed\MediaEmbedExtension;
@@ -71,7 +76,7 @@ class Converter
      * @param string $context
      * @param string|null $profileOverride
      * @param bool|null $safe
-@param array<int, mixed>|null $bibliography
+     * @param array<int, mixed>|null $bibliography
      * @param string $citationMode
      */
     public function toHtml(
@@ -90,7 +95,7 @@ class Converter
          * Filter the raw Carve source before it is converted.
          *
          * @param string $carve The Carve source.
-         * @param string $context 'post', 'comment', or 'editor'.
+         * @param string $context 'post', 'comment', 'editor', or 'feed'.
          */
         $carve = (string)apply_filters('wpcarve_source', $carve, $context);
 
@@ -108,12 +113,17 @@ class Converter
         // kses allows data-* globally and texturize ignores attributes.
         // Chart.js configs additionally get their dataset appended as a plain
         // table - readable without JS, indexable, and screen-reader friendly.
+        // The container carries engine-authored attributes besides the class
+        // - carve-php 0.1.6 began emitting role="img" and an aria-label - so
+        // they are matched and carried over rather than dropped. Requiring the
+        // class to be the only attribute silently stopped matching when those
+        // arrived, which left the config in a script tag for kses to strip.
         $html = (string)preg_replace_callback(
-            '/<div class="([^"]*)">\s*<script type="application\/json">(.*?)<\/script>\s*<\/div>/s',
+            '/<div class="([^"]*)"([^>]*)>\s*<script type="application\/json">(.*?)<\/script>\s*<\/div>/s',
             static function (array $m): string {
-                $out = '<div class="' . $m[1] . '" data-carve-json="' . esc_attr($m[2]) . '"></div>';
+                $out = '<div class="' . $m[1] . '"' . $m[2] . ' data-carve-json="' . esc_attr($m[3]) . '"></div>';
                 if (preg_match('/(^| )chart( |$)/', $m[1]) === 1) {
-                    $out .= self::chartDataTable($m[2]);
+                    $out .= self::chartDataTable($m[3]);
                 }
 
                 return $out;
@@ -351,6 +361,12 @@ class Converter
         // round trip, so the 'editor' context renders like a post but omits those
         // extensions (and the abbreviation defs, see toHtml()).
         $isEditor = $context === 'editor';
+        // A feed renders like a post and then degrades. Nothing in a feed
+        // reader runs the plugin's JavaScript, so a diagram's hydration
+        // container arrives as an EMPTY div and the diagram is simply gone -
+        // not broken-looking, gone. Static mode falls back to the source as a
+        // code block, which a reader can at least read.
+        $isFeed = $context === 'feed';
         $safeMode = $this->safeModeFor($context);
         $cacheKey = $context
             . ($profileOverride !== null && $profileOverride !== '' ? ':' . $profileOverride : '')
@@ -375,8 +391,12 @@ class Converter
             $converter->addExtension(new TabNormalizeExtension(width: (int)($this->settings['tab_width'] ?? 2)));
         }
 
+        if ($isFeed) {
+            $converter->setRenderMode(RenderMode::STATIC);
+        }
+
         if (!$isComment) {
-            $this->addPostExtensions($converter, $isEditor, $bibliography, $citationMode);
+            $this->addPostExtensions($converter, $isEditor, $bibliography, $citationMode, $isFeed);
         }
 
         /**
@@ -426,6 +446,21 @@ class Converter
             $converter->addExtension(new TabNormalizeExtension(width: (int)($this->settings['tab_width'] ?? 2)));
         }
 
+        // Wiki links have to be recognized here too, or `[[Page Title]]` reaches
+        // an excerpt as its markup - which is the one thing an excerpt must not
+        // show. Every other construct is already handled: the plain-text
+        // renderer knows the core markers, and a mention or tag reads correctly
+        // as `@name` and `#tag` whether or not it became a link.
+        //
+        // The resolver deliberately does NOT look anything up. Plain text
+        // discards the href, so resolving would spend a get_page_by_path() per
+        // link on every archive page to produce a string nothing reads.
+        if (!$isComment && !empty($this->settings['wikilinks_enabled'])) {
+            $converter->addExtension(new WikilinksExtension(
+                urlGenerator: static fn (string $page): string => '#',
+            ));
+        }
+
         /**
          * Allow add-ons to register parser-level carve-php extensions on the
          * plain-text converter.
@@ -448,19 +483,101 @@ class Converter
      */
 
     /**
+     * The hosts that count as this site, so everything else is "external".
+     *
+     * A site can be reachable on more than one host - a staging domain, a
+     * multisite mapping, a CDN - and only the site knows which. The filter is
+     * the answer to that; the default is the one host WordPress is sure of.
+     *
+     * @return array<int, string>
+     */
+    private static function internalHosts(): array
+    {
+        $hosts = [];
+        if (function_exists('home_url') && function_exists('wp_parse_url')) {
+            $host = wp_parse_url((string)home_url(), PHP_URL_HOST);
+            if (is_string($host) && $host !== '') {
+                $hosts[] = $host;
+            }
+        }
+
+        /** @var array<int, string> $filtered */
+        $filtered = (array)apply_filters('wpcarve_internal_hosts', $hosts);
+
+        return array_values(array_filter(array_map('strval', $filtered), static fn (string $h): bool => $h !== ''));
+    }
+
+    /**
+     * A `{name}` URL template for an author or tag archive.
+     *
+     * Built from `home_url()` rather than `get_author_posts_url()` because the
+     * extension needs a TEMPLATE and those functions need a resolved term - and
+     * because a mention may name someone who is not a user here. Sites that
+     * have moved their author base, or that route mentions somewhere else
+     * entirely, replace the whole template through the filter.
+     */
+    private static function archiveTemplate(string $filter, string $base): string
+    {
+        $template = '/' . $base . '/{name}/';
+        if (function_exists('home_url')) {
+            $template = (string)home_url('/' . $base . '/{name}/');
+        }
+
+        return (string)apply_filters($filter, $template, $base);
+    }
+
+    /**
+     * Resolve `[[Page Title]]` against real content.
+     *
+     * An unresolved link deliberately becomes `#` rather than disappearing or
+     * guessing a URL: the anchor stays in the document, keeps its `wikilink`
+     * class and its `data-wikilink` title, and a theme can style
+     * `a.wikilink[href="#"]` as a broken link the way a wiki does. Silently
+     * dropping it would hide the fact that a page is missing, which is the one
+     * thing this construct is for.
+     */
+    private static function wikilinkUrl(string $page): string
+    {
+        /** @var string|null $resolved */
+        $resolved = apply_filters('wpcarve_wikilink_url', null, $page);
+        if (is_string($resolved) && $resolved !== '') {
+            return $resolved;
+        }
+
+        if (!function_exists('get_page_by_path') || !function_exists('sanitize_title')) {
+            return '#';
+        }
+
+        $post = get_page_by_path(sanitize_title($page), OBJECT, ['post', 'page']);
+        if ($post === null || !function_exists('get_permalink')) {
+            return '#';
+        }
+
+        return (string)get_permalink($post);
+    }
+
+    /**
      * @param \MarkupCarve\Carve\CarveConverter $converter
      * @param bool $forEditor
-@param array<int, mixed>|null $bibliography
+     * @param array<int, mixed>|null $bibliography
      * @param string $citationMode
+     * @param bool $forFeed
      */
     private function addPostExtensions(
         CarveConverter $converter,
         bool $forEditor = false,
         ?array $bibliography = null,
         string $citationMode = 'numbered',
+        bool $forFeed = false,
     ): void {
         $s = $this->settings;
 
+        // carve-php ships more extensions than this method registers, and every
+        // one of them is reachable through the `wpcarve_converter` action
+        // without patching the plugin. docs/extensions.md accounts for each
+        // absence - an unexplained one reads as an oversight rather than a
+        // decision, and the question gets re-asked every release.
+        //
         // Semantic inline spans round-trip; always on.
         $converter->addExtension(new SemanticSpanExtension());
         $converter->addExtension(new CitationsExtension(
@@ -496,7 +613,9 @@ class Converter
             $converter->addExtension(new HeadingLevelShiftExtension(shift: $shift));
         }
 
-        if (!empty($s['toc_enabled']) && !$forEditor) {
+        // Not in a feed: a table of contents is a list of `#anchor` links into
+        // a page the reader is not on, so every entry is dead there.
+        if (!empty($s['toc_enabled']) && !$forEditor && !$forFeed) {
             $position = (string)($s['toc_position'] ?? 'top');
             $converter->addExtension(new TableOfContentsExtension(
                 minLevel: (int)($s['toc_min_level'] ?? 2),
@@ -510,8 +629,43 @@ class Converter
             ));
         }
 
-        if (!empty($s['permalinks_enabled']) && !$forEditor) {
+        // Not in a feed either, and for a sharper reason: `showOnHover` marks
+        // the anchor for CSS that hides it until hover, and a feed carries no
+        // CSS - so every heading arrives with a bare visible pilcrow.
+        if (!empty($s['permalinks_enabled']) && !$forEditor && !$forFeed) {
             $converter->addExtension(new HeadingPermalinksExtension(showOnHover: true));
+        }
+
+        // Numbering is generated markup, not content, so it stays out of the
+        // editor - serializing it back would freeze a site setting into the
+        // post source, the same reason permalinks are gated above.
+        //
+        // It DOES go in a feed, unlike the two above: a section number is
+        // static text that reads correctly with no CSS, no JavaScript and no
+        // page to anchor into.
+        if (!empty($s['heading_numbers']) && !$forEditor) {
+            $converter->addExtension(new HeadingNumbersExtension());
+        }
+
+        if (!empty($s['external_links'])) {
+            $converter->addExtension(new ExternalLinksExtension(
+                internalHosts: self::internalHosts(),
+                target: !empty($s['external_links_new_tab']) ? '_blank' : '',
+                nofollow: !empty($s['external_links_nofollow']),
+            ));
+        }
+
+        if (!empty($s['mentions_enabled'])) {
+            $converter->addExtension(new MentionsExtension(
+                mentionUrl: self::archiveTemplate('wpcarve_mention_url', 'author'),
+                tagUrl: self::archiveTemplate('wpcarve_tag_url', 'tag'),
+            ));
+        }
+
+        if (!empty($s['wikilinks_enabled'])) {
+            $converter->addExtension(new WikilinksExtension(
+                urlGenerator: static fn (string $page): string => self::wikilinkUrl($page),
+            ));
         }
 
         if (!empty($s['smart_quotes'])) {

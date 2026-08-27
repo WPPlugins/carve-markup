@@ -126,8 +126,24 @@ final class AstPatch
             }
             $out[$key] = self::clean($child, $stripMetadata && $key !== 'keyValues');
         }
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
 
-        if (!array_is_list($out)) {
+        if (!$arrayIsListFunction($out)) {
             ksort($out, SORT_STRING);
         }
 
@@ -149,8 +165,24 @@ final class AstPatch
             }
             $out[$key] = self::clean($child, $stripMetadata && $key !== 'keyValues');
         }
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
 
-        if (!array_is_list($out)) {
+        if (!$arrayIsListFunction($out)) {
             ksort($out, SORT_STRING);
         }
 
@@ -176,7 +208,23 @@ final class AstPatch
         if (self::equal($before, $after, $stripMetadata)) {
             return;
         }
-        if (is_array($before) && array_is_list($before) && is_array($after) && array_is_list($after)) {
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
+        if (is_array($before) && $arrayIsListFunction($before) && is_array($after) && array_is_list($after)) {
             if (count($before) !== count($after)) {
                 $operations[] = ['op' => 'replace', 'path' => $path, 'value' => self::clean($after, $stripMetadata)];
 
@@ -188,8 +236,24 @@ final class AstPatch
 
             return;
         }
-        if (is_array($before) && !array_is_list($before) && is_array($after) && !array_is_list($after)) {
-            foreach (array_unique([...array_keys($before), ...array_keys($after)]) as $key) {
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
+        if (is_array($before) && !$arrayIsListFunction($before) && is_array($after) && !array_is_list($after)) {
+            foreach (array_unique(array_merge(array_keys($before), array_keys($after))) as $key) {
                 if ($stripMetadata && ($key === 'pos' || $key === 'srcByteLength')) {
                     continue;
                 }
@@ -226,7 +290,23 @@ final class AstPatch
             throw new InvalidArgumentException('Patch path cannot be empty here.');
         }
         if ($parts !== []) {
-            $actual = array_is_list($root) ? self::index($key, count($root), false) : $key;
+            $arrayIsListFunction = function (array $array): bool {
+                if (function_exists('array_is_list')) {
+                    return array_is_list($array);
+                }
+                if ($array === []) {
+                    return true;
+                }
+                $current_key = 0;
+                foreach ($array as $key => $noop) {
+                    if ($key !== $current_key) {
+                        return false;
+                    }
+                    ++$current_key;
+                }
+                return true;
+            };
+            $actual = $arrayIsListFunction($root) ? self::index($key, count($root), false) : $key;
             if (!array_key_exists($actual, $root) || !is_array($root[$actual])) {
                 throw new InvalidArgumentException('Patch path component does not exist: ' . $key);
             }
@@ -240,7 +320,23 @@ final class AstPatch
 
             return $root;
         }
-        if (array_is_list($root) && !$forceObject) {
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
+        if ($arrayIsListFunction($root) && !$forceObject) {
             $index = self::index($key, count($root), $operation['op'] === 'add');
             if ($operation['op'] === 'add') {
                 array_splice($root, $index, 0, [self::clean($operation['value'], $stripMetadata)]);

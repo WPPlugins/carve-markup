@@ -199,13 +199,18 @@ class CitationsExtension implements ExtensionInterface, ParsedDocumentExtensionI
 
     public function beforeRender(Document $document, BeforeRenderContext $context): Document
     {
-        $renderDocument = clone $document;
         $this->numbers = [];
         $this->order = [];
         $this->uses = [];
         $this->citeIds = [];
         $this->refIds = [];
         $this->idsReserved = false;
+
+        if (!$this->hasCitationGroup($document)) {
+            return $document;
+        }
+
+        $renderDocument = clone $document;
 
         $this->walkCitationGroups($renderDocument, function (CitationGroup $group): void {
             $items = $group->getItems();
@@ -249,6 +254,23 @@ class CitationsExtension implements ExtensionInterface, ParsedDocumentExtensionI
         }
 
         return $renderDocument;
+    }
+
+    protected function hasCitationGroup(Node $node): bool
+    {
+        if ($node instanceof CitationGroup) {
+            return true;
+        }
+        if ($node instanceof CitationDefinition) {
+            return false;
+        }
+        foreach ($node->getChildren() as $child) {
+            if ($this->hasCitationGroup($child)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -429,6 +451,7 @@ class CitationsExtension implements ExtensionInterface, ParsedDocumentExtensionI
         }
 
         $item = [
+            'type' => 'citation',
             'key' => $matches[3],
             'suppressAuthor' => $matches[2] === '-',
         ];
@@ -739,7 +762,7 @@ class CitationsExtension implements ExtensionInterface, ParsedDocumentExtensionI
             }
         }
 
-        return array_values($lines);
+        return $lines;
     }
 
     /**

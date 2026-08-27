@@ -75,8 +75,9 @@ use MarkupCarve\Carve\Util\StringUtil;
  * Produces colored, styled text suitable for display in terminals
  * that support ANSI escape codes.
  */
-class AnsiRenderer implements RendererInterface
+class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterface
 {
+    use RenderLossCollectorTrait;
     use AbbreviationBudgetTrait;
     use DerivedLabelTrait;
 
@@ -705,7 +706,7 @@ class AnsiRenderer implements RendererInterface
                 $node instanceof FootnoteRef => $this->renderFootnoteRef($node),
                 $node instanceof HeadingRef => $this->renderHeadingRef($node),
                 $node instanceof CaptionNumber => $node->getNumber() === null ? '#' : (string)$node->getNumber(),
-                $node instanceof RawInline => '', // Skip raw inline
+                $node instanceof RawInline => $this->dropRawInline($node),
                 // §27: always emitted (unlike raw passthrough above). It is
                 // prose, not code, so it carries no code styling.
                 $node instanceof LiteralInline => $this->stripControls($node->getContent()),
@@ -756,21 +757,26 @@ class AnsiRenderer implements RendererInterface
         return $output;
     }
 
+    /**
+     * NO BLOCKQUOTE PREFIXING HERE, and no special case for a lone image.
+     *
+     * This method used to do both: it drew the quote bar, and it STRIPPED that
+     * bar again from a paragraph whose only content was one image. Neither
+     * belongs here. The strip was removed first, as a one-engine defect
+     * (markup-carve/carve-php#1691), because a promoted image is an Image child
+     * of the quote that never reaches this method at all, so the special case
+     * only ever fired on the spelling that should keep the bar.
+     *
+     * The drawing went with markup-carve/carve#1689: the bar reports
+     * CONTAINMENT, not node kind, so renderBlockQuote() carries it for
+     * everything the quote contains and a paragraph is not a special case.
+     * Asking each block's own method to opt in is what left a heading, a code
+     * block, a table and a promoted image with no bar at all, and what put a
+     * quoted list's bar to the RIGHT of its bullet.
+     */
     protected function renderParagraph(Paragraph $node): string
     {
-        $content = $this->renderChildren($node);
-        // A paragraph whose only content is a single image renders as a bare
-        // block-level image, so - like a heading or code block - it does NOT
-        // take the blockquote `│` prefix (matching carve-js / carve-rs).
-        $children = $node->getChildren();
-        $isBlockImage = count($children) === 1 && $children[0] instanceof Image;
-        $prefix = $isBlockImage ? '' : $this->getBlockQuotePrefix();
-
-        if ($prefix !== '') {
-            $content = $this->prefixLines($content, $prefix);
-        }
-
-        return $content . "\n\n";
+        return $this->renderChildren($node) . "\n\n";
     }
 
     /**
@@ -828,22 +834,6 @@ class AnsiRenderer implements RendererInterface
             $lang = $this->stripControls($lang);
         }
 
-        // Drop the content's TERMINATOR only. A bare `rtrim` also takes the
-        // trailing space on the block's last line and every blank line at its
-        // end - both of which are VERBATIM CONTENT that this engine's HTML,
-        // plain-text, Markdown and canonical targets all keep, and that the
-        // corpus HTML pins (`<pre><code>abc \n</code></pre>`). Only the ANSI
-        // target dropped them, so the same code block rendered two ways out of
-        // one engine (corpus 268-trailing-whitespace-on-a-content-line-is-
-        // dropped-9).
-        // The condition is on the CONTENT, not on the split. `explode` always
-        // returns at least one element, so testing whether the last one is
-        // empty cannot tell an emptied code block - content `''`, which splits
-        // to one empty line and must RENDER as one empty line, the way carve-js
-        // and carve-rs render it - from a block whose terminator left a
-        // trailing empty element. Only the second has a terminator to drop
-        // (corpus 276-a-fence-opened-on-a-list-marker-line-body-below-the-
-        // content-column and three siblings).
         $lines = explode("\n", $content);
         if (str_ends_with($content, "\n")) {
             array_pop($lines);
@@ -890,31 +880,41 @@ class AnsiRenderer implements RendererInterface
 
     protected function renderBlockQuote(BlockQuote $node): string
     {
+        // The bar reports CONTAINMENT, not node kind (markup-carve/carve#1689):
+        // everything the quote contains carries it, so the ANSI reader is never
+        // told a block was unquoted where the HTML says it was. Prefixing here,
+        // once, rather than in each child's own method is what makes that true
+        // for every block kind - including the ones no method ever opted in for.
         $this->blockQuoteDepth++;
         $content = $this->renderChildren($node);
         $this->blockQuoteDepth--;
 
-        return $content;
+        return $this->prefixLines($content, $this->getBlockQuoteBar());
     }
 
-    protected function getBlockQuotePrefix(): string
+    protected function getBlockQuoteBar(): string
     {
-        if ($this->blockQuoteDepth === 0) {
-            return '';
-        }
-
         $bar = $this->useUnicode ? '│' : '|';
-        $prefix = str_repeat($this->style($bar, self::FG_CYAN . self::DIM) . ' ', $this->blockQuoteDepth);
 
-        return $prefix;
+        return $this->style($bar, self::FG_CYAN . self::DIM) . ' ';
     }
 
+    /**
+     * Prefix every NON-EMPTY line. A quote's rendered body carries the block
+     * separator ("\n\n") between its children and after the last one, and
+     * those blank lines stay bare - a bar on a blank line would draw a gutter
+     * through the space BETWEEN blocks and past the end of the quote. Skipping
+     * them reproduces exactly what prefixing inside renderParagraph() got by
+     * running before the separator was appended, and it composes for nesting:
+     * an inner quote has already prefixed its own lines, so the outer pass adds
+     * a second bar to the same lines and leaves the same blanks alone.
+     */
     protected function prefixLines(string $content, string $prefix): string
     {
         $lines = explode("\n", $content);
         $prefixed = [];
         foreach ($lines as $line) {
-            $prefixed[] = $prefix . $line;
+            $prefixed[] = $line === '' ? $line : $prefix . $line;
         }
 
         return implode("\n", $prefixed);
@@ -1242,23 +1242,6 @@ class AnsiRenderer implements RendererInterface
             && !$node->isAutolink()
             && !str_starts_with($url, '#');
         if ($showTarget) {
-            // PART 9 §25 binds every target that emits a resolvable URL, and this
-            // parenthetical IS the destination: a terminal autolinks it and hands
-            // the scheme to the OS handler on click, which is the same "deferred
-            // by one step" the clause describes for Markdown. It printed
-            // `javascript:` and the OS protocol-handler class verbatim, in all
-            // three engines, where Markdown already blanked them (carve-php#867).
-            //
-            // Blanked rather than omitted: §25 says to emit an EMPTY value, and
-            // the empty parenthetical distinguishes "withheld" from "the author
-            // wrote none". `$showTarget` is decided from the AUTHORED destination
-            // above, so a blanked one cannot change whether the parenthetical
-            // appears - only what is in it.
-            //
-            // The HTML renderer's one implementation, not a copy: a local list of
-            // four schemes in a writer is what let the OS-handler class through in
-            // carve#385, and the Markdown writer's own sanitizer delegates here
-            // for exactly that reason.
             $shown = HtmlRenderer::blankDangerousScheme($this->stripControls($url));
             $styled .= $this->style(' (' . $shown . ')', self::DIM);
         }
@@ -1359,6 +1342,13 @@ class AnsiRenderer implements RendererInterface
         $content = $this->stripControls($node->getContent());
 
         return $this->style('[raw:' . $format . '] ' . $content, self::DIM) . "\n\n";
+    }
+
+    protected function dropRawInline(RawInline $node): string
+    {
+        $this->recordRawFormatDropped($node, $node->getFormat(), 'inline');
+
+        return '';
     }
 
     /**

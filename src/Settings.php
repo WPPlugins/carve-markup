@@ -42,6 +42,12 @@ class Settings
             'toc_max_level' => 4,
             'toc_list_type' => 'ul',
             'permalinks_enabled' => false,
+            'heading_numbers' => false,
+            'external_links' => false,
+            'external_links_new_tab' => false,
+            'external_links_nofollow' => false,
+            'mentions_enabled' => false,
+            'wikilinks_enabled' => false,
             'smart_quotes' => false,
             'smart_quotes_locale' => 'en',
             'torchlight_enabled' => false,
@@ -58,6 +64,11 @@ class Settings
             'paste_ingest' => true,
             'frontmatter_meta' => true,
             'render_cache' => true,
+            // Public attribution/source footer. Source publication is a
+            // separate, explicit opt-in from crediting Carve.
+            'attribution_enabled' => false,
+            'attribution_plugin_link' => true,
+            'source_access' => 'none',
         ];
 
         // Diagram renderer toggles (default off), derived from the registry so
@@ -117,6 +128,9 @@ class Settings
         'comment_profile',
         'comment_soft_break',
         'diagram_export',
+        'attribution_enabled',
+        'attribution_plugin_link',
+        'source_access',
     ];
 
     /**

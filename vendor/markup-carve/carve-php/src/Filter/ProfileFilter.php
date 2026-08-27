@@ -128,6 +128,16 @@ class ProfileFilter
                 continue;
             }
 
+            // Citation items are typed nodes in a homogeneous group array. A
+            // text node cannot replace one item without invalidating the AST,
+            // so a type-wide denial is applied to the group at its ordinary
+            // inline slot while each denied item gets its own violation.
+            if ($child instanceof CitationGroup && !$profile->isInlineAllowed('citation')) {
+                $this->handleCitationViolation($child, $parent, $profile);
+
+                continue;
+            }
+
             // Check if this node type is allowed
             if (!$profile->isNodeAllowed($child)) {
                 $this->handleViolation($child, $parent, $profile, 'element_not_allowed');
@@ -147,7 +157,51 @@ class ProfileFilter
 
             // Recursively filter children
             $this->filterChildren($child, $profile, $depth + 1);
+            if ($child instanceof CitationGroup) {
+                $this->filterCitationItems($child, $profile, $depth + 1);
+            }
         }
+    }
+
+    protected function handleCitationViolation(CitationGroup $group, Node $parent, Profile $profile): void
+    {
+        foreach ($group->getItems() as $_item) {
+            $this->violations[] = new ProfileViolation(
+                'citation',
+                'element_not_allowed',
+                $profile->getReasonDisallowed('citation'),
+            );
+        }
+        if ($profile->getDisallowedAction() === Profile::ACTION_ERROR && $group->getItems() !== []) {
+            throw new ProfileViolationException($this->violations);
+        }
+        if ($profile->getDisallowedAction() === Profile::ACTION_STRIP) {
+            $this->stripNode($group, $parent);
+
+            return;
+        }
+        $this->convertToText($group, $parent);
+    }
+
+    protected function filterCitationItems(CitationGroup $group, Profile $profile, int $depth): void
+    {
+        $items = $group->getItems();
+        foreach ($items as &$item) {
+            foreach (['prefix', 'locator', 'suffix'] as $field) {
+                if (!isset($item[$field])) {
+                    continue;
+                }
+                $holder = new Paragraph();
+                $holder->setChildren($item[$field]);
+                $this->filterChildren($holder, $profile, $depth);
+                $item[$field] = array_values(array_filter(
+                    $holder->getChildren(),
+                    static fn (Node $child): bool => $child instanceof InlineNode,
+                ));
+            }
+        }
+        unset($item);
+        $group->setItems($items);
     }
 
     protected function filterLink(Link $node, Node $parent, Profile $profile): void
@@ -279,26 +333,6 @@ class ProfileFilter
      */
     protected function rendersNothing(Node $node): bool
     {
-        // Deliberately not a list of "probably empty" node types: a
-        // ThematicBreak already extracts to `---` and never reaches here, so
-        // adding it would be a branch that cannot fire.
-        //
-        // A comment produces no output by definition. Frontmatter is document
-        // METADATA - it is published on the serialized root rather than in the
-        // document's flow (PART 12 section 2) and renders nowhere - so degrading
-        // it to text has nothing to substitute. Without this it took the
-        // missing-extractor path and injected a literal `[frontmatter]`
-        // paragraph into the output, which is the marker's way of saying an arm
-        // is missing rather than a claim about the content.
-        // A definition line is the same case again, and profiles.md names the
-        // two together: "`link_reference_definition` is the `abbreviation_def`
-        // case exactly: the definition line renders nothing in HTML, so denying
-        // it would not stop anything reaching the page - the `link` or `image`
-        // it feeds is the node a profile denies." Without them, denying a link
-        // reference definition under the default action injected a literal
-        // `[link_reference_definition]` paragraph, the same marker frontmatter
-        // used to produce (carve-php#855). The `link` and the `abbr` they feed
-        // are separate nodes a profile denies separately, and still render.
         return $node instanceof Comment
             || $node instanceof Frontmatter
             || $node instanceof Footnote

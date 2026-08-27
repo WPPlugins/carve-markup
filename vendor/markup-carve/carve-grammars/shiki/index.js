@@ -10,13 +10,13 @@
  * VitePress usage:
  *
  *   // .vitepress/config.ts
- *   import { carveMarkdown } from 'carve-grammars/shiki'
+ *   import { carveMarkdown } from '@markup-carve/carve-grammars/shiki'
  *   export default defineConfig({
  *     markdown: { ...carveMarkdown() },
  *   })
  *
  *   // .vitepress/theme/index.ts
- *   import 'carve-grammars/shiki/carve.css'
+ *   import '@markup-carve/carve-grammars/shiki/carve.css'
  */
 import { createRequire } from 'node:module'
 import githubLight from '@shikijs/themes/github-light'
@@ -24,7 +24,16 @@ import githubDark from '@shikijs/themes/github-dark'
 
 const require = createRequire(import.meta.url)
 
-/** The Carve TextMate grammar, ready for Shiki's `languages` array. */
+/**
+ * The Carve TextMate grammar, ready for Shiki's `languages` array.
+ *
+ * The alias list carries the shared fence words every surface of this package
+ * answers - `carve` and the canonical extension `crv` (tests/lib/aliases.js) -
+ * plus `Carve`. That capitalized spelling is meaningful HERE and nowhere else:
+ * Shiki matches a language name by exact string, so the casing variant is a
+ * distinct, reachable alias, while Prism and highlight.js both lowercase
+ * before they look anything up.
+ */
 export const carveGrammar = {
     ...require('../textmate/carve.tmLanguage.json'),
     name: 'carve',
@@ -134,7 +143,7 @@ const FontStyle = { Italic: 1, Bold: 2, Underline: 4, Strikethrough: 8 }
 
 /**
  * Shiki code transformer that tags tokens the HTML emitter cannot style
- * directly. Pair with `carve-grammars/shiki/carve.css`, which styles the
+ * directly. Pair with `@markup-carve/carve-grammars/shiki/carve.css`, which styles the
  * emitted `data-carve-*` attributes.
  */
 export const carveStylingTransformer = {

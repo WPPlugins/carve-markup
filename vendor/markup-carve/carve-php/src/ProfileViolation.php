@@ -10,9 +10,18 @@ namespace MarkupCarve\Carve;
 class ProfileViolation
 {
     public function __construct(
-        public readonly string $nodeType,
-        public readonly string $reason,
-        public readonly ?string $reasonDescription = null,
+        /**
+         * @readonly
+         */
+        public string $nodeType,
+        /**
+         * @readonly
+         */
+        public string $reason,
+        /**
+         * @readonly
+         */
+        public ?string $reasonDescription = null,
     ) {
     }
 

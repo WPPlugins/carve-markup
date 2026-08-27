@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Renderer;
 
+use ArrayObject;
 use MarkupCarve\Carve\CarveConverter;
 use MarkupCarve\Carve\Exception\RenderDepthExceededException;
+use MarkupCarve\Carve\Exception\SourceUnspellableException;
 use MarkupCarve\Carve\Extension\Frontmatter;
 use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
 use MarkupCarve\Carve\Node\Block\BlockQuote;
@@ -78,6 +80,11 @@ use Throwable;
 
 /**
  * Renders AST back to canonical Carve source.
+ *
+ * Output re-reads as what it was given, with structural carve-outs. A BLOCK
+ * WHOSE WHOLE CONTENT IS ONE COMMENT may read back as a block opener of that
+ * node's kind (PART 11 section 1c). It is THE ONLY ONE THE IMPORTER CAN BUILD;
+ * the other carve-outs require a hand-built or ingested tree.
  */
 class CarveRenderer implements RendererInterface
 {
@@ -85,6 +92,45 @@ class CarveRenderer implements RendererInterface
      * @var list<string>
      */
     private const ADMONITION_TYPES = ['note', 'tip', 'warning', 'danger', 'info', 'success', 'example', 'quote'];
+
+    /**
+     * Canonical definition marker.
+     *
+     * @var string
+     */
+    protected const DEFINITION_BODY_MARKER = ': ';
+
+    /**
+     * The body written for a footnote definition or a definition description
+     * whose body holds no blocks (PART 11 §7b, markup-carve/carve#1827).
+     *
+     * A block-attribute line: the block it would attach to does not exist, so
+     * the parse consumes the line and leaves the body empty. It has to be a
+     * VALID attribute block, which is why it is not `{}` or `{ }` - those need
+     * at least one attribute to be one and stay literal text. `{empty}` is a
+     * boolean attribute, collected on the line and discarded with the rest of
+     * the pending attributes, so it reaches nothing.
+     *
+     * The name is discarded by the parse, so it is chosen to be readable rather
+     * than to carry anything.
+     *
+     * @var string
+     */
+    protected const EMPTY_BODY_SENTINEL = '{empty}';
+
+    /**
+     * Continuation indent matching the canonical marker width.
+     *
+     * @var string
+     */
+    protected const DEFINITION_BODY_INDENT = '  ';
+
+    /**
+     * The column a raised `::` line sits at - ONE past the body's minimum.
+     *
+     * @var string
+     */
+    protected const ENTRY_RAISE_INDENT = ' ';
 
     /**
      * @var string
@@ -120,53 +166,286 @@ class CarveRenderer implements RendererInterface
 
     protected int $colonFenceDepth = 0;
 
+    /**
+     * Whether the block about to be written sits DIRECTLY in a body that gives
+     * a definition entry its own authored base: a footnote body or a definition
+     * description (PART 9 §24 C3, markup-carve/carve#1763). A definition list is
+     * the one block whose payload needs one - see atARaisedBase().
+     *
+     * A blockquote and a colon fence are not among them: they carry a marker or
+     * a fence rather than a column, so there is no base to raise. A list item is
+     * a container the reader's rule now reaches (carve#1791), but its two
+     * spellings carry the same offset from the `::`, so the raise would buy
+     * nothing there and the gate below answers no for it on its own.
+     */
+    protected bool $atAnAuthoredBodyColumn = false;
+
+    /**
+     * The parser the writer asks its column question of - see atARaisedBase().
+     */
+    protected ?BlockParser $rebaseProbe = null;
+
     protected string $escapeMode = self::ESCAPE_MODE_CONSERVATIVE;
+
+    /**
+     * The units written in the conservative form, keyed by `spl_object_id`,
+     * when the writer is deciding unit by unit rather than document by
+     * document.
+     *
+     * Null means the whole pass follows $escapeMode, which is what the two
+     * exploratory renders in render() do. Non-null is PART 11 section 2b's
+     * pass: a unit in the set is escaped in full, every other unit is emitted
+     * by section 2's own test, and for a character nothing needs that means
+     * bare.
+     *
+     * @var array<int, true>|null
+     */
+    protected ?array $escalatedUnits = null;
+
+    /**
+     * Where the writer records the unit a character it is escaping belongs to.
+     *
+     * Non-null only for narrowEscalation()'s control render, which uses it to
+     * learn which units the escape arms actually ask about - see the comment
+     * there. Null everywhere else, so no other render pays for the bookkeeping.
+     *
+     * @var array<int, true>|null
+     */
+    protected ?array $askedUnits = null;
+
+    /**
+     * The source canonicalTree() last parsed, and the tree it gave.
+     *
+     * @var string|null
+     */
+    protected ?string $treeCacheSource = null;
+
+    /**
+     * @var array{tree: mixed}|null
+     */
+    protected ?array $treeCache = null;
+
+    /**
+     * How many more narrowing renders the current document may pay for.
+     *
+     * THE SEARCH IS BOUNDED, because its cost is proportional to how many units
+     * FAIL. A group that holds no failing unit is relaxed in one render, so a
+     * document with a handful of them costs about log(n) renders - but one where
+     * nearly every unit fails drives the recursion to its leaves and pays a
+     * render and a parse per unit, which is quadratic in the document.
+     *
+     * Such a document gains almost nothing from narrowing: it IS the
+     * conservative form, arrived at because every block needed it. So the search
+     * stops when the budget runs out and returns the state it has reached, which
+     * is verified like every other - the escalation is wider than §2b's minimum
+     * there, never narrower, and no document's output can be wrong for it.
+     *
+     * MEASURED over the 1341 pinned corpus documents: 50 reach the search at
+     * all, and once the control render has narrowed the candidates to the units
+     * the writer asks about, the widest holds five and none holds more.
+     */
+    protected int $narrowingBudget = 0;
+
+    /**
+     * The node whose render arm is currently writing, and therefore the unit
+     * the next escaped character belongs to.
+     *
+     * Set by renderBlock() and renderInline(), so a run of prose is charged to
+     * its text node and the strings a block writes itself are charged to the
+     * block.
+     */
+    protected ?Node $escapeUnit = null;
+
+    /**
+     * The units the logged render asked about, and the end of the log.
+     *
+     * @return array<int, true>
+     */
+    protected function takeAskedUnits(): array
+    {
+        $asked = $this->askedUnits ?? [];
+        $this->askedUnits = null;
+
+        return $asked;
+    }
+
+    /**
+     * The characters the occurrence search never offers back.
+     *
+     * Section 5's UNCONDITIONAL set is written in the minimal form too, so
+     * relaxing one is not a narrower escaping of the same tree but a different
+     * document. `^`, `!` and `$` join them for a different reason: the callback
+     * in escapeText() already applies section 2's own test to each of them,
+     * position by position, so there is nothing left for a search to decide -
+     * and leaving every guarded character out is what keeps this engine and
+     * carve-js offering the SAME sites in the same order.
+     *
+     * @var string
+     */
+    protected const NOT_OFFERED_PER_OCCURRENCE = '\\`"\'^!$';
+
+    /**
+     * Which units the occurrence search numbers, keyed by `spl_object_id`, so
+     * a key survives a re-render.
+     *
+     * Non-null only during that search. Everywhere else the whole unit follows
+     * escapeModeHere(), which is section 2b's per-unit knob.
+     *
+     * @var array<int, int>|null
+     */
+    protected ?array $unitNumbers = null;
+
+    /**
+     * The occurrences handed back their bare form by the search (PART 11
+     * section 2).
+     *
+     * @var array<string, true>|null
+     */
+    protected ?array $relaxedOccurrences = null;
+
+    /**
+     * Where a pass records the occurrences it visited, in emission order.
+     *
+     * AN ArrayObject AND NOT AN ARRAY, because the collector is not the reader:
+     * the log is filled from occurrenceIsRelaxed() several frames inside a
+     * render, and static analysis reading narrowOccurrences() on its own sees
+     * only the empty array it was opened with - which makes the "did this pass
+     * visit anything?" test look like a constant. A handle keeps the question
+     * honest at the one place it is asked.
+     *
+     * @var \ArrayObject<int, string>|null
+     */
+    protected ?ArrayObject $occurrenceLog = null;
+
+    /**
+     * The decision the last candidate site took, so a RUN can inherit it.
+     */
+    protected bool $lastOccurrenceRelaxed = false;
+
+    /**
+     * How many escaped runs each unit has written in this pass, keyed by
+     * `spl_object_id`.
+     *
+     * THE OFFSET ALONE IS NOT A KEY. A unit is the node whose arm wrote the
+     * character, and a BLOCK's arm can write several runs - a table row's
+     * cells, a fence title beside its info string - each with its own offsets
+     * starting at zero. Two of them collide at offset 0 and the search would
+     * then relax both sites or neither, which is the per-unit knob this whole
+     * change removes, one level down.
+     *
+     * The count is stable across the search for the same reason the offsets
+     * are: relaxing an occurrence changes which characters are emitted and
+     * never which arms run, so a unit writes the same runs in the same order on
+     * every render.
+     *
+     * @var array<int, int>|null
+     */
+    protected ?array $escapeCallIndexes = null;
+
+    /**
+     * The index of the run now being escaped, within its unit.
+     */
+    protected function nextEscapeCallIndex(): int
+    {
+        if ($this->escapeCallIndexes === null || $this->escapeUnit === null) {
+            return 0;
+        }
+        $id = spl_object_id($this->escapeUnit);
+        $index = $this->escapeCallIndexes[$id] ?? 0;
+        $this->escapeCallIndexes[$id] = $index + 1;
+
+        return $index;
+    }
+
+    /**
+     * How many more occurrence renders the current document may pay for.
+     */
+    protected int $occurrenceBudget = 0;
+
+    /**
+     * The occurrences the pass just rendered visited, in emission order.
+     *
+     * Read through a method rather than in place, so the list is typed by the
+     * PROPERTY - which is what the collector fills - instead of by the empty
+     * handle the caller opened two statements earlier.
+     *
+     * @return array<int, string>
+     */
+    protected function loggedOccurrences(): array
+    {
+        return $this->occurrenceLog === null ? [] : array_values($this->occurrenceLog->getArrayCopy());
+    }
+
+    /**
+     * Whether the search has handed the candidate at `$offset` back its bare
+     * form.
+     *
+     * THE KEY IS THE POSITION, NOT AN ORDINAL, and that is what makes it
+     * survive a re-render: relaxing an occurrence changes the emitted BYTES and
+     * never the node's own text, so a site keeps the offset it had. An ordinal
+     * would have to be counted at every site whether it was offered or not, and
+     * two engines whose escape classes differ by one character would then
+     * number every later site differently.
+     *
+     * THE OCCURRENCE IS THE RUN, WHICH IS SECTION 2's OWN UNIT. "THE UNIT IS
+     * THE OPENER, NOT THE CHARACTER" - where a construct opens on a run of
+     * characters the whole run is escaped, so `\\#\\# H` and never `\\## H`. A
+     * search that offered the two hashes separately relaxes the second one,
+     * because with the first still escaped no heading forms either way, and
+     * emits precisely the half-escaped run section 2 calls "a shape that
+     * happens to work rather than one that says what it means". So a candidate
+     * repeating the character before it inherits that character's decision
+     * instead of taking one, and the run is escaped or bare as a whole.
+     */
+    protected function occurrenceIsRelaxed(int $call, int $offset, bool $continuesRun): bool
+    {
+        if ($this->unitNumbers === null || $this->escapeUnit === null) {
+            return false;
+        }
+        if ($continuesRun) {
+            return $this->lastOccurrenceRelaxed;
+        }
+        $unit = $this->unitNumbers[spl_object_id($this->escapeUnit)] ?? null;
+        if ($unit === null) {
+            return false;
+        }
+        $key = $unit . ':' . $call . ':' . $offset;
+        $this->occurrenceLog?->append($key);
+        $this->lastOccurrenceRelaxed = isset($this->relaxedOccurrences[$key]);
+
+        return $this->lastOccurrenceRelaxed;
+    }
+
+    protected function escapeModeHere(): string
+    {
+        if ($this->askedUnits !== null && $this->escapeUnit !== null) {
+            $this->askedUnits[spl_object_id($this->escapeUnit)] = true;
+        }
+        if ($this->escalatedUnits === null) {
+            return $this->escapeMode;
+        }
+        if ($this->escapeUnit !== null && isset($this->escalatedUnits[spl_object_id($this->escapeUnit)])) {
+            return self::ESCAPE_MODE_CONSERVATIVE;
+        }
+
+        return self::ESCAPE_MODE_MINIMAL;
+    }
 
     /**
      * The four writer-only sentinels, chosen per render from code points the
      * DOCUMENT does not contain.
      *
-     * They used to be the fixed U+E001..U+E004, restored unconditionally, so an
-     * AUTHORED occurrence was indistinguishable from one this renderer inserted:
-     * U+E001 and U+E004 came back as a space, U+E002 as a tab, U+E003 as nothing
-     * at all. Three of those are worse than a deletion, because a space or a tab
-     * is plausible content and the diff reads as whitespace (carve#678). It was
-     * never limited to code blocks - a paragraph holding one was corrupted too.
-     *
-     * Escaping the authored occurrences cannot fix it: any escape needs a
-     * reserved character, and that character has the same collision. Choosing
-     * characters the document does not use cannot collide by construction, and
-     * cannot run out - the BMP private-use area alone has 6400 code points.
-     *
-     * U+E000 is not one of the chosen characters - it is the parser's in-band
-     * marker for a non-breaking space, shared with the HTML, plain, ANSI and
-     * Markdown renderers, so an authored U+E000 is already conflated with a
-     * parsed nbsp before this renderer runs. That is the other half of carve#678.
-     *
-     * Slot 4 CARRIES an authored U+E000 through normalization, which would
-     * otherwise rewrite it to `\ ` - correct outside verbatim content and wrong
-     * inside it, where a backslash is literal (carve-php#829). It is a carrier,
-     * not a replacement for the marker: restoreVerbatim() puts the character
-     * back.
-     *
-     * SLOT 5 IS THE MARKER-COLUMN TAG, and it is in this run rather than beside
-     * it. It used to be the fixed U+E010, on the reasoning that a tag inside the
-     * re-picked run would be rewritten underneath itself - which is true, and is
-     * why it belongs IN the run instead of next to it. Outside it, the tag was
-     * a fixed sentinel with exactly the collision this array exists to remove:
-     * an authored U+E010 opening a list item's continuation line was eaten AND
-     * the paragraph was written back at column 0, out of the item it was in.
-     * That is worse than the four carve#678 found, because it changes the
-     * document's BLOCK STRUCTURE rather than a character
-     * (markup-carve/carve-php#1087).
-     *
-     * A run of six also cannot collide with itself: the picker returns six
-     * DISTINCT consecutive code points, so the tag differs from every carrier by
-     * construction rather than by being parked at a hopefully-unused address.
-     *
-     * @var array{0: string, 1: string, 2: string, 3: string, 4: string, 5: string}
+     * @var array{0: string, 1: string, 2: string, 3: string, 4: string, 5: string, 6: string}
      */
-    protected array $verbatimSentinels = ["\u{E001}", "\u{E002}", "\u{E003}", "\u{E004}", "\u{E005}", "\u{E006}"];
+    protected array $verbatimSentinels = [
+        "\u{E001}",
+        "\u{E002}",
+        "\u{E003}",
+        "\u{E004}",
+        "\u{E005}",
+        "\u{E006}",
+        "\u{E007}",
+    ];
 
     /**
      * Every string in the tree, joined.
@@ -182,14 +461,28 @@ class CarveRenderer implements RendererInterface
     }
 
     /**
-     * @return array{0: string, 1: string, 2: string, 3: string, 4: string, 5: string}
+     * @return array{0: string, 1: string, 2: string, 3: string, 4: string, 5: string, 6: string}
      */
     protected function pickVerbatimSentinels(string $text): array
     {
-        /** @var array{0: string, 1: string, 2: string, 3: string, 4: string, 5: string} $picked */
-        $picked = DocumentSentinels::pick($text, 6, 0xE001);
+        // SEVEN, not six: the last is §11 N1a's list boundary. It is picked
+        // here rather than fixed for the reason the whole scheme exists - a
+        // fixed code point cannot be told apart from an authored one, and this
+        // sentinel expands to THREE BLANK LINES, so an authored occurrence
+        // would be rewritten into a list boundary the author never wrote.
+        /** @var array{0: string, 1: string, 2: string, 3: string, 4: string, 5: string, 6: string} $picked */
+        $picked = DocumentSentinels::pick($text, 7, 0xE001);
 
         return $picked;
+    }
+
+    /**
+     * The tag that says section 11 N1a's boundary - three blank lines - goes
+     * ABOVE the line it opens.
+     */
+    protected function listBoundary(): string
+    {
+        return $this->verbatimSentinels[6];
     }
 
     public function render(Document $document): string
@@ -197,13 +490,385 @@ class CarveRenderer implements RendererInterface
         // Choose the sentinels before anything is rendered, so both escape passes
         // below agree on them.
         $this->verbatimSentinels = $this->pickVerbatimSentinels($this->collectStrings($document));
+        $this->treeCacheSource = null;
+        $this->treeCache = null;
         $minimal = $this->renderWithEscapeMode($document, self::ESCAPE_MODE_MINIMAL);
         $conservative = $this->renderWithEscapeMode($document, self::ESCAPE_MODE_CONSERVATIVE);
         if ($minimal === $conservative) {
             return $minimal;
         }
+        if ($this->escapingIsRedundant($minimal, $conservative)) {
+            return $minimal;
+        }
 
-        return $this->escapingIsRedundant($minimal, $conservative) ? $minimal : $conservative;
+        // The minimal form of the WHOLE document does not hold, which used to
+        // end the decision here with the conservative form of the whole
+        // document. PART 11 section 2b says how far that fallback actually
+        // reaches: the smallest unit whose minimal form fails, and section 2's
+        // own test everywhere else.
+        return $this->narrowEscalation($document, $conservative);
+    }
+
+    /**
+     * The conservative form of the units that need it, and the minimal form of
+     * every other unit (PART 11 section 2b).
+     */
+    protected function narrowEscalation(Document $document, string $conservative): string
+    {
+        $conservativeTree = $this->canonicalTree($conservative);
+        // Null answers "cannot tell", exactly as it does for the minimal form:
+        // with no tree to hold the narrowing against, there is nothing to
+        // narrow toward.
+        if ($conservativeTree === null) {
+            return $conservative;
+        }
+
+        $all = $this->collectEscapeUnits($document);
+        if ($all === []) {
+            return $conservative;
+        }
+
+        $escalated = [];
+        foreach ($all as $unit) {
+            $escalated[spl_object_id($unit)] = true;
+        }
+        $this->escalatedUnits = $escalated;
+
+        try {
+            // THE CONTROL RENDER LOGS WHICH UNITS THE WRITER ACTUALLY ASKS
+            // ABOUT, so the search below can skip the ones it cannot move.
+            // collectEscapeUnits() is a generic walk over every node that COULD
+            // carry an escaped character; the units that DO are whatever the
+            // writer's own escape arms charge a character to, and only those
+            // read $escalatedUnits. A unit the writer never asks about renders
+            // the same bytes in or out of the set, so offering it its minimal
+            // form is a render and a parse spent to learn nothing.
+            //
+            // The gap is not small on nested documents. On the deepest corpus
+            // document - 203 nested colon fences, whose overflow past the
+            // nesting cap is the text the writer must keep from re-opening a
+            // div - the walk yields 209 units and the writer asks about FOUR.
+            // The other 205 were halved over at a render and a parse each, and
+            // that document's own output is 21x its source (a colon fence
+            // widens by one per level, PART 9 section 12), so each of those
+            // cost about what parsing 42 KB costs.
+            //
+            // Logging it rather than predicting it is the same choice
+            // collectEscapeUnits() makes and for the same reason: the set is
+            // whatever the arms visit, so an arm that grows a new escape cannot
+            // fall out of the search. And a unit wrongly left out cannot
+            // produce wrong output - every state the search returns is
+            // re-parsed against $conservativeTree, exactly as before.
+            $this->askedUnits = [];
+            try {
+                $best = $this->renderSelectively($document);
+            } finally {
+                $asked = $this->takeAskedUnits();
+            }
+            if ($best !== $conservative) {
+                return $conservative;
+            }
+            $units = [];
+            foreach ($all as $unit) {
+                if (isset($asked[spl_object_id($unit)])) {
+                    $units[] = $unit;
+                }
+            }
+            // No guard for an EMPTY $units: relaxUnits() returns on an empty
+            // group, and a check here would be one no corpus document can
+            // reach - the control render asks about a unit for every byte the
+            // two forms differ in, and they differ or this is not running.
+            // Eight times the depth of the halving, which is what narrowing four
+            // independent failing units costs.
+            $this->narrowingBudget = 8 * (int)ceil(log(count($units) + 1, 2)) + 8;
+            $this->relaxUnits($document, $units, $conservativeTree, $best);
+            // PART 11 section 2 TAKES THE DECISION PER OPENER OCCURRENCE, and
+            // a unit is still ONE KNOB: a unit that fails is written
+            // conservatively IN FULL, so every candidate character beside the
+            // one that needed it is escaped for nothing. Section 2b bounds how
+            // far the fallback reaches; this is what is left inside the bound
+            // (markup-carve/carve#1533).
+            $this->narrowOccurrences($document, $units, $conservativeTree, $best);
+
+            return $best;
+        } finally {
+            $this->escalatedUnits = null;
+        }
+    }
+
+    /**
+     * Hand `$units` their minimal form where the document still holds, halving
+     * the group on failure.
+     *
+     * `$best` carries the render of the CURRENT escalation set, so the caller
+     * always holds bytes that were verified: an accepted relaxation replaces
+     * it, a rejected one restores the set it was measured against.
+     *
+     * @param \MarkupCarve\Carve\Node\Document $document
+     * @param array<int, \MarkupCarve\Carve\Node\Node> $units
+     * @param array{tree: mixed} $conservativeTree
+     * @param string $best
+     */
+    protected function relaxUnits(Document $document, array $units, array $conservativeTree, string &$best): void
+    {
+        $count = count($units);
+        if ($count === 0 || $this->narrowingBudget <= 0) {
+            return;
+        }
+        $this->narrowingBudget--;
+        foreach ($units as $unit) {
+            unset($this->escalatedUnits[spl_object_id($unit)]);
+        }
+        $candidate = $this->renderSelectively($document);
+        $candidateTree = $this->canonicalTree($candidate);
+        // Loose, because escapingIsRedundant() compares the same trees the same
+        // way: two spellings of one document differ in field ORDER, not in
+        // content, and a stricter comparison would reject relaxations that are
+        // in fact the same tree.
+        if ($candidateTree !== null && $candidateTree == $conservativeTree) {
+            $best = $candidate;
+
+            return;
+        }
+        foreach ($units as $unit) {
+            $this->escalatedUnits[spl_object_id($unit)] = true;
+        }
+        if ($count === 1) {
+            return;
+        }
+        $half = intdiv($count, 2);
+        $this->relaxUnits($document, array_slice($units, 0, $half), $conservativeTree, $best);
+        $this->relaxUnits($document, array_slice($units, $half), $conservativeTree, $best);
+    }
+
+    /**
+     * The candidate escapes an escalated unit can still hand back, one
+     * occurrence at a time (PART 11 section 2).
+     *
+     * SAME SEARCH, ONE LEVEL FINER. The comparison is still document-scoped,
+     * so a failure still reports THAT the document changed and never WHERE;
+     * the occurrence is found by trying, and every state kept is one that
+     * re-parsed to the tree the conservative form parses to.
+     *
+     * THE OCCURRENCES ARE LOGGED, NOT PREDICTED. A candidate site is whatever
+     * the writer's own escape arms visit, so they are collected by rendering
+     * once with the log switched on rather than by a second enumeration here
+     * that could drift from the one that emits. A key is `unit:ordinal` within
+     * the unit, which is stable across the search because relaxing one
+     * occurrence changes the bytes and not the sites: the arms walk the node's
+     * own text, which no relaxation touches.
+     *
+     * THE FIRST RENDER IS A CONTROL, as it is one level up. With nothing
+     * relaxed it must reproduce the state the unit search settled on byte for
+     * byte; if logging changed what was written, the unit-scoped answer stands
+     * rather than a narrowing built on a pass that is not the pass being
+     * measured.
+     *
+     * BOUNDED THE SAME WAY AND FOR THE SAME REASON. A group holding no failing
+     * occurrence is relaxed in one render, so a document with a handful of them
+     * costs about log(n) renders - but a document where every occurrence is
+     * load bearing drives the halving to its leaves and pays a render and a
+     * parse per occurrence, which is a render of the whole document per escaped
+     * character. A paragraph of indented table rows is exactly that, and it is
+     * ordinary input rather than an adversarial one. The OUTPUT is unchanged
+     * where the budget binds: those occurrences are the opener runs section 2
+     * requires escaped in full.
+     *
+     * @param \MarkupCarve\Carve\Node\Document $document
+     * @param array<int, \MarkupCarve\Carve\Node\Node> $units
+     * @param array{tree: mixed} $conservativeTree
+     * @param string $best
+     */
+    protected function narrowOccurrences(
+        Document $document,
+        array $units,
+        array $conservativeTree,
+        string &$best,
+    ): void {
+        $numbers = [];
+        foreach (array_values($units) as $index => $unit) {
+            $numbers[spl_object_id($unit)] = $index;
+        }
+        $unitScoped = $best;
+
+        $this->unitNumbers = $numbers;
+        $this->relaxedOccurrences = [];
+        $this->occurrenceLog = new ArrayObject();
+        try {
+            $control = $this->renderSelectively($document);
+            $occurrences = $this->loggedOccurrences();
+            $this->occurrenceLog = null;
+            if ($control !== $unitScoped || $occurrences === []) {
+                return;
+            }
+
+            $this->occurrenceBudget = 8 * (int)ceil(log(count($occurrences) + 1, 2)) + 8;
+            // OFFERED FROM THE END OF THE DOCUMENT BACKWARDS, which is what
+            // makes the escape that survives the OPENER's. Section 2 asks
+            // whether omitting the escapes on an occurrence would let the
+            // construct FORM, and a construct forms at its opener - so with the
+            // opener still escaped every later candidate on the same line is
+            // free, while relaxing the opener first leaves the escape on a
+            // closer that was never load bearing (`{.note \}` where section 2
+            // wants `\{.note}`). Both spellings re-parse to the same tree, so
+            // only the order separates them.
+            $order = array_reverse($occurrences);
+            $this->relaxOccurrences($document, $order, $conservativeTree, $best);
+            // AND THEN ONE SWEEP OF WHAT IS LEFT, because the halving is not a
+            // FIXPOINT. Relaxing occurrences is not monotone: an occurrence
+            // rejected while a neighbour was still escaped can be free once
+            // that neighbour is relaxed, and the halving never revisits a group
+            // it has descended past. Corpus 160 is the case - the closing
+            // `:::` line cannot go bare while the OPENING one is escaped,
+            // because then it is the only fence marker on the page, and it can
+            // once the opener is bare. The sweep offers every still-escalated
+            // occurrence once more, on top of everything the halving accepted,
+            // and spends the same budget - so where the budget is already gone
+            // it costs nothing, which is the pathological document.
+            foreach ($order as $key) {
+                if ($this->occurrenceBudget <= 0) {
+                    break;
+                }
+                if (isset($this->relaxedOccurrences[$key])) {
+                    continue;
+                }
+                $this->relaxOccurrences($document, [$key], $conservativeTree, $best);
+            }
+        } finally {
+            $this->unitNumbers = null;
+            $this->relaxedOccurrences = null;
+            $this->occurrenceLog = null;
+            $this->escapeCallIndexes = null;
+        }
+    }
+
+    /**
+     * Hand `$group` its bare form where the document still holds, halving the
+     * group on failure.
+     *
+     * @param \MarkupCarve\Carve\Node\Document $document
+     * @param array<int, string> $group
+     * @param array{tree: mixed} $conservativeTree
+     * @param string $best
+     */
+    protected function relaxOccurrences(
+        Document $document,
+        array $group,
+        array $conservativeTree,
+        string &$best,
+    ): void {
+        $count = count($group);
+        if ($count === 0 || $this->occurrenceBudget <= 0) {
+            return;
+        }
+        $this->occurrenceBudget--;
+        foreach ($group as $key) {
+            $this->relaxedOccurrences[$key] = true;
+        }
+        $candidate = $this->renderSelectively($document);
+        $candidateTree = $this->canonicalTree($candidate);
+        // Loose, for the reason relaxUnits() states: two spellings of one
+        // document differ in field ORDER, not in content.
+        if ($candidateTree !== null && $candidateTree == $conservativeTree) {
+            $best = $candidate;
+
+            return;
+        }
+        foreach ($group as $key) {
+            unset($this->relaxedOccurrences[$key]);
+        }
+        if ($count === 1) {
+            return;
+        }
+        $half = intdiv($count, 2);
+        $this->relaxOccurrences($document, array_slice($group, 0, $half), $conservativeTree, $best);
+        $this->relaxOccurrences($document, array_slice($group, $half), $conservativeTree, $best);
+    }
+
+    protected function renderSelectively(Document $document): string
+    {
+        return $this->renderWithEscapeMode($document, self::ESCAPE_MODE_CONSERVATIVE);
+    }
+
+    /**
+     * The canonical tree of `$source`, or null when it does not parse.
+     *
+     * Null answers "cannot tell" for every caller, exactly as it does in
+     * escapingIsRedundant(): a writer bug that produces unparseable source must
+     * not throw out of the renderer.
+     *
+     * @return array{tree: mixed}|null
+     */
+    protected function canonicalTree(string $source): ?array
+    {
+        // ONE SLOT, keyed by the source, because the conservative form is asked
+        // for twice in a row - once by escapingIsRedundant() and once by the
+        // narrowing it hands off to - and a full re-parse of the writer's own
+        // output for an answer just computed is the most expensive kind of
+        // nothing. Parsing is pure, so a hit on the same bytes cannot be stale,
+        // and the search below overwrites the slot on its first probe, which is
+        // why one slot is enough to catch the pair and never grows.
+        if ($this->treeCacheSource === $source) {
+            return $this->treeCache;
+        }
+        $this->treeCacheSource = $source;
+
+        try {
+            // Wrapped, so "did not parse" is null and cannot compare equal to
+            // another document that did not parse either.
+            $this->treeCache = ['tree' => $this->canonicalizeAst((new CarveConverter())->parse($source))];
+        } catch (Throwable) {
+            $this->treeCache = null;
+        }
+
+        return $this->treeCache;
+    }
+
+    /**
+     * Every node that can carry an escaped character, in document order.
+     *
+     * A GENERIC WALK rather than a list of types, because the unit is "the node
+     * whose render arm wrote this character" and every arm can grow one. A node
+     * this misses is not silently mis-escaped: it is charged to no unit,
+     * written minimally, and the control render in narrowEscalation() sees the
+     * byte difference and declines to narrow.
+     *
+     * @return array<int, \MarkupCarve\Carve\Node\Node>
+     */
+    protected function collectEscapeUnits(Document $document): array
+    {
+        $out = [];
+        $seen = [];
+        $stack = [$document];
+        while ($stack !== []) {
+            $value = array_pop($stack);
+            if (is_array($value)) {
+                foreach (array_reverse($value) as $item) {
+                    $stack[] = $item;
+                }
+
+                continue;
+            }
+            if (!is_object($value)) {
+                continue;
+            }
+            $id = spl_object_id($value);
+            if (isset($seen[$id])) {
+                continue;
+            }
+            $seen[$id] = true;
+            if ($value instanceof Node) {
+                $out[] = $value;
+            }
+            // The cast reaches private and protected properties too, which is
+            // the point: a node's children are not all behind getChildren(),
+            // and a walk that only asked for those would miss a table's rows.
+            foreach (array_reverse(array_values((array)$value)) as $property) {
+                $stack[] = $property;
+            }
+        }
+
+        return $out;
     }
 
     /**
@@ -218,37 +883,6 @@ class CarveRenderer implements RendererInterface
     /**
      * Render, and fall back to a break spelling that cannot be read as
      * frontmatter when the finished bytes would be.
-     *
-     * THE WRITER MANUFACTURED FRONTMATTER. A frontmatter block is an opening
-     * fence at byte 0 plus a bare `---` CLOSER anywhere below it, so the
-     * collision is a property of the whole emitted document rather than of its
-     * first line, and a first-line test answers a different question. Two
-     * unrelated writer decisions reach it:
-     *
-     * - an authored `---` break can open the document and gain a closer from
-     *   any later break.
-     * - renderDocumentParts() writes a hoisted link or footnote definition after
-     *   the body, promoting whatever stood second to byte 0. Nothing is
-     *   respelled there - the `---` was already in the source - so fixing the
-     *   first cause does not fix this one.
-     *
-     * And a THIRD shape the ticket does not name falls out of the same check: a
-     * hoisted definition can promote a PARAGRAPH whose first line is
-     * `---yaml`-shaped, which no head-of-document respelling can repair, because
-     * the paragraph's text is not the writer's to change. That document is saved
-     * by respelling the CLOSER instead - which is why the fallback moves every
-     * break in the document rather than the one at the head.
-     *
-     * So the FINISHED bytes are handed to the PARSER'S own opener test, twice:
-     * once to ask whether the canonical spelling is misread, and once to confirm
-     * the fallback is not. A document still misread with `***` - a `---` closer
-     * that came from somewhere other than a break, such as the inside of a
-     * fenced block - keeps the canonical spelling rather than paying a
-     * respelling that buys nothing.
-     *
-     * A leading break with nothing below it to close a block keeps `---`, which
-     * is what carve-js and carve-rs write and what the corpus asks for. It is a
-     * CONTROL: no mutation of this fallback moves it.
      */
     protected function renderWithEscapeMode(Document $document, string $escapeMode): string
     {
@@ -314,6 +948,13 @@ class CarveRenderer implements RendererInterface
         $previousColonFenceDepth = $this->colonFenceDepth;
         $this->escapeMode = $escapeMode;
         $this->colonFenceDepth = 0;
+        // The LOG and the call indexes are per PASS: renderWithEscapeMode() can
+        // render twice for the frontmatter fallback, and keeping either would
+        // count the second pass's runs on from the end of the first.
+        if ($this->unitNumbers !== null) {
+            $this->escapeCallIndexes = [];
+            $this->occurrenceLog?->exchangeArray([]);
+        }
         try {
             return $this->renderDocumentParts($document);
         } finally {
@@ -419,16 +1060,18 @@ class CarveRenderer implements RendererInterface
      * PART 11 section 4: compare the parsed minimal and conservative renders,
      * not either render against the source AST. If parsing fails, keep the old
      * conservative behavior.
+     *
+     * Both trees come from canonicalTree(), which is where the docblock there
+     * already says they must: the narrowing compares through that same
+     * normalization, and it is also what lets its own parse of the conservative
+     * form be the one this call just took.
      */
     protected function escapingIsRedundant(string $minimal, string $conservative): bool
     {
-        try {
-            $parser = new CarveConverter();
+        $minimalTree = $this->canonicalTree($minimal);
+        $conservativeTree = $this->canonicalTree($conservative);
 
-            return $this->canonicalizeAst($parser->parse($minimal)) == $this->canonicalizeAst($parser->parse($conservative));
-        } catch (Throwable) {
-            return false;
-        }
+        return $minimalTree !== null && $conservativeTree !== null && $minimalTree == $conservativeTree;
     }
 
     /**
@@ -441,7 +1084,23 @@ class CarveRenderer implements RendererInterface
             foreach ($value as $key => $child) {
                 $out[$key] = $this->canonicalizeAst($child);
             }
-            if (array_is_list($out)) {
+            $arrayIsListFunction = function (array $array): bool {
+                if (function_exists('array_is_list')) {
+                    return array_is_list($array);
+                }
+                if ($array === []) {
+                    return true;
+                }
+                $current_key = 0;
+                foreach ($array as $key => $noop) {
+                    if ($key !== $current_key) {
+                        return false;
+                    }
+                    ++$current_key;
+                }
+                return true;
+            };
+            if ($arrayIsListFunction($out)) {
                 $out = $this->coalesceTextNodes($out);
             } else {
                 ksort($out);
@@ -559,14 +1218,17 @@ class CarveRenderer implements RendererInterface
             // markers DIFFER; when both are `1.` at column 0 there is nothing
             // left to preserve and indentation is the axis remaining.
             //
-            // ONE SPACE, CUMULATIVE, RELATIVE TO THE LIST BEFORE IT. One space is
-            // the only offset safe for both kinds: a bullet's content column is
-            // 2, so two spaces already NEST the second list inside the first. And
-            // the step is per list rather than per run - writing every later list
-            // at a flat +1 leaves the second and third at the same column, where
-            // they merge with each other.
+            // THE SEPARATOR IS THE HARD BOUNDARY (§11 N1a): three blank lines.
+            // That is the language's own way of saying "these are two lists", so
+            // the writer says it instead of encoding the same fact as layout.
+            //
+            // It REPLACES a cumulative one-space offset, which existed only
+            // because no separator was spelled. That offset returned a list at a
+            // column the author never wrote, and it could not survive a third
+            // list: +1 per list put the second at one space and the third at two,
+            // where a bullet's content column NESTS the later list in the earlier.
             $previousList = null;
-            $listOffset = 0;
+            $listSeparated = false;
             foreach ($blocks as $block) {
                 $rendered = $this->renderBlock($block);
                 // Remember, for the NEXT block, whether a `^ ` line after it
@@ -574,16 +1236,26 @@ class CarveRenderer implements RendererInterface
                 // marker need escaping (PART 11 §2, carve-php#758).
                 $this->afterCaptionHost = self::hostsACaption($block);
                 if ($block instanceof ListBlock) {
-                    $listOffset = $previousList !== null && self::listsWouldMerge($previousList, $block)
-                        ? $listOffset + 1
-                        : 0;
+                    $listSeparated = $previousList !== null && self::listsWouldMerge($previousList, $block);
                     $previousList = $block;
-                } elseif ($rendered !== '') {
+                } elseif (self::spellsSomething($rendered)) {
                     $previousList = null;
-                    $listOffset = 0;
+                    $listSeparated = false;
                 }
-                if ($rendered !== '') {
-                    $parts[] = $listOffset > 0 ? self::indentLines($rendered, $listOffset) : $rendered;
+                // A block that spells nothing contributes nothing - not even
+                // the blank line a part of its own would open. As far as the
+                // page is concerned it is the empty paragraph (PART 11 §10j).
+                if (self::spellsSomething($rendered)) {
+                    if ($listSeparated && $parts !== []) {
+                        // The tag OPENS the next block's first line rather than
+                        // joining two blocks, so every host that indents line by
+                        // line can see the break and prefix the line - see
+                        // listBoundary(). normalize() spells the three blank
+                        // lines with whatever prefix ends up to its left.
+                        $parts[array_key_last($parts)] .= "\n" . $this->listBoundary() . $rendered;
+                    } else {
+                        $parts[] = $rendered;
+                    }
                 }
             }
 
@@ -592,6 +1264,48 @@ class CarveRenderer implements RendererInterface
             $this->blockDepth--;
             $this->afterCaptionHost = $previousCaptionHost;
         }
+    }
+
+    /**
+     * Does this block put anything on the page that a re-parse can see?
+     *
+     * PART 11 §10j: an unspellable block does not cancel the adjacency it
+     * cannot spell. When two sibling lists are parted by a block that
+     * reaches the page, that block separates them and PART 9 §11 N1a's
+     * boundary is not needed; when it reaches the page with NOTHING, the
+     * lists are still adjacent and the boundary is the only thing keeping
+     * them two.
+     *
+     * ASKED OVER WHAT THE BLOCK SPELLS, NEVER OVER ITS TYPE. A test written
+     * against a paragraph would pass the shape that found this and miss the
+     * rule - a figure wrapping a table is interchange-only too (PART 12
+     * §17), and so is anything a later clause makes unspellable.
+     *
+     * An emptiness test was the near miss: an EMPTY paragraph renders to
+     * nothing and was already handled, while a paragraph holding one space
+     * rendered to one space and cancelled the boundary - so the writer
+     * disagreed with itself about two trees it puts the same page on. A
+     * space and a tab are the `whitespace` terminal, which a re-parse reads
+     * as a blank line. A NO-BREAK space is not in it and IS content
+     * (PART 11 §7), so a paragraph holding one spells a paragraph and does
+     * separate the lists.
+     *
+     * The class is spelled out rather than left to `trim()`, which happens
+     * to agree here: PHP trims a NUL and a vertical tab and does NOT trim
+     * U+00A0, so it lands on the same answer for every character this rule
+     * is about. Naming the characters keeps the rule readable against the
+     * clause instead of against a function's charset - and the sibling
+     * engine's `trim` DOES eat U+00A0, so agreement here is a coincidence
+     * of this language rather than a property to rely on.
+     *
+     * @param string $rendered The block's rendered source.
+     *
+     * @return bool True when a character outside the whitespace terminal
+     *   reaches the page.
+     */
+    private static function spellsSomething(string $rendered): bool
+    {
+        return preg_match('/[^ \\t\\r\\n]/u', $rendered) === 1;
     }
 
     /**
@@ -663,14 +1377,75 @@ class CarveRenderer implements RendererInterface
      */
     protected bool $paragraphStartsAfterCaptionHost = false;
 
+    /**
+     * Render one block, recording it as the escape unit its own arm writes
+     * with.
+     *
+     * PART 11 section 2b bounds an escalation to the smallest unit that fails,
+     * so the escape pass has to know which unit each escaped character belongs
+     * to. The unit is the node whose render arm is running: a text node for a
+     * run of prose, the block itself for the strings a block writes directly.
+     */
     protected function renderBlock(Node $node): string
+    {
+        $previous = $this->escapeUnit;
+        $this->escapeUnit = $node;
+        // THE FLAG DESCRIBES THIS NODE, NOT ITS SUBTREE. A host sets it once
+        // and renderBlocks() walks several children with it still set, so it is
+        // read here and cleared for whatever this node renders inside itself -
+        // a definition list inside a blockquote inside a footnote body is at
+        // the QUOTE's column, not the body's - and restored so the next sibling
+        // still sees it.
+        $atAnAuthoredBodyColumn = $this->atAnAuthoredBodyColumn;
+        $this->atAnAuthoredBodyColumn = false;
+        try {
+            return $this->renderBlockBody($node, $atAnAuthoredBodyColumn);
+        } finally {
+            $this->escapeUnit = $previous;
+            $this->atAnAuthoredBodyColumn = $atAnAuthoredBodyColumn;
+        }
+    }
+
+    protected function renderBlockBody(Node $node, bool $atAnAuthoredBodyColumn = false): string
     {
         $attrs = $this->renderAttrs($node);
         $withAttrs = static fn (string $body): string => $attrs === '' ? $body : $attrs . "\n" . $body;
+        // PART 9 §17 L7: the writer spells looseness with `{loose}` ONLY where
+        // the blank-line spelling cannot.
+        //
+        // This is the load-bearing rule for churn. Deriving the key onto every
+        // loose container would rewrite a large share of the corpus and of every
+        // document anyone has written - on a multi-item loose list the blank
+        // lines already say it, so the key would be an idle mark. The precedent
+        // is PART 12 §15, whose writer retains `header-rows` where it is present
+        // rather than deriving it onto every table, and PART 11 §2, which spends
+        // a mark only where omitting it would change the re-parsed document.
+        //
+        // `$attrs` is the node's own already-rendered attribute run, which never
+        // contains `loose`: the parser CONSUMED it, so the writer re-derives it
+        // from the tree rather than echoing what the author wrote. That is what
+        // makes a redundant `{loose}` a no-op through a format pass as well as
+        // through a render.
+        $withLooseAttrs = function (ListBlock|DefinitionList $container, string $body) use ($attrs): string {
+            if (!$this->needsLooseKey($container, $body)) {
+                return $attrs === '' ? $body : $attrs . "\n" . $body;
+            }
+            // The key LEADS, which is where an author writes it and where the
+            // corpus shows it. Its position among the other slots is not
+            // observable in the output - it is consumed before any renderer sees
+            // it - so leading is a spelling choice rather than a fact moved.
+            $order = array_values(array_filter(
+                $container->getAttributeOrder(),
+                static fn (string $slot): bool => $slot !== 'loose',
+            ));
+            array_unshift($order, 'loose');
+
+            return $this->renderAttrList($container->getAttributes() + ['loose' => ''], $order) . "\n" . $body;
+        };
 
         return match (true) {
             $node instanceof Frontmatter => $withAttrs($this->renderFrontmatter($node)),
-            $node instanceof Heading => $withAttrs(str_repeat('#', $node->getLevel()) . ' ' . $this->collapseBreaks($this->trimNonNbsp($this->renderInlines($node->getChildren())))),
+            $node instanceof Heading => $withAttrs(str_repeat('#', $node->getLevel()) . ' ' . $this->trimHeadingText($this->collapseBreaksUntrimmed($this->renderInlines($node->getChildren())))),
             // A REFERENCE image cannot carry its attributes inline: the writer
             // returns the authored `rawRef` verbatim, and an attribute block
             // that came from the block-attribute LINE above is not part of that
@@ -691,7 +1466,7 @@ class CarveRenderer implements RendererInterface
             // spelling, so it wins.
             $node instanceof CodeBlock => $this->withCodeBlockAttrs($node),
             $node instanceof BlockQuote => $withAttrs($this->renderBlockQuote($node)),
-            $node instanceof ListBlock => $withAttrs($this->renderList($node)),
+            $node instanceof ListBlock => $withLooseAttrs($node, $this->renderList($node)),
             $node instanceof ListItem => $this->renderListItem($node),
             $node instanceof ThematicBreak => $withAttrs(
                 $this->thematicBreakMarker === '---' ? str_repeat($node->char, 3) : $this->thematicBreakMarker,
@@ -701,7 +1476,15 @@ class CarveRenderer implements RendererInterface
             $node instanceof Div && $node->isTyped() && $this->admonitionKind($node) !== null => $this->withFencedDivAttrs($node, [$this->admonitionKind($node)], $this->renderAdmonition($node)),
             $node instanceof Div => $withAttrs($this->renderDiv($node)),
             $node instanceof LineBlock => $withAttrs($this->renderLineBlock($node)),
-            $node instanceof DefinitionList => $withAttrs($this->renderDefinitionList($node)),
+            // THE ATTRIBUTE LINE MOVES WITH THE LIST. It is part of how this
+            // block is spelled, so raising the body alone would leave `{loose}`
+            // at the body minimum with the `::` line a column past it - a shape
+            // no author writes and one the rebase then has to reconcile a line
+            // at a time.
+            $node instanceof DefinitionList => $this->atARaisedBase(
+                $withLooseAttrs($node, $this->renderDefinitionList($node)),
+                $atAnAuthoredBodyColumn,
+            ),
             $node instanceof FigureGroup => $withAttrs($this->renderFigureGroup($node)),
             $node instanceof Figure => $withAttrs($this->renderFigure($node)),
             $node instanceof RawBlock => $withAttrs($this->renderRawBlock($node)),
@@ -834,6 +1617,18 @@ class CarveRenderer implements RendererInterface
 
     protected function renderBlockQuote(BlockQuote $node): string
     {
+        // Written back in the spelling it was read in
+        // (markup-carve/carve#1718). Choosing structurally instead - the fence
+        // whenever the quote holds a non-paragraph block - re-canonicalizes 50
+        // corpus documents and every user document with a multi-block quote,
+        // so the node carries the author's choice rather than the writer
+        // inferring one.
+        if ($node->isFenced()) {
+            $fence = $this->colonFenceFor($node);
+
+            return $fence . ' >' . self::fencedDivBody($this->renderColonFenceBody($node)) . $fence;
+        }
+
         $inner = $this->withResetColonFenceDepth(fn (): string => $this->renderBlocks($node->getChildren()));
         $lines = explode("\n", $inner);
 
@@ -880,6 +1675,7 @@ class CarveRenderer implements RendererInterface
                 } else {
                     $prefix = $bullet . ' ';
                 }
+                $continuationWidth = $node->getListType() === ListBlock::TYPE_ORDERED ? strlen($prefix) : 2;
 
                 $itemAttrs = $this->renderAttrs($item);
                 if ($itemAttrs !== '') {
@@ -889,10 +1685,33 @@ class CarveRenderer implements RendererInterface
                 }
 
                 $content = $this->trimNonNbsp($this->renderListItem($item, $node->isTight()));
+                // A definition authored on an item's marker line is collected
+                // into the document, leaving the item empty. Spell it back on
+                // that same marker line. Using `+` for the empty item would
+                // attach the following outer-item block to this inner item on
+                // the next parse (carve-php#1492).
+                if (
+                    $content === ''
+                    && $item->getChildren() === []
+                    // Nested depth ONLY. At the top level the canonical form is
+                    // `- +`, pinned by corpus fixtures 16-reference-link-4 and
+                    // 117-footnote-definition-inside-a-container-is-collected-2, and it
+                    // round-trips there because nothing follows at a shallower column.
+                    && $this->listDepth > 1
+                ) {
+                    $line = $item->getPos()?->startLine;
+                    $collected = $line === null ? null : ($this->definitionsByLine[$line] ?? null);
+                    if ($collected !== null && !isset($this->definitionsWrittenInPlace[spl_object_id($collected)])) {
+                        $this->definitionsWrittenInPlace[spl_object_id($collected)] = true;
+                        $content = $collected instanceof Footnote
+                            ? $this->renderFootnote($collected)
+                            : $this->renderLinkReferenceDefinition($collected);
+                    }
+                }
                 $lines = $content === '' ? [''] : explode("\n", $content);
                 $first = array_shift($lines);
                 $out .= $prefix . ($first === '' ? '+' : $first) . "\n";
-                $continuation = str_repeat(' ', strlen($prefix));
+                $continuation = str_repeat(' ', $continuationWidth);
                 foreach ($lines as $line) {
                     // A BLANK continuation line stays blank: indenting it emits a
                     // whitespace-only line, which the writer never may
@@ -952,25 +1771,6 @@ class CarveRenderer implements RendererInterface
 
     /**
      * `$line` at `$indent`, except a blank one, which stays blank.
-     *
-     * PART 11 §7: the writer never emits a line whose only content is space or
-     * tab. Such a line is not stable - editors that strip trailing whitespace on
-     * save, `git apply --whitespace=fix` and CI whitespace checks all rewrite
-     * it, so the formatter produces output ordinary tooling changes behind it
-     * (markup-carve/carve#375).
-     *
-     * SHARED because three writers indent a block body and each one had to know
-     * this: the list writer knew it and the footnote and definition writers did
-     * not, which is the whole of carve-php#1068. Measured as four verbatim
-     * constructs crossed with ten container contexts: 15 of the 40 rows emitted
-     * a whitespace-only line, every one of them through those two writers.
-     *
-     * The blank line is returned AS IT IS rather than as an empty string, and
-     * the difference is not observable today: restoreVerbatim() maps the
-     * sentinel to nothing at the end, so both spellings reach the same byte and
-     * a mutation returning the empty string survives the whole suite. Keeping
-     * the sentinel is the conservative half all the same - holding the
-     * document-wide trim off the line is the reason it exists.
      */
     protected function indentContinuationLine(string $line, string $indent): string
     {
@@ -979,26 +1779,6 @@ class CarveRenderer implements RendererInterface
 
     /**
      * Sentinel marking a line to be written at the ITEM's marker column.
-     *
-     * The list writer prefixes an item's continuation lines with its content
-     * column. A `+` continuation marker and the block it attaches are the two
-     * things that must NOT get that prefix (§17 L3), and they are produced deep
-     * inside the item body where the prefix is not yet known - so they are
-     * tagged here and the prefix loop honours the tag.
-     *
-     * SLOT 5 of the run `$verbatimSentinels` picks per document, so an authored
-     * occurrence cannot exist: the run moves off any code point the document
-     * writes. It used to be the FIXED U+E010, parked outside the run on the
-     * reasoning that a re-picked run would rewrite it - which is a reason to
-     * put it IN the run, not beside it (markup-carve/carve-php#1087).
-     *
-     * WHICH slot it is, is INTENT rather than a load-bearing constraint, and the
-     * difference was measured rather than assumed: pointing this at slot 0
-     * instead passes the whole suite, because protectVerbatim() only ever
-     * encodes TRAILING whitespace and whole blank lines, so no line reaching the
-     * continuation loop can BEGIN with the trailing-space carrier. A slot of its
-     * own keeps the next reader from redoing that reasoning, and keeps the two
-     * independent if protectVerbatim() ever learns to encode a leading run.
      */
     protected function markerColumn(): string
     {
@@ -1021,26 +1801,51 @@ class CarveRenderer implements RendererInterface
     }
 
     /**
+     * Whether this block leaves a PARAGRAPH OPEN on its last line, so a line
+     * written below it at the same column is read as its continuation rather
+     * than as a block of its own.
+     *
+     * The other half of foldsIntoAnOpenParagraph()'s question: not "does this
+     * block fold INTO an open paragraph" but "does it leave one open BELOW it".
+     * The first three members are the same three, for the same reason - their
+     * canonical source IS a bare inline run on its own line. A definition list
+     * joins them because its last description ends in one too.
+     *
+     * EACH MEMBER IS LOAD-BEARING, not carried along for symmetry: in an item
+     * holding a sub-list, a table, one of these four blocks and a second
+     * sub-list, that second sub-list is lost without the blank line. A heading,
+     * fence, table, break, div, admonition and a sub-list with a different
+     * marker close at their last line and owe the block under them nothing.
+     */
+    protected function leavesAParagraphOpen(Node $node): bool
+    {
+        return $this->foldsIntoAnOpenParagraph($node) || $node instanceof DefinitionList;
+    }
+
+    /**
+     * Whether a sub-list written at the item's content column needs a blank line
+     * above it to open at all.
+     */
+    protected function needsABlankLineAbove(
+        ?Node $previousEmitted,
+        bool $previousAtMarkerColumn,
+        bool $aSubListAlreadyOpened,
+    ): bool {
+        if ($previousAtMarkerColumn) {
+            return true;
+        }
+        if ($previousEmitted === null) {
+            return false;
+        }
+        if ($previousEmitted instanceof BlockQuote) {
+            return true;
+        }
+
+        return $aSubListAlreadyOpened && $this->leavesAParagraphOpen($previousEmitted);
+    }
+
+    /**
      * Whether the WRITTEN form of a block opens with a block-attributes line.
-     *
-     * The three kinds above fold into an open paragraph one column in because
-     * their canonical source is a bare inline run. That stops being true the
-     * moment the writer has to put the block's attributes on a line of their
-     * own ahead of it: `block_attributes` is one of PART 9 §10's INVISIBLE
-     * CONSTRUCTS, so it INTERRUPTS the open paragraph and the block below it
-     * opens its own.
-     *
-     * So this is not a preference between two spellings. Where the attribute
-     * line is written, the fold the continuation marker exists to prevent
-     * cannot happen, and the marker costs a construct the document did not
-     * have. The marker form and the indented form render the same document in
-     * carve-php, carve-js and carve-rs alike - and the
-     * indented one is what the corpus source and carve-rs write, so writing the
-     * marker was this engine disagreeing with carve-rs (markup-carve/carve#1275).
-     *
-     * A paragraph whose own text is `{...}` does not reach this: the writer
-     * escapes that leading brace (`\{.c\}`), precisely so it cannot come back
-     * as attributes.
      */
     protected function opensWithAnAttributeLine(string $rendered): bool
     {
@@ -1100,6 +1905,16 @@ class CarveRenderer implements RendererInterface
             // which is column 0. Everything after it has to sit there too - see
             // below - so this only ever latches on.
             $atMarkerColumn = false;
+            // The last child that actually WROTE something, which is what the
+            // block below it is read against. `$previous` is not that: a
+            // definition hoisted out of the item renders nothing and still sits
+            // in the children.
+            $previousEmitted = null;
+            // Whether a sub-list has already opened at this item's content
+            // column - the condition under which a later bullet written there
+            // joins it instead of opening below the paragraph above it. See
+            // needsABlankLineAbove().
+            $aSubListAlreadyOpened = false;
             foreach ($children as $index => $child) {
                 $next = $children[$index + 1] ?? null;
                 // A definition the author wrote BETWEEN these two blocks was
@@ -1117,7 +1932,13 @@ class CarveRenderer implements RendererInterface
                         $separated = true;
                     }
                 }
-                $rendered = $this->renderBlock($child);
+                // A list item's content column is an authored block base just
+                // like a definition description's or footnote's.  Let a
+                // definition list among its direct children raise its opener
+                // when its payload would otherwise be re-owned by the item.
+                $rendered = $this->atAnAuthoredBodyColumn(
+                    fn (): string => $this->renderBlock($child),
+                );
                 if ($rendered === '') {
                     $previous = $child;
 
@@ -1126,47 +1947,27 @@ class CarveRenderer implements RendererInterface
                 if ($out !== '') {
                     $out .= "\n";
                 }
-                // §17 L3: a block that FOLDS INTO AN OPEN PARAGRAPH needs its
-                // continuation marker written back. Indented under the item it
-                // is a lazy continuation of the paragraph above (§10 I2), so
-                // the item comes back holding ONE block where the author wrote
-                // two (carve#861).
-                //
-                // WHICH BLOCKS FOLD. The claim this condition used to carry -
-                // "only a paragraph reaches this, no other attached kind can
-                // fold into an open paragraph" - was a premise in the code, and
-                // measuring it across twenty-two constructs refuted it for two:
-                // a standalone `image` and a `figure` are both written as a
-                // bare inline run on their own line (`![a](i.png)`, plus a
-                // `^ cap` line), so at the item's content column they are lazy
-                // continuation exactly as a paragraph is. `- x` / `+` /
-                // `![a](i.png)` / `^ cap` came back as ONE paragraph holding an
-                // inline image and the literal text `^ cap`, with the
-                // `<figure>` and its `<figcaption>` gone (carve-php#1069 cause
-                // 3). Every other construct measured - fence, quote, heading,
-                // table, break, div, list, definition list, admonition, verse,
-                // line block, math, raw block, comment, abbreviation
-                // definition, link definition, footnote definition - either
-                // opens its own block at that column or never reaches the item
-                // as its own node, and is unaffected.
-                //
-                // AND ONCE ONE CHILD IS AT THE MARKER COLUMN, EVERY LATER ONE
-                // MUST BE. The marker column is column 0, so a following child
-                // written at the item's CONTENT column is indented relative to
-                // the block above it and becomes that block's lazy
-                // continuation. `- x` / `+` / `---yaml` / `k: v` / `---` wrote
-                // the paragraph flush and the thematic break at two columns,
-                // and the break was absorbed into the paragraph and folded to
-                // an em dash where the input rendered a rule (cause 4). Mixed
-                // indentation inside one attached run is not a form any reader
-                // round-trips, whichever indentation was intended, so it is not
-                // written.
-                //
-                // A definition written back in the gap already ended the
-                // paragraph above, so the marker would be redundant there and
-                // would change corpus 228's canonical form. It does not release
-                // a run that is already at the marker column, because the
-                // column, not the paragraph, is what the later child continues.
+                if ($child instanceof ListBlock) {
+                    if (!$separated && $previousEmitted !== null && $this->adjacentBlocksMerge($previousEmitted, $child)) {
+                        $out .= $this->listBoundary() . $rendered;
+                    } elseif (
+                        !$separated
+                        && $this->needsABlankLineAbove($previousEmitted, $atMarkerColumn, $aSubListAlreadyOpened)
+                    ) {
+                        $out .= "\n" . $rendered;
+                    } else {
+                        $out .= $rendered;
+                    }
+                    // Back at the content column, so a child below this one is
+                    // read against the list rather than against whatever stood
+                    // at column 0 above it.
+                    $atMarkerColumn = false;
+                    $aSubListAlreadyOpened = true;
+                    $previous = $child;
+                    $previousEmitted = $child;
+
+                    continue;
+                }
                 if (
                     $atMarkerColumn
                     || ($next !== null && $this->adjacentBlocksMerge($child, $next))
@@ -1179,11 +1980,13 @@ class CarveRenderer implements RendererInterface
                 ) {
                     $out .= $this->atMarkerColumn('+') . "\n" . $this->atMarkerColumn($rendered);
                     $previous = $child;
+                    $previousEmitted = $child;
                     $atMarkerColumn = true;
 
                     continue;
                 }
                 $previous = $child;
+                $previousEmitted = $child;
                 $out .= $rendered;
             }
 
@@ -1290,7 +2093,7 @@ class CarveRenderer implements RendererInterface
 
         return $classes !== []
             && !in_array($classes[0], ['hardbreaks', 'line-block'], true)
-            && preg_match('/^[A-Za-z_][\w-]*$/', $classes[0]) === 1;
+            && preg_match('/^[A-Za-z0-9_][\w-]*$/', $classes[0]) === 1;
     }
 
     protected function renderTypedDiv(Div $node): string
@@ -1361,7 +2164,7 @@ class CarveRenderer implements RendererInterface
                     return;
                 }
                 $id = $attrs['id'];
-                $parts[] = $this->isAttrIdentifier($id) ? '#' . $this->escapeAttrNameValue($id) : 'id=' . $this->quoteAttrValue($id);
+                $parts[] = $this->isExplicitIdOrClassIdentifier($id) ? '#' . $this->escapeAttrNameValue($id) : 'id=' . $this->quoteAttrValue($id);
 
                 return;
             }
@@ -1385,10 +2188,14 @@ class CarveRenderer implements RendererInterface
             // breaks PART 11 SS1 (carve#1137).
             if ($slot === 'lang' && ($value === '' || preg_match('/^[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*$/D', $value) === 1)) {
                 $parts[] = ':' . $value;
-            } elseif ($value === '' && $this->isAttrIdentifier($slot)) {
+            } elseif ($value === '' && $this->isBooleanAttrName($slot)) {
                 // PART 11 SS6c: a value-less attribute comes back as the bare
                 // name, which is the production the language has for it. A key
-                // needing escaping has no bare spelling to fall back to.
+                // needing escaping has no bare spelling to fall back to, and
+                // neither does a `_`-first name: `boolean_attribute` refuses the
+                // leading underscore (carve#1450), so `{_u=""}` written bare is
+                // text and `{_x_=""}` is a forced underline. Either way the
+                // writer would change the document, which PART 11 SS1 forbids.
                 $parts[] = $this->escapeAttrKey($slot);
             } else {
                 $parts[] = $this->escapeAttrKey($slot) . '=' . $this->quoteAttrValue($value);
@@ -1477,9 +2284,140 @@ class CarveRenderer implements RendererInterface
         }
     }
 
+    /**
+     * Render a body that gives a definition entry its own authored base - a
+     * footnote body or a definition description - so a definition list among
+     * its DIRECT children can take that base one column in.
+     *
+     * @param callable(): string $render
+     *
+     * @return string
+     */
+    protected function atAnAuthoredBodyColumn(callable $render): string
+    {
+        $previous = $this->atAnAuthoredBodyColumn;
+        $this->atAnAuthoredBodyColumn = true;
+        try {
+            return $render();
+        } finally {
+            $this->atAnAuthoredBodyColumn = $previous;
+        }
+    }
+
+    /**
+     * One extra column, when a definition list's payload needs a base of its own.
+     *
+     * @param string $rendered
+     * @param bool $atAnAuthoredBodyColumn
+     *
+     * @return string
+     */
+    protected function atARaisedBase(
+        string $rendered,
+        bool $atAnAuthoredBodyColumn,
+    ): string {
+        if (
+            !$atAnAuthoredBodyColumn
+            || !$this->bodyRebaseWouldMoveALine($rendered)
+        ) {
+            return $rendered;
+        }
+
+        // A BLANK LINE STAYS BLANK. Indenting it produces a line of nothing but
+        // spaces, which this writer never emits.
+        $raised = array_map(
+            static fn (string $line): string => $line === '' ? $line : self::ENTRY_RAISE_INDENT . $line,
+            explode("\n", $rendered),
+        );
+
+        // AT A RAISED BASE A BLANK LINE ENDS THE DESCRIPTION. The raise exists
+        // because the payload has to stay inside the `dd`; a blank written above
+        // that payload hands it back to the host as a sibling, which is the same
+        // loss the raise was applied to avoid.
+        //
+        // ONLY THE BLANK ABOVE A RECOGNIZED OPENER. A blank above ordinary
+        // payload text is a PARAGRAPH BREAK and carries its own meaning -
+        // dropping it merges two paragraphs of a `<dd>`, which is a loss of
+        // exactly the kind this method exists to prevent, and one that a list
+        // with two entries would reach whenever any single entry asks for the
+        // raise. So the question is asked per candidate line, and it is THE SAME
+        // question the raise itself is gated on rather than a second spelling of
+        // it: the rebase over the line at its description-relative column, with
+        // the raise taken back off.
+        //
+        // A blank between two ENTRIES never reaches the test: its next line sits
+        // at the entry column, not past it.
+        $raise = strlen(self::ENTRY_RAISE_INDENT);
+        $kept = [];
+        $count = count($raised);
+        for ($i = 0; $i < $count; $i++) {
+            $line = $raised[$i];
+            if (trim($line) === '') {
+                $j = $i + 1;
+                while ($j < $count && trim($raised[$j]) === '') {
+                    $j++;
+                }
+                // A BLANK RUN AT THE END OF THE LIST HAS NOTHING BELOW IT TO
+                // KEEP, and the loop bound is the whole guard: `$j` reaches
+                // `$count` only where the run ran off the end. Read as an empty
+                // line there, which sits at column 0 and fails the test below
+                // like any line at the entry column.
+                $next = $j < $count ? $raised[$j] : '';
+                if (
+                    self::leadingSpaces($next) > $raise
+                    && $this->bodyRebaseWouldMoveALine(substr($next, $raise))
+                ) {
+                    $i = $j - 1;
+
+                    continue;
+                }
+            }
+            $kept[] = $line;
+        }
+
+        return implode("\n", $kept);
+    }
+
+    /**
+     * Leading spaces of a line, for comparing a payload against its entry column.
+     *
+     * @param string $line
+     *
+     * @return int
+     */
+    protected static function leadingSpaces(string $line): int
+    {
+        return strlen($line) - strlen(ltrim($line, ' '));
+    }
+
+    /**
+     * Would a body's rebase pass move a line of `$rendered`?
+     *
+     * Asked of the PARSER, so the writer and the reader cannot drift: the reader
+     * owns the column rule and the writer asks it rather than restating it.
+     *
+     * @param string $rendered
+     *
+     * @return bool
+     */
+    protected function bodyRebaseWouldMoveALine(string $rendered): bool
+    {
+        // ONE instance for the whole render. The pass reads its sub-parsers and
+        // writes no parser state, so the answer does not depend on what was
+        // asked before it - and the raise asks once per candidate blank line on
+        // top of once per list, which is enough to make five sub-parsers per
+        // question worth not building.
+        $this->rebaseProbe ??= new BlockParser();
+
+        return $this->rebaseProbe->bodyRebaseWouldMoveALine($rendered);
+    }
+
     protected function renderDefinitionList(DefinitionList $node): string
     {
         $out = [];
+        // Every entry writes its own description line, so consecutive `::`
+        // lines never end up sharing one: the list writes back with the
+        // grouping it parsed from.
         foreach ($node->getChildren() as $child) {
             if ($child instanceof DefinitionTerm) {
                 $out[] = ':: ' . $this->renderInlines($child->getChildren());
@@ -1495,15 +2433,26 @@ class CarveRenderer implements RendererInterface
                     $written = $collected instanceof Footnote
                         ? $this->renderFootnote($collected)
                         : $this->renderLinkReferenceDefinition($collected);
-                    $out[] = ':  ' . $written;
+                    $out[] = self::DEFINITION_BODY_MARKER . $written;
 
                     continue;
                 }
-                $body = $this->withResetColonFenceDepth(fn (): string => $this->renderBlocks($child->getChildren()));
-                $lines = explode("\n", $this->trimNonNbsp($body));
-                $out[] = ':  ' . array_shift($lines);
+                $body = $this->atAnAuthoredBodyColumn(
+                    fn (): string => $this->withResetColonFenceDepth(
+                        fn (): string => $this->renderBlocks($child->getChildren()),
+                    ),
+                );
+                $body = $this->trimNonNbsp($body);
+                if ($body === '') {
+                    $out[] = self::DEFINITION_BODY_MARKER . self::EMPTY_BODY_SENTINEL;
+
+                    continue;
+                }
+
+                $lines = explode("\n", $body);
+                $out[] = self::DEFINITION_BODY_MARKER . array_shift($lines);
                 foreach ($lines as $line) {
-                    $out[] = $this->indentContinuationLine($line, '   ');
+                    $out[] = $this->indentContinuationLine($line, self::DEFINITION_BODY_INDENT);
                 }
             }
         }
@@ -1515,31 +2464,6 @@ class CarveRenderer implements RendererInterface
     {
         $rows = [];
         $tableRows = array_values(array_filter($node->getChildren(), static fn (Node $child): bool => $child instanceof TableRow));
-        // Every row already carries one cell per grid column, including a
-        // placeholder for each `^`/`<` span marker (carve-php#527), so the
-        // column count and each row's own cells are read directly - no more
-        // reconstructing covered columns from a colspan/rowspan count.
-        // Tables prefer the NATIVE header form: an `=` on each header cell plus
-        // the per-cell alignment markers. The GFM delimiter row is an accepted
-        // alias on input, but it says something the AST does not - its alignment
-        // applies to the WHOLE column, header and body alike (PART 9 T7), while
-        // alignment on the AST belongs to each cell. Writing one for the
-        // ordinary shape (aligned header over unaligned body cells) brought
-        // every body cell back aligned, so `parse(fmt(x)) == parse(x)` did not
-        // hold (carve#359).
-        //
-        // ONE header shape still has no native spelling: `header_cell` is
-        // `'=' [alignment_marker] [cell_attributes] content` and admits no span
-        // marker, so
-        //
-        //     | < | b |     a span marker promoted to a header cell
-        //
-        // keeps a delimiter row to promote the first row, emitted BARE so the
-        // cells keep their own alignment markers and the delimiter cannot spill
-        // alignment down the column. An ATTRIBUTED header cell is no longer in
-        // that set - PART 9 §5 T10 binds the block after the marker run, so
-        // `|={.x} a |` spells it directly and the delimiter row it used to need
-        // dropped both the marker and the cell's own alignment.
         $headerRow = isset($tableRows[0]) && $tableRows[0]->isHeader();
         // This parser resolves a cell's alignment at parse time, so a body cell
         // carries the column's alignment even when the author only wrote it on
@@ -1550,11 +2474,14 @@ class CarveRenderer implements RendererInterface
         // two engines byte for byte, and re-parsing it here restores the same
         // resolved alignment.
         $headerAligns = [];
+        $headerValigns = [];
         if ($headerRow) {
             $headerColumn = 0;
             foreach ($tableRows[0]->getChildren() as $cell) {
                 if ($cell instanceof TableCell) {
-                    $headerAligns[$headerColumn++] = $cell->getAlignment();
+                    $headerAligns[$headerColumn] = $cell->getAlignment();
+                    $headerValigns[$headerColumn] = $cell->getVerticalAlignment();
+                    $headerColumn++;
                 }
             }
         }
@@ -1585,7 +2512,11 @@ class CarveRenderer implements RendererInterface
                     && $rowIndex > 0
                     && !$cell->hasExplicitAlignment()
                     && ($headerAligns[$column] ?? null) === $cell->getAlignment();
-                $cells[] = $this->renderTableCell($cell, $markHeader, $inherited);
+                $inheritedVertical = $headerRow
+                    && $rowIndex > 0
+                    && !$cell->hasExplicitVerticalAlignment()
+                    && ($headerValigns[$column] ?? null) === $cell->getVerticalAlignment();
+                $cells[] = $this->renderTableCell($cell, $markHeader, $inherited, $inheritedVertical);
                 $column++;
             }
             $rows[] = $this->renderTableRow($cells, $this->renderAttrs($row));
@@ -1639,8 +2570,12 @@ class CarveRenderer implements RendererInterface
         return $prefix . ' ' . $content . ' ';
     }
 
-    protected function renderTableCell(TableCell $cell, bool $markHeader = true, bool $inheritedAlign = false): string
-    {
+    protected function renderTableCell(
+        TableCell $cell,
+        bool $markHeader = true,
+        bool $inheritedAlign = false,
+        bool $inheritedValign = false,
+    ): string {
         $attrs = $this->renderAttrs($cell);
         // A lone span marker keeps a SPACE before it. Glued to the opening pipe,
         // `<` is also the left-alignment sigil, and the two readings differ: the
@@ -1659,13 +2594,20 @@ class CarveRenderer implements RendererInterface
             return $this->padCell($attrs, $cell->getSpanMarker());
         }
         $align = $inheritedAlign ? '' : $this->alignMarker($cell->getAlignment());
+        $valign = $inheritedValign ? '' : match ($cell->getVerticalAlignment()) {
+            TableCell::VALIGN_TOP => '^',
+            TableCell::VALIGN_MIDDLE => '~',
+            TableCell::VALIGN_BOTTOM => 'v',
+            default => '',
+        };
+        $inheritHorizontal = $align === '' && $valign !== '' ? '?' : '';
         // MARKER RUN FIRST, BLOCK LAST (PART 9 §5 T10). Writing the block ahead
         // of the `=` produced `|{#x}=R|`, which every reader takes as a DATA
         // cell whose content starts with `=`, so a `<th id="x">R</th>` came back
         // as `<td id="x">=R</td>` and PART 11 §1 failed on it. This order is
         // meaning-preserving instead: `|={#x} R |` parses back to the node that
         // was written.
-        $prefix = ($cell->isHeader() && $markHeader ? '=' : '') . $align . $attrs;
+        $prefix = ($cell->isHeader() && $markHeader ? '=' : '') . $align . $inheritHorizontal . $valign . $attrs;
 
         $this->tableCellDepth++;
         try {
@@ -1722,7 +2664,10 @@ class CarveRenderer implements RendererInterface
         $content = $node->getContent();
         $fence = $this->safeFence($content, 3);
 
-        return $fence . '=' . $this->escapeFormat($node->getFormat()) . "\n" . $this->protectVerbatim($content) . "\n" . $fence;
+        $body = $this->protectVerbatim($content);
+
+        return $fence . '=' . $this->escapeFormat($node->getFormat()) . "\n"
+            . $body . ($content !== '' && trim($content, "\n") === '' ? '' : "\n") . $fence;
     }
 
     protected function renderComment(Comment $node): string
@@ -1733,24 +2678,14 @@ class CarveRenderer implements RendererInterface
         }
         $recorded = $node->getFenceLength();
         if ($recorded === null && !str_contains($content, "\n")) {
-            return '%% ' . $content;
+            // An empty comment writes its marker and nothing else. The inline
+            // arm below has always done this; this one appended unconditionally
+            // and produced `%% `, a trailing space on a writer-produced line
+            // that no clause asks for and that made this engine disagree with
+            // carve-js on the corpus (markup-carve/carve#1472).
+            return $content === '' ? '%%' : '%% ' . $content;
         }
 
-        // A fence must be WIDER than any run of `%` inside it - a nested `%%%`
-        // inside a `%%%` block closes it early - and that is the ONLY thing
-        // that widens it. The author's own width is not reproduced: PART 12 §3
-        // records no run length for any delimiter, so `%%%` and `%%%%` are one
-        // spelling exactly as `***` and `*****` are one thematic break, and
-        // this writer already normalizes the colon, backtick and tilde fences
-        // the same way.
-        //
-        // The recorded width used to be a floor here. That made a `%%%%` around
-        // a body needing no width the one construct whose authored delimiter
-        // this writer reproduced - and since the wire carries blockness rather
-        // than a width (§3, carve#1000), the same document written from a
-        // decoded tree came back at `%%%`. Corpus 339 is where the two answers
-        // met: one document, two spellings, depending on whether it had been
-        // through JSON.
         preg_match_all('/%+/', $content, $matches);
         $longest = 0;
         foreach ($matches[0] as $match) {
@@ -1801,9 +2736,11 @@ class CarveRenderer implements RendererInterface
      */
     protected function renderFootnote(Footnote $node): string
     {
-        $body = $this->trimNonNbsp($this->renderBlocks($node->getChildren()));
+        $body = $this->trimNonNbsp(
+            $this->atAnAuthoredBodyColumn(fn (): string => $this->renderBlocks($node->getChildren())),
+        );
         if ($body === '') {
-            return '[^' . $this->writeFlatBracketRun($node->getLabel()) . ']: {empty}';
+            return '[^' . $this->writeFlatBracketRun($node->getLabel()) . ']: ' . self::EMPTY_BODY_SENTINEL;
         }
 
         $lines = explode("\n", $body);
@@ -1897,28 +2834,6 @@ class CarveRenderer implements RendererInterface
                     $captionCanOpen = false;
                     $lineEndsInComment = false;
                 } elseif ($node instanceof Comment) {
-                    // THE SEPARATOR SPACE IS ONLY A SEPARATOR. §21 recognizes
-                    // `%%` after whitespace OR at the start of its line, so a
-                    // comment that already STARTS its line has nothing to
-                    // separate from and must not be given a space it did not
-                    // have.
-                    //
-                    // Everywhere else that space was cosmetic, which is why it
-                    // went unnoticed: leading whitespace is stripped on the way
-                    // back in. A LINE BLOCK is the one place it is not - there
-                    // leading whitespace is preserved CONTENT (§23), so the
-                    // space pushes the marker off column 0, the reparse reads
-                    // `%%` as ordinary verse, and `carve fmt` both breaks its
-                    // own `toHtml(fmt(x)) == toHtml(x)` invariant and PUBLISHES
-                    // the comment text the author hid. carve-rs emits no space
-                    // here and round-trips; carve-js emits one and does not.
-                    //
-                    // NO SEPARATOR WITHOUT SOMETHING TO SEPARATE FROM, and an
-                    // EMPTY comment is the marker alone. The trailing space was
-                    // cosmetic everywhere but a line block, where PART 11 §7c
-                    // protects a line's last column with a backslash - and a
-                    // backslash after the marker is comment CONTENT, so the
-                    // note came back holding one (corpus 346-3).
                     $body = $node->getContent() === '' ? '%%' : '%% ' . $node->getContent();
 
                     // IN VERSE THAT IS WHAT PUTS THE COMMENT BACK ON THE LINE
@@ -1947,27 +2862,6 @@ class CarveRenderer implements RendererInterface
 
     /**
      * How a line block spells a `hard_break` (PART 11 §7c).
-     *
-     * A line block hardens every line boundary of its own accord (PART 9 §23),
-     * so the break is a BARE NEWLINE - right for most lines and wrong for the
-     * two where §7's precondition fails. §7 may strip a line's trailing
-     * whitespace only because the parser discards it too, and the parser does
-     * NOT discard it when a backslash follows: PART 7 makes that run INTERIOR.
-     *
-     * So the backslash is written where a bare newline would be RE-READ:
-     *
-     *  - the line's content is EMPTY. A blank body line ends the stanza, so one
-     *    stanza is written back as two.
-     *  - the line's content ends in a LONE space, which PART 2 then drops. A
-     *    run of two or more columns is already NBSP content (§23 MEDIAL GAPS)
-     *    and needs no backslash, and neither does an ESCAPED space: `a\ ` is
-     *    one non-breaking space, not line-trailing whitespace.
-     *
-     * A break that ENDS the paragraph writes the backslash and no newline at
-     * all: {@see self::renderLineBlock()} adds the line ending before the
-     * closing fence, and a second one would be the blank line this exists to
-     * avoid - which is how a block's last line lost its `<br>` and the space
-     * in front of it (markup-carve/carve#1334).
      */
     protected function verseLineBreak(string $out, bool $endsTheParagraph, bool $lineEndsInComment): string
     {
@@ -2029,6 +2923,22 @@ class CarveRenderer implements RendererInterface
         bool $captionCanOpen = false,
         bool $nextOpensVerbatim = false,
     ): string {
+        $previous = $this->escapeUnit;
+        $this->escapeUnit = $node;
+        try {
+            return $this->renderInlineBody($node, $prevChar, $nextChar, $captionCanOpen, $nextOpensVerbatim);
+        } finally {
+            $this->escapeUnit = $previous;
+        }
+    }
+
+    protected function renderInlineBody(
+        InlineNode $node,
+        string $prevChar = '',
+        string $nextChar = '',
+        bool $captionCanOpen = false,
+        bool $nextOpensVerbatim = false,
+    ): string {
         $withAttrs = fn (string $body): string => $body . $this->renderAttrs($node);
         // An unresolved reference renders as the source the author
         // wrote, never as a link (PART 12 section 3a).
@@ -2069,7 +2979,9 @@ class CarveRenderer implements RendererInterface
             $node instanceof CriticComment => '{#' . $this->escapeCriticText($node->getContent()) . '#}',
             $node instanceof Span => '[' . $this->renderInlines($node->getChildren()) . ']' . ($this->renderAttrs($node) ?: '{}'),
             $node instanceof Math => $withAttrs($this->renderMath($node)),
-            $node instanceof RawInline => $this->renderCode($node->getContent()) . '{=' . $this->escapeFormat($node->getFormat()) . '}',
+            $node instanceof RawInline => $node->getContent() === ''
+                ? throw new SourceUnspellableException('raw_inline', 'an empty raw inline has no Carve source spelling')
+                : $this->renderCode($node->getContent()) . '{=' . $this->escapeFormat($node->getFormat()) . '}',
             $node instanceof LiteralInline => $this->renderLiteralInline($node),
             $node instanceof RawText => $node->getContent(),
             $node instanceof Symbol => $withAttrs(':' . $this->escapeSymbolName($node->getName()) . ':'),
@@ -2122,24 +3034,6 @@ class CarveRenderer implements RendererInterface
     {
         $text = $this->renderInlines($node->getChildren());
 
-        // A reference RESOLVED FROM A HEADING is written back as the reference
-        // the author wrote (PART 11 R1, carve#478). There is no `[label]: url`
-        // line for it, so `[getting started][]` is the only record of the
-        // authored form - resolving it to `[getting started](#Getting-Started)`
-        // bakes a generated id into the source on every `fmt` pass, and both
-        // other engines keep the reference (carve-rs#435, carve-js#526).
-        //
-        // AN EXPLICIT DEFINITION NOW WRITES THE REFERENCE TOO. This used to
-        // write the resolved link, on the reasoning that "the definition line is
-        // dropped either way, so the authored pair is not reproducible from the
-        // tree". PART 12 §10 removed that premise: the definition IS in the
-        // tree, so both halves are reproducible and the pair round-trips.
-        //
-        // Inlining satisfied `toHtml(fmt(x)) == toHtml(x)` and broke PART 11
-        // §1: `ref` and `rawRef` - which §3a keeps precisely so `[a][r]` and
-        // `[a](/u)` stay distinguishable - were absent from the reparse. It also
-        // duplicated a destination the definition form exists to write once, so
-        // one URL became N after a single `fmt` (carve#642).
         $referenceLabel = $node->getReferenceLabel();
         if (!$node->isFromHeadingReference() && $referenceLabel !== null && $referenceLabel !== '') {
             // `rawRef` is the authored source VERBATIM and already includes any
@@ -2256,18 +3150,6 @@ class CarveRenderer implements RendererInterface
             return [];
         }
         $payload = substr($text, $open + 1, -1);
-        // The INLINE surface, so the writer reads back what the parser reads:
-        // a trailing block whose interior holds a tab is literal text now, and
-        // treating it as attributes here would re-attach on the way out what
-        // the parser had just declined (PART 4, markup-carve/carve#906).
-        //
-        // NOT DEMONSTRABLE FROM SOURCE, and that is stated rather than hidden.
-        // The only caller needs a reference IMAGE that already carries
-        // attributes, and after the parser change a tab-bearing block yields
-        // none - so this branch never sees a payload the parser accepted, and a
-        // mutation putting the general gate back survives. It is kept because
-        // the two surfaces have to agree, and a tree reaching the writer from
-        // the AST codec rather than from source is not bound by the parser.
         if (!AttributeParser::isValidInlinePayload($payload)) {
             return [];
         }
@@ -2315,20 +3197,6 @@ class CarveRenderer implements RendererInterface
     protected function renderMention(Mention $node): string
     {
         if (($node->getDestination() ?? '') === '') {
-            // A bare `@name` has nowhere to hang an attribute: the parser leaves
-            // a trailing `{.x}` outside the node, so this spelling cannot carry
-            // one back. Writing it anyway dropped the attribute silently, which
-            // is the one outcome worth refusing (carve-php#567) - the link form
-            // is unavailable too, since there is no destination to put in it.
-            //
-            // The bracketed form keeps it. `[@alice]{#x}` re-parses as a span
-            // AROUND the mention rather than a mention carrying the attribute,
-            // so the HTML gains a wrapper `<span>`. That is the fallback here;
-            // `writeStaticMentionExactly()` reproduces the rendered form instead
-            // wherever it can, which is every case the bridge produces. Only a
-            // programmatically built tree or the ProseMirror bridge can reach
-            // this state - the parser never produces it - so no parsed document
-            // changes.
             $bare = $this->plainInlineText($node);
             if ($node->getAttributes() === []) {
                 return $bare;
@@ -2606,6 +3474,74 @@ class CarveRenderer implements RendererInterface
         return $this->renderAttrList($own, $node->getAttributeOrder());
     }
 
+    /**
+     * PART 9 §17 L7 for a LIST, decided from the written body alone.
+     *
+     * @param bool $isLoose whether the list is loose at all
+     * @param int $itemCount how many items the written body holds
+     * @param string $body the body as written, without any key
+     */
+    public static function looseKeyIsNeededForBody(bool $isLoose, int $itemCount, string $body): bool
+    {
+        if (!$isLoose || $itemCount === 0) {
+            return false;
+        }
+        // A BLANK LINE BETWEEN ITEMS ALWAYS LOOSENS (§17 L2), and both writers
+        // emit one between every pair of a loose list's items, so two or more
+        // items already spell it. A FAST PATH, not a rule: the re-parse below
+        // reaches the same answer.
+        if ($itemCount > 1) {
+            return false;
+        }
+        // A body with NO blank line in it cannot re-read loose either way, so
+        // the common shape - a one-item list holding one paragraph - is
+        // answered without a parse.
+        if (preg_match('/\n[ \t]*\n/', $body) !== 1) {
+            return true;
+        }
+
+        try {
+            $first = (new CarveConverter())->parse($body)->getChildren()[0] ?? null;
+        } catch (Throwable) {
+            // A writer bug that produces unparseable source must not throw out
+            // of the writer, and the conservative answer is the mark.
+            return true;
+        }
+
+        return !$first instanceof ListBlock || $first->isTight();
+    }
+
+    /**
+     * Does this container's looseness need the `{loose}` key spelled?
+     *
+     * Only where the blank-line spelling cannot say it (PART 9 §17 L7), because
+     * a mark that says what the layout already says is an idle one.
+     */
+    protected function needsLooseKey(ListBlock|DefinitionList $node, string $body): bool
+    {
+        if ($node instanceof ListBlock) {
+            $items = $node->getChildren();
+            if ($node->isTight() || $items === []) {
+                return false;
+            }
+
+            // ONE ITEM has no "between items" for a blank line to stand in, so
+            // the only spelling left is one the item's own content produces -
+            // and whether it does is the PARSER's question, not a shape this
+            // writer can read off the tree. §17's looseness rules (L1, L2, L6)
+            // decide it together, so a second copy of them here would answer
+            // differently the day any of them moves: a lead container holding a
+            // blank line re-reads LOOSE, while the same blank line before a
+            // fence does not.
+            //
+            // The procedure itself is {@see self::looseKeyIsNeededForBody()},
+            // which the HTML importer's writer calls too.
+            return self::looseKeyIsNeededForBody(true, count($items), $body);
+        }
+
+        return $node->isLoose();
+    }
+
     protected function renderAttrs(?Node $node): string
     {
         if ($node === null) {
@@ -2637,7 +3573,7 @@ class CarveRenderer implements RendererInterface
                     return;
                 }
                 $id = $attrs['id'];
-                $parts[] = $this->isAttrIdentifier($id) ? '#' . $this->escapeAttrNameValue($id) : 'id=' . $this->quoteAttrValue($id);
+                $parts[] = $this->isExplicitIdOrClassIdentifier($id) ? '#' . $this->escapeAttrNameValue($id) : 'id=' . $this->quoteAttrValue($id);
 
                 return;
             }
@@ -2667,10 +3603,14 @@ class CarveRenderer implements RendererInterface
             // breaks PART 11 SS1 (carve#1137).
             if ($slot === 'lang' && ($value === '' || preg_match('/^[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*$/D', $value) === 1)) {
                 $parts[] = ':' . $value;
-            } elseif ($value === '' && $this->isAttrIdentifier($slot)) {
+            } elseif ($value === '' && $this->isBooleanAttrName($slot)) {
                 // PART 11 SS6c: a value-less attribute comes back as the bare
                 // name, which is the production the language has for it. A key
-                // needing escaping has no bare spelling to fall back to.
+                // needing escaping has no bare spelling to fall back to, and
+                // neither does a `_`-first name: `boolean_attribute` refuses the
+                // leading underscore (carve#1450), so `{_u=""}` written bare is
+                // text and `{_x_=""}` is a forced underline. Either way the
+                // writer would change the document, which PART 11 SS1 forbids.
                 $parts[] = $this->escapeAttrKey($slot);
             } else {
                 $parts[] = $this->escapeAttrKey($slot) . '=' . $this->quoteAttrValue($value);
@@ -2785,18 +3725,6 @@ class CarveRenderer implements RendererInterface
 
     protected function normalize(string $text): string
     {
-        // The placeholder means the author wrote an ESCAPED SPACE, so the writer
-        // says that again. Resolving it to a literal no-break space instead lost
-        // the distinction the parser draws: `10\ kg` came back carrying U+00A0,
-        // which re-parses as a literal nbsp rather than as an escape, so the text
-        // node differed even though the HTML did not (carve#352, corpus
-        // 29-non-breaking-space; carve-js fixed this in carve#369 and carve-rs in
-        // carve-rs#310).
-        //
-        // This runs AFTER escaping, so the backslash it introduces is not seen by
-        // escapeText and cannot be doubled. A line block's leading indent is
-        // already routed through the verbatim scheme by resolveIndentPlaceholder
-        // before this point, so what is left here is an escaped space.
         $text = str_replace("\u{E000}", '\ ', $text);
         $lines = explode("\n", $this->trimNonNbsp($text));
         foreach ($lines as $i => $line) {
@@ -2839,7 +3767,32 @@ class CarveRenderer implements RendererInterface
             $lines[$i] = (string)preg_replace('/[ \t]+$/', '', $line);
         }
         $text = implode("\n", $lines);
+        // The squeeze runs FIRST, so a decorative run still normalizes to one
+        // blank line; the boundary sentinel is not a newline yet and passes
+        // through untouched. Only the writer knows which run is which.
         $text = (string)preg_replace("/\n{3,}/", "\n\n", $text);
+        // The boundary tag opens the line it sits on, and everything to its LEFT
+        // is the prefix its host had already put there - two columns of a list
+        // item's content, `> ` from a blockquote, both together when a list sits
+        // in a quote. The three blank lines have to carry that same prefix,
+        // minus its trailing whitespace, because that is how each host spells a
+        // blank line: a list item writes nothing, a blockquote writes `>`.
+        // Taking the prefix from the line rather than passing it down means no
+        // host has to know the boundary exists.
+        //
+        // ONE TAG PER LINE, always: every site that writes one puts it directly
+        // after a newline, so the lazy prefix cannot run past a line it does not
+        // own.
+        $text = (string)preg_replace_callback(
+            '/^(.*?)' . preg_quote($this->listBoundary(), '/') . '/mu',
+            static function (array $m): string {
+                $prefix = $m[1];
+                $blank = (string)preg_replace('/[ \t]+$/', '', $prefix);
+
+                return $blank . "\n" . $blank . "\n" . $blank . "\n" . $prefix;
+            },
+            $text,
+        );
 
         $out = $this->restoreVerbatim($this->trimNonNbsp($text));
 
@@ -2898,6 +3851,13 @@ class CarveRenderer implements RendererInterface
 
     protected function restoreVerbatim(string $text): string
     {
+        $marker = preg_quote($this->verbatimSentinels[2], '/');
+        $text = (string)preg_replace_callback(
+            '/^([ \t>]*)' . $marker . '$/m',
+            static fn (array $m): string => rtrim($m[1], " \t"),
+            $text,
+        );
+
         $result = strtr($text, [
             $this->verbatimSentinels[0] => ' ',
             $this->verbatimSentinels[1] => "\t",
@@ -2927,13 +3887,24 @@ class CarveRenderer implements RendererInterface
      */
     protected function collapseBreaks(string $text): string
     {
+        return $this->trimNonNbsp($this->collapseBreaksUntrimmed($text));
+    }
+
+    /**
+     * The collapse alone, for a caller that trims by its own construct's rule.
+     *
+     * A heading trims only spaces off the front, so it cannot go through the
+     * trim baked into `collapseBreaks()`, which takes a tab with it.
+     */
+    protected function collapseBreaksUntrimmed(string $text): string
+    {
         $collapsed = preg_replace_callback(
             '/(\\\\*)\\n[ \\t]*/',
             static fn (array $m): string => (strlen($m[1]) % 2 === 1 ? substr($m[1], 1) : $m[1]) . ' ',
             $text,
         );
 
-        return $this->trimNonNbsp((string)$collapsed);
+        return (string)$collapsed;
     }
 
     /**
@@ -2951,6 +3922,26 @@ class CarveRenderer implements RendererInterface
     protected function trimNonNbsp(string $text): string
     {
         return trim($text, " \t\n\r");
+    }
+
+    /**
+     * A heading's separator run is SPACES, so only spaces may be trimmed off
+     * the front.
+     *
+     * The marker takes `space+` and every one of those spaces is separator,
+     * but `space` is U+0020 alone: the run ends at the first character that is
+     * not one, and that character BEGINS the heading. So `##<SP><TAB>x` is the
+     * heading `<TAB>x`, and writing it back as `##<SP>x` drops a character the
+     * parser kept - PART 11 §1's first invariant, `parse(fmt(x)) == parse(x)`.
+     * Written with the tab, `##<SP><TAB>x` re-reads as the same heading,
+     * because the run still stops at the tab.
+     *
+     * A leading SPACE stays trimmed: the writer has no spelling for it, since
+     * any space it emitted would be re-consumed as separator.
+     */
+    protected function trimHeadingText(string $text): string
+    {
+        return rtrim(ltrim($text, " \n\r"), " \t\n\r");
     }
 
     protected function trimEndNonNbsp(string $text): string
@@ -3048,7 +4039,8 @@ class CarveRenderer implements RendererInterface
             return $text;
         }
 
-        $minimal = $this->escapeMode === self::ESCAPE_MODE_MINIMAL;
+        $minimal = $this->escapeModeHere() === self::ESCAPE_MODE_MINIMAL;
+        $call = $minimal ? 0 : $this->nextEscapeCallIndex();
         // `!` AND `$` JOIN THEIR CLASSES SO THE BINDING CASE CAN BE FORCED.
         // Both are returned bare below wherever they do not bind, so the only
         // renders that change are the ones where the escape is structural: `!`
@@ -3058,18 +4050,43 @@ class CarveRenderer implements RendererInterface
             ? '/([\\\\`"\'^!$])/'
             : '/([\\\\`*_{}\[\]()#+\-.!~^\/<>@%|=:;"\'$])/';
         $insideNote = $this->inlineNoteDepth > 0;
+        // The LAST braced-superscript closer in this text, found once.
+        //
+        // `caretOpensAConstruct()` asks whether a closer lies at or after a
+        // given offset, and the answer is `$lastSupCloser >= $offset`: if the
+        // last one is not there, none is. Asking `strpos()` per caret instead
+        // rescans the tail once for every `{^` in the text, which is quadratic
+        // on `{^{^{^...^}` - the class of unclosed-run scan this engine has had
+        // to fix three times already. The reader avoids it the same way, with
+        // the memoized `strrpos` in InlineParser::closerExistsFrom().
+        $lastCloser = strrpos($text, '^}');
+        $lastSupCloser = $lastCloser === false ? -1 : $lastCloser;
 
         return (string)preg_replace_callback(
             $pattern,
-            static function (array $match) use (
+            function (array $match) use (
                 $text,
                 $opensBlockLine,
                 $insideNote,
                 $minimal,
                 $nextOpensVerbatim,
+                $lastSupCloser,
+                $call,
             ): string {
                 $char = $match[1][0];
                 $offset = $match[1][1];
+                // PART 11 section 2's decision is taken per OPENER OCCURRENCE.
+                // In a unit the search has escalated, each candidate site is
+                // offered back on its own, so the one occurrence that needed
+                // the escape no longer drags the rest of the unit with it. The
+                // unconditional set is not a candidate and is never offered.
+                if (
+                    !$minimal
+                    && !str_contains(self::NOT_OFFERED_PER_OCCURRENCE, $char)
+                    && $this->occurrenceIsRelaxed($call, $offset, $offset > 0 && $text[$offset - 1] === $char)
+                ) {
+                    return $char;
+                }
                 if ($char === '^' && self::caretOpensACaption($text, $offset, $opensBlockLine)) {
                     // Forced in BOTH modes - see the note on the method.
                     return '\\^';
@@ -3085,7 +4102,7 @@ class CarveRenderer implements RendererInterface
                 if ($char === '$' && !self::sigilBindsToAVerbatimRun($text, $offset, $nextOpensVerbatim)) {
                     return '$';
                 }
-                if ($char === '^' && !self::caretOpensAConstruct($text, $offset, $insideNote)) {
+                if ($char === '^' && !self::caretOpensAConstruct($text, $offset, $insideNote, $lastSupCloser)) {
                     return '^';
                 }
                 // A COLON only opens something at the start of a line - `::`
@@ -3149,41 +4166,6 @@ class CarveRenderer implements RendererInterface
     /**
      * Does a `!` or `$` here BIND to the verbatim run that follows it?
      *
-     * TWO SIGILS PREFIX A VERBATIM RUN and no others: `!` opens an inline
-     * literal (PART 9 §27) and `$` opens inline math, which §27 names as the
-     * shape the literal mirrors. Written bare in front of a backtick run either
-     * one stops being text and becomes the construct's marker.
-     *
-     * §27 names the `!` case outright: "A literal `!` immediately before a
-     * backtick run is therefore written `\!` - the single case this construct
-     * reinterprets."
-     *
-     * FORCED IN THE MINIMAL MODE FOR THE SAME REASON THE CAPTION CARET IS
-     * FORCED IN BOTH {@see self::caretOpensACaption()}. The minimal/conservative
-     * decision is per DOCUMENT. Written bare in the minimal pass the `!` binds,
-     * so the minimal render re-parses with a `literal_inline` where the tree has
-     * a text `!` beside a code span - a difference the text and escaped-text
-     * merge cannot absorb, unlike an ordinary escape - and the WHOLE document
-     * escalates to conservative, which then escapes every candidate in it. A
-     * paragraph of `foo (bar) #baz 50% a-b` that round-trips bare on its own
-     * came back as `foo \(bar\) #baz 50\% a\-b` because of a `!` in an unrelated
-     * paragraph below it (markup-carve/carve-php#1412). That is the
-     * over-escaping PART 11 §4 forbids.
-     *
-     * THE `$` CASE IS NOT REACHABLE FROM A PARSE and is a defect all the same.
-     * `$` sat in neither escape class, so an INGESTED tree (PART 12) holding a
-     * text node that ends in `$` beside a code span was written as `a $` plus a
-     * backtick run and read back as MATH - `toHtml(fmt(x)) == toHtml(x)` broken
-     * outright, not merely over-escaped. The `!` case reaches the same seam from
-     * a parse, because an unclosed run is written back CLOSED and the adjacency
-     * the source did not have appears in the output.
-     *
-     * ONLY THE NODE'S LAST CHARACTER can abut the run. A sigil with more text
-     * after it is followed by that text, and a backtick INSIDE this node is
-     * escaped by this same pass, so no run forms there and the bare sigil is
-     * already correct. A doubled `$$` needs only its last one escaped for the
-     * same reason: the first is then followed by a backslash rather than a run.
-     *
      * @param string $text
      * @param int $offset
      * @param bool $nextOpensVerbatim Whether the next sibling renders as a
@@ -3198,26 +4180,6 @@ class CarveRenderer implements RendererInterface
 
     /**
      * Does this node's written form OPEN with a backtick run a sigil binds to?
-     *
-     * TWO NODES ARE WRITTEN THROUGH {@see self::renderCode()}, not one: a code
-     * span, and a raw inline, which is the same run with a `{=format}` suffix.
-     * Reading only the code span left an ingested `text("a $")` beside a raw
-     * inline written as `a $` plus a run, which came back as MATH holding the
-     * format block - the `toHtml(fmt(x)) == toHtml(x)` break this guard exists
-     * to close, on the node that is easy to forget because its type name says
-     * nothing about backticks.
-     *
-     * AN EMPTY CODE SPAN IS THE EXCEPTION. It writes as a bare `` `` ``, and a
-     * sigil does not bind to it: `` !`` `` parses as a text `!` beside an empty
-     * code node, so escaping there would add a `\!` that PART 11 §2 forbids -
-     * the same over-escaping this change removes, one shape smaller.
-     *
-     * An empty RAW inline is NOT exempt, and not because it round-trips: it
-     * does not, with or without a sigil beside it. `` ``{=html} `` reads back
-     * as a code span holding the format block, so an empty raw inline has no
-     * source spelling at all - filed as markup-carve/carve-php#1419, and out of
-     * this guard's reach. The escape is kept there because it preserves the
-     * sigil's own text, which is strictly more than the bare form keeps.
      */
     private static function opensAVerbatimRun(?Node $node): bool
     {
@@ -3231,19 +4193,6 @@ class CarveRenderer implements RendererInterface
     /**
      * Is this caret a CAPTION MARKER - `^` plus a space at the start of a block
      * line?
-     *
-     * Forced in both escape modes, unlike every other candidate. The
-     * minimal/conservative decision is per DOCUMENT: rendered bare in the
-     * minimal pass the marker becomes a caption, the two passes differ, and the
-     * whole document escalates to conservative - which then escapes every
-     * candidate in it, including characters that needed nothing. That produced
-     * `\^ Figure 1\: moon` for corpus 158-indented-image-and-caption-stay-
-     * literal, where the colon escape changes no parse in any engine
-     * (carve-php#743).
-     *
-     * `^sup^` is not this shape: superscript is braced-only and a caption needs
-     * the space, so it stays with caretOpensAConstruct() below and is written
-     * bare.
      *
      * @param string $text
      * @param int $offset
@@ -3278,8 +4227,12 @@ class CarveRenderer implements RendererInterface
         }
     }
 
-    private static function caretOpensAConstruct(string $text, int $offset, bool $insideNote): bool
-    {
+    private static function caretOpensAConstruct(
+        string $text,
+        int $offset,
+        bool $insideNote,
+        int $lastSupCloser,
+    ): bool {
         $next = $text[$offset + 1] ?? '';
         // `^[` opens an inline footnote - but only where a note can open at
         // all. PART 9 §16 rules out three positions, and none of them needs an
@@ -3289,9 +4242,27 @@ class CarveRenderer implements RendererInterface
             return !$insideNote && self::inlineNoteCouldOpen($text, $offset + 1);
         }
 
-        // `{^` opens a braced superscript and `^}` closes one. Either half
-        // bare would let the pair form around content it does not own.
-        return ($text[$offset - 1] ?? '') === '{' || $next === '}';
+        // AN EMPTY BRACED PAIR IS TEXT, SO ITS CARETS OPEN NOTHING.
+        // `{^^}` holds no content, so no superscript can start in it
+        // (markup-carve/carve#1447), and escaping it manufactures the very
+        // difference PART 11 §1 forbids: `{^^}` reads back as ONE text node
+        // where `{\^\^}` reads back as text plus two escaped_text nodes plus
+        // text. An escape is PRESERVED where the author wrote one, not INVENTED
+        // where they did not - which is what this writer already does for a
+        // bare caret in prose (`a ^ b` stays `a ^ b`).
+        $previous = $text[$offset - 1] ?? '';
+        if (
+            ($previous === '{' && $next === '^' && ($text[$offset + 2] ?? '') === '}')
+            || ($next === '}' && $previous === '^' && ($text[$offset - 2] ?? '') === '{')
+        ) {
+            return false;
+        }
+
+        if ($previous === '{') {
+            return $lastSupCloser >= $offset + 1;
+        }
+
+        return false;
     }
 
     /**
@@ -3324,27 +4295,23 @@ class CarveRenderer implements RendererInterface
 
     /**
      * An image's alt text, written between the `![` and its closing `]`.
-     *
-     * The run is RAW: it lands in an HTML attribute, nothing inside it is
-     * inline-parsed, and no escape inside it is resolved - `![t\]z](/i.png)`
-     * gives `alt="t\]z"`, backslash included. So the writer cannot neutralize
-     * anything here, only write the run or not write it, and it asks the
-     * READER'S OWN SCAN which it is. `![t[z]](/i.png)` came back written
-     * `t\[z\]` on the premise the run stops at the first `]`, which is the
-     * premise markup-carve/carve#1206 removed from the grammar, and the
-     * backslash then compounded one per pass.
-     *
-     * An alt text with no Carve spelling at all - a bare unbalanced `]`, or a
-     * run ending inside an unclosed code span - keeps the escape. `parse`
-     * cannot produce one; an ingested AST can. The escape is not a faithful
-     * representation of that value either, but it is better than none:
-     * `![t]z](/i.png)` written verbatim is a paragraph of literal text where
-     * the escaped spelling is still an image, and it settles, because the
-     * escaped alt is itself representable and the next pass writes the same
-     * bytes.
      */
     protected function escapeImageAlt(string $text): string
     {
+        // A comment-only verse line is removed before an image's scalar ALT is
+        // built, leaving an empty line with no comment node to carry it.  Spell
+        // that loss the same way §7c spells an emptied verbatim line, and the
+        // same way the reference-image snapshot already does.
+        if (str_contains($text, "\n")) {
+            $lines = explode("\n", $text);
+            foreach ($lines as $index => $line) {
+                if ($line === '') {
+                    $lines[$index] = '%%';
+                }
+            }
+            $text = implode("\n", $lines);
+        }
+
         if (BracketScanner::rawRunCloses($text)) {
             return $text;
         }
@@ -3498,6 +4465,22 @@ class CarveRenderer implements RendererInterface
     protected function isAttrIdentifier(string $text): bool
     {
         return preg_match('/^[A-Za-z_][\w-]*$/', $text) === 1;
+    }
+
+    protected function isExplicitIdOrClassIdentifier(string $text): bool
+    {
+        return preg_match('/^[A-Za-z0-9_][\w-]*$/', $text) === 1;
+    }
+
+    /**
+     * Whether a name can be written as a BOOLEAN attribute - a bare word with
+     * no value. Narrower than isAttrIdentifier by exactly one character: a
+     * leading `_` is legal in an id, a class and a key, and refused here,
+     * because `{_x_}` is a forced underline (carve#1450).
+     */
+    protected function isBooleanAttrName(string $text): bool
+    {
+        return preg_match('/^[A-Za-z][\w-]*$/', $text) === 1;
     }
 
     protected function quoteAttrValue(string $value): string

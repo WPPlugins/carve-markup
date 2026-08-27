@@ -53,6 +53,7 @@ class Plugin
         // Whole-post "render as Carve" mode (per-post meta toggle).
         (new PostMode())->register();
         add_filter('the_content', [$this, 'maybeRenderPost'], 9);
+        (new SourceFooter())->register();
         if (!empty($settings['enable_excerpts'])) {
             add_filter('get_the_excerpt', [$this, 'maybeRenderExcerpt'], 9);
         }
@@ -293,11 +294,21 @@ class Plugin
         }
 
         $safe = self::safeForAuthor((int)$post->post_author);
-        $cached = RenderCache::read($post->ID, $safe);
-        if ($cached !== null) {
-            $rendered = $cached;
+
+        // A feed reader runs none of this plugin's JavaScript, so the
+        // interactive render hands it empty hydration containers where the
+        // diagrams were. The feed context renders the same document in static
+        // mode, which degrades each one to its source as a code block.
+        //
+        // The cache is skipped in BOTH directions on purpose: it stores the
+        // interactive render for the 'post' context, so reading it here would
+        // serve exactly the markup this avoids, and writing to it would put
+        // feed markup on the page.
+        if (function_exists('is_feed') && is_feed()) {
+            $rendered = $this->converter->toHtml($post->post_content, 'feed', null, $safe);
         } else {
-            $rendered = $this->converter->toHtml($post->post_content, 'post', null, $safe);
+            $cached = RenderCache::read($post->ID, $safe);
+            $rendered = $cached ?? $this->converter->toHtml($post->post_content, 'post', null, $safe);
         }
 
         // Carve already produced block HTML; keep wpautop away from it.
@@ -399,6 +410,10 @@ class Plugin
             // Default mode when a Carve block is opened.
             'startMode' => Settings::get('visual_editor_mode') === 'enabled_default' ? 'visual' : 'write',
             'savedCarveBlocks' => $this->savedCarveBlocks(),
+            'toDocumentUrl' => get_the_ID() > 0 ? wp_nonce_url(
+                admin_url('admin-post.php?action=wpcarve_to_document&post=' . (int)get_the_ID()),
+                'wpcarve_to_document_' . (int)get_the_ID(),
+            ) : '',
         ]);
     }
 

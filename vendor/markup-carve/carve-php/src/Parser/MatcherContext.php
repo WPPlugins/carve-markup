@@ -15,9 +15,18 @@ final class MatcherContext
      * @param array<string, mixed> $config
      */
     public function __construct(
-        private readonly BlockParser $blockParser,
-        private readonly InlineParser $inlineParser,
-        private readonly array $config = [],
+        /**
+         * @readonly
+         */
+        private BlockParser $blockParser,
+        /**
+         * @readonly
+         */
+        private InlineParser $inlineParser,
+        /**
+         * @readonly
+         */
+        private array $config = [],
     ) {
     }
 

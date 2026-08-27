@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Parser\Block;
 
 use MarkupCarve\Carve\Node\Block\TableCell;
-use MarkupCarve\Carve\Parser\BlockParser;
 use MarkupCarve\Carve\Parser\Utility\AttributeParser;
 use MarkupCarve\Carve\Util\StringUtil;
 
@@ -62,19 +61,6 @@ class TableParser
             return false;
         }
 
-        // An UNTERMINATED verbatim run in a cell does not un-make the row. A row
-        // is split into cells at BLOCK level, before any inline parsing runs -
-        // which is what lets a separator row work at all - so a run that never
-        // closes is an inline fact reported inside a cell that already exists.
-        // Requiring the closing `|` to sit outside every run asked an inline
-        // question at block level, and answered it the one way no other
-        // malformed inline is answered anywhere in Carve: by dissolving the
-        // block. It also contradicted this same parser one line down, where the
-        // identical row under a header separator was a table
-        // (markup-carve/carve#1284).
-        //
-        // The closing pipe is a DELIMITER either way: splitCells() removes it
-        // before it scans for runs, so no code span can swallow it.
         return true;
     }
 
@@ -150,12 +136,22 @@ class TableParser
      */
     public function isSeparatorRow(string $line): bool
     {
+        return $this->analyzeSeparatorRow($line) !== null;
+    }
+
+    /**
+     * Validate and decode a header separator in one cell split.
+     *
+     * @return array{alignments: list<string>, widths: list<int>}|null
+     */
+    public function analyzeSeparatorRow(string $line): ?array
+    {
         // Trailing whitespace after the closing pipe is insignificant.
         $line = rtrim($line, " \t");
 
         $len = strlen($line);
         if ($len < 2 || $line[0] !== '|' || $line[$len - 1] !== '|') {
-            return false;
+            return null;
         }
 
         // Every cell must be a delimiter cell: optional whitespace, an optional
@@ -164,15 +160,28 @@ class TableParser
         // the row -- it is then an ordinary data row (matches carve-js/carve-rs).
         $cells = $this->parseTableCells($line);
         if ($cells === []) {
-            return false;
+            return null;
         }
+        $alignments = [];
+        $widths = [];
         foreach ($cells as $cell) {
             if (preg_match('/^ *:?-+:? *$/', $cell) !== 1) {
-                return false;
+                return null;
             }
+            $trimmed = trim($cell, ' ');
+            if (str_starts_with($trimmed, ':') && str_ends_with($trimmed, ':')) {
+                $alignments[] = TableCell::ALIGN_CENTER;
+            } elseif (str_ends_with($trimmed, ':')) {
+                $alignments[] = TableCell::ALIGN_RIGHT;
+            } elseif (str_starts_with($trimmed, ':')) {
+                $alignments[] = TableCell::ALIGN_LEFT;
+            } else {
+                $alignments[] = TableCell::ALIGN_DEFAULT;
+            }
+            $widths[] = substr_count($cell, '-');
         }
 
-        return true;
+        return ['alignments' => $alignments, 'widths' => $widths];
     }
 
     /**
@@ -266,32 +275,6 @@ class TableParser
         $line = $this->stripRowAttributes($line);
         $line = rtrim($line, " \t");
 
-        // AN ESCAPED CLOSING PIPE IS CONTENT, NOT THE TERMINATOR
-        // (markup-carve/carve#1293). Chopping the last byte unconditionally
-        // assumed the row's final `|` was always a delimiter. On `| a b \|` it
-        // took the ESCAPED pipe as the terminator and left the backslash
-        // orphaned at the end of the cell, where the inline parser read it as a
-        // hard break - so the row rendered `a b <br>` and the literal pipe the
-        // author asked for was gone.
-        //
-        // The deciding fact is that this splitter was never escape-blind: the
-        // scan below already honors `\|` mid-cell, so `| a \| b | c |` has
-        // always given `a | b` + `c`. The escape was respected at every position
-        // except the last one, which is a position exception with nothing behind
-        // it. `\|` is also the only way to put a literal pipe in a cell, so
-        // under the terminator reading it stopped working in exactly the place
-        // an author most naturally reaches for it.
-        //
-        // PARITY, not "is the previous byte a backslash". A doubled `\\` is an
-        // escaped BACKSLASH, which leaves the `|` after it unescaped and
-        // therefore still the terminator: `| a b \\|` closes the row and the
-        // cell holds a single `\`. Only an ODD run of backslashes escapes the
-        // pipe. Counting the run is what tells the two apart.
-        //
-        // The row is still a table either way. `isTableRow()` asks whether the
-        // line ends with the `|` BYTE and an escaped pipe is one, which is why
-        // this stays a cell-splitting question and no row detection changes
-        // here; carve-js reaches a table by the same route.
         $line = $this->closingPipeIsEscaped($line)
             ? substr($line, 1)
             : substr($line, 1, -1);
@@ -516,28 +499,22 @@ class TableParser
             // payload must be valid attribute syntax (§15) -- otherwise the `{`
             // stays literal content.
             $markerLength = $this->cellMarkerRunLength($cellContent);
-            if (($cellContent[$markerLength] ?? '') === '{') {
-                $afterMarker = substr($cellContent, $markerLength);
-                $end = $this->findCellAttrEnd($afterMarker);
-                if ($end !== null) {
-                    $inner = substr($afterMarker, 1, $end - 1);
-                    if (
-                        $inner !== ''
-                        && !$this->isInlineMarker($inner)
-                        && AttributeParser::isValidInlinePayload($inner)
-                    ) {
-                        $attributes = $inner;
-                        $marker = substr($cellContent, 0, $markerLength);
-                        $rest = substr($afterMarker, $end + 1);
-                        // The slot between a cell attribute block and the
-                        // cell content is `data_cell`'s own `{space}` run
-                        // (PART 7), not a fresh one - so it takes a space and
-                        // a tab after `{...}` is content, exactly as it is
-                        // after a bare `|`.
-                        $content = ltrim($rest, ' ');
-                        $cellOffset += $markerLength + $end + 1 + (strlen($rest) - strlen($content));
-                    }
-                }
+            $blockEnd = $this->cellAttrBlockEnd($cellContent, $markerLength);
+            // PART 9 §5 T11: the block is part of the marker run, and the run
+            // ends at a space. Glued to the content it is not a block at all,
+            // so the braces reach the output - which is also what
+            // `cellMarkerRunLength()` decided about the markers ahead of it.
+            if ($blockEnd !== null && ($cellContent[$blockEnd] ?? '') === ' ') {
+                $attributes = substr($cellContent, $markerLength + 1, $blockEnd - $markerLength - 2);
+                $marker = substr($cellContent, 0, $markerLength);
+                $rest = substr($cellContent, $blockEnd);
+                // The slot between a cell attribute block and the
+                // cell content is `data_cell`'s own `{space}` run
+                // (PART 7), not a fresh one - so it takes a space and
+                // a tab after `{...}` is content, exactly as it is
+                // after a bare `|`.
+                $content = ltrim($rest, ' ');
+                $cellOffset += $blockEnd + (strlen($rest) - strlen($content));
             }
 
             $result[] = [
@@ -576,11 +553,101 @@ class TableParser
     public function cellMarkerRunLength(string $cell): int
     {
         $length = ($cell[0] ?? '') === '=' ? 1 : 0;
-        if (isset(BlockParser::TABLE_ALIGNMENT_MARKERS[$cell[$length] ?? ''])) {
+        $start = $length;
+        while (isset($cell[$length]) && str_contains('<>~^v?', $cell[$length])) {
             $length++;
         }
 
-        return $length;
+        $inheritedHorizontal = $length - $start === 2
+            && ($cell[$start] ?? '') === '?'
+            && str_contains('^~v', $cell[$start + 1] ?? '');
+        $horizontal = false;
+        $vertical = false;
+        $valid = !str_contains('^v', $cell[$start] ?? '')
+            && !(($cell[$start] ?? '') === '~' && str_contains('<>', $cell[$start + 1] ?? ''));
+        for ($i = $start; $i < $length; $i++) {
+            $marker = $cell[$i];
+            if ($marker === '?') {
+                if ($inheritedHorizontal && $i === $start) {
+                    continue;
+                }
+                $valid = false;
+
+                break;
+            }
+            if ($marker === '~' && !$horizontal && !$vertical && isset($cell[$i + 1]) && str_contains('<>', $cell[$i + 1])) {
+                $vertical = true;
+            } elseif (str_contains('<>~', $marker)) {
+                if (!$horizontal) {
+                    $horizontal = true;
+                } elseif ($marker === '~' && !$vertical) {
+                    $vertical = true;
+                } else {
+                    $valid = false;
+
+                    break;
+                }
+            } elseif (!$vertical) {
+                $vertical = true;
+            } else {
+                $valid = false;
+
+                break;
+            }
+        }
+
+        // The alignment part of the run, kept only when it is a valid run.
+        // Rejected, it falls back to the kind marker alone - and PART 9 §5 T11
+        // then decides whether even that survives, because the run is ATOMIC:
+        // with nothing to terminate it, the `=` is content too.
+        $runEnd = $length === $start || (!$valid || (!$horizontal && !$inheritedHorizontal))
+            ? $start
+            : $length;
+
+        // PART 9 §5 T11: A MARKER RUN ENDS AT A SPACE. The kind marker, the
+        // alignment run and the attribute block are one run, and a cell
+        // carrying any of them must follow it with one literal space. Without
+        // it there is no run and every character of it is content, so
+        // `|=hot= |` is the highlight its author wrote rather than a header
+        // cell holding `hot=`. The closing pipe is not a terminator (`|= |` is
+        // the empty header cell) and neither is a tab, which PART 7 gives no
+        // padding role inline.
+        $afterBlock = $this->cellAttrBlockEnd($cell, $runEnd) ?? $runEnd;
+        if ($afterBlock === 0) {
+            // No marker and no block: the unpadded cell is unchanged.
+            return 0;
+        }
+        if (($cell[$afterBlock] ?? '') !== ' ') {
+            return 0;
+        }
+
+        return $runEnd;
+    }
+
+    /**
+     * End offset of a valid `{...}` attribute block glued at `$from`, or null
+     * when there is none there.
+     *
+     * The block is part of the cell's marker run (PART 9 §5 T10/T11), so both
+     * the run measurement and the cell reader ask this the same way. A rule
+     * spelled twice drifts, and this one is already read from two places.
+     */
+    public function cellAttrBlockEnd(string $cell, int $from): ?int
+    {
+        if (($cell[$from] ?? '') !== '{') {
+            return null;
+        }
+        $rest = substr($cell, $from);
+        $end = $this->findCellAttrEnd($rest);
+        if ($end === null) {
+            return null;
+        }
+        $inner = substr($rest, 1, $end - 1);
+        if ($inner === '' || $this->isInlineMarker($inner) || !AttributeParser::isValidInlinePayload($inner)) {
+            return null;
+        }
+
+        return $from + $end + 1;
     }
 
     /**

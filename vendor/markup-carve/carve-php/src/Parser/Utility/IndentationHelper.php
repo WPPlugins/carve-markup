@@ -50,16 +50,23 @@ class IndentationHelper
      * saturates a value the comparison had already decided. Leave `$cap` null
      * where the NUMBER itself is used rather than compared.
      *
+     * FROM AN OFFSET, and counting from column zero there. A walk that peels a
+     * container prefix has to ask this of the rest of the line once per level,
+     * and cutting the rest out to ask costs the line per level - the quadratic
+     * shape markup-carve/carve-php#1463 measured in the heading-reference
+     * prescan. `$at` asks the same question of the same bytes.
+     *
      * @param string $line The line to examine
      * @param int|null $cap Stop the walk once this column is reached
+     * @param int $at Byte offset the run starts at; column zero sits there.
      *
      * @return int The visual column where the first non-whitespace character sits
      */
-    public static function getLeadingColumns(string $line, ?int $cap = null): int
+    public static function getLeadingColumns(string $line, ?int $cap = null, int $at = 0): int
     {
         $col = 0;
         $len = strlen($line);
-        $i = 0;
+        $i = $at;
 
         while ($i < $len && ($cap === null || $col < $cap)) {
             if ($line[$i] === ' ') {
@@ -73,10 +80,32 @@ class IndentationHelper
         }
 
         if (LayoutWork::$on) {
-            LayoutWork::$gate += $i;
+            LayoutWork::$gate += $i - $at;
         }
 
         return $cap !== null && $col > $cap ? $cap : $col;
+    }
+
+    /**
+     * The offset where the whitespace run starting at `$at` ends.
+     *
+     * `ltrim($line, " \t")` spelled as a number, for a walk that would
+     * otherwise cut the tail out of the line once per container level
+     * (markup-carve/carve-php#1463). Same characters, same rule.
+     *
+     * @param string $line The line to examine
+     * @param int $at Byte offset the run starts at
+     *
+     * @return int Offset of the first byte that is neither a space nor a tab
+     */
+    public static function pastLeadingWhitespace(string $line, int $at = 0): int
+    {
+        $len = strlen($line);
+        while ($at < $len && ($line[$at] === ' ' || $line[$at] === "\t")) {
+            $at++;
+        }
+
+        return $at;
     }
 
     /**
@@ -203,22 +232,6 @@ class IndentationHelper
 
     /**
      * Check if a line is blank.
-     *
-     * `blank_line = {whitespace}, newline` over `whitespace = ' ' | '\t'`
-     * (grammar.ebnf PART 2 and PART 7). SPACE and TAB, and nothing else: the
-     * production names two characters, so a line holding any third one is
-     * CONTENT however invisible that character renders.
-     *
-     * This was spelled `trim($line) === ''`, and PHP's default charlist is
-     * `" \t\n\r\0\x0B"` - it also admits U+000B LINE TABULATION and U+0000,
-     * neither of which appears in `whitespace`. A line holding only a vertical
-     * tab therefore ended a paragraph here while carve-rs read it as content
-     * (carve-php#963); the same charlist had already let a vertical tab through
-     * three other slots (carve-php#955). `\n` and `\r` cannot reach a line at
-     * all - the source is split on them first - and `\0` is replaced by U+FFFD
-     * before parsing, so U+000B is the one character the charlist actually
-     * moved. The rule is stated here rather than delegated, so the next
-     * character PHP decides to trim cannot move it again.
      *
      * @param string $line The line to check
      *

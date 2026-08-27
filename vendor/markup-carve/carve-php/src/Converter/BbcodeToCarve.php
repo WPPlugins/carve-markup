@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Converter;
 
+use Closure;
 use InvalidArgumentException;
 use MarkupCarve\Carve\Renderer\Utility\DocumentSentinels;
 
@@ -43,6 +44,27 @@ class BbcodeToCarve
     protected array $codeSentinels = ['', ''];
 
     /**
+     * The preferred first code point of the run picked for the list boundary.
+     *
+     * @var int
+     */
+    protected const BOUNDARY_KEY = 0xE020;
+
+    /**
+     * Stands in for the HARD LIST BOUNDARY (PART 9 §11 N1a) until cleanup() is
+     * over, since cleanup() is what would collapse the three blank lines the
+     * boundary is spelled with.
+     *
+     * PICKED FROM WHAT THE INPUT DOES NOT CONTAIN, like this converter's stash
+     * keys and for the same reason: BBCode is untrusted forum text, so a fixed
+     * marker is a string an author may write, and the expansion would then turn
+     * their text into blank lines.
+     *
+     * @var string
+     */
+    protected string $listBoundary = '';
+
+    /**
      * Convert BBCode to Djot markup
      *
      * @throws \InvalidArgumentException when the input exceeds MAX_INPUT_LENGTH bytes
@@ -55,28 +77,28 @@ class BbcodeToCarve
             );
         }
 
-        $djot = $bbcode;
+        // A U+0000 IN THE INPUT IS REPLACED BY U+FFFD, before anything reads the
+        // text. An importer is the same boundary as an ingest, and PART 12 §21
+        // states it as a SHOULD rather than a MUST because the format being read
+        // may have a rule of its own - BBCode has none, so Carve's applies, and
+        // a converter that emitted the byte was writing source the Carve parser
+        // replaces on read.
+        //
+        // Not the same act as picking the stash key below: a picked key is drawn
+        // from characters the input MAY legitimately carry, so it needs a scan
+        // and a refusal when the private-use area is full. NUL is not a
+        // character this converter may emit at all.
+        $djot = str_replace("\0", "\u{FFFD}", $bbcode);
 
         // Normalize line endings
         $djot = str_replace("\r\n", "\n", $djot);
         $djot = str_replace("\r", "\n", $djot);
         $djot = $this->escapePlainBbcodeText($djot);
 
-        // CODE CONTENT IS LITERAL, and it has to stay literal for the whole
-        // pipeline rather than for one step of it. escapePlainBbcodeText()
-        // stashes code while it escapes and restores before returning, so every
-        // converter below saw the enclosed markup and rewrote it:
-        // [code][b]not bold[/b][/code] came out as a fence containing
-        // *not bold*, which is neither what the author wrote nor BBCode - and
-        // showing markup is most of what [code] is used for on a forum
-        // (markup-carve/carve-php#1206).
-        //
-        // Only the CONTENT is stashed; the tags stay visible so convertCode()
-        // still recognizes the run and builds the fence. The sentinel is
-        // restored at the very END, after cleanup, because cleanup strips
-        // leftover BBCode tags and the content legitimately contains some.
         $codeStash = [];
         $djot = $this->stashCodeContent($djot, $codeStash);
+
+        [$this->listBoundary] = DocumentSentinels::pick($djot, 1, self::BOUNDARY_KEY);
 
         // Links and images first (before basic formatting escapes brackets)
         $djot = $this->convertLinks($djot);
@@ -88,17 +110,27 @@ class BbcodeToCarve
         // Code blocks and inline code
         $djot = $this->convertCode($djot);
 
+        // LISTS BEFORE QUOTES. convertQuotes() is the one pass that PREFIXES
+        // lines, and a pass that runs after it rewrites text whose block
+        // context it cannot see: convertLists() matched straight across the
+        // `> ` prefixes and returned a separator and item lines with none of
+        // them, so a `[list]` inside a `[quote]` wrote an unquoted blank line
+        // into the middle of the quote and one source quote came back as two
+        // - four, with an empty one among them, for two adjacent lists
+        // (markup-carve/carve-php#1619). Converting the list first means the
+        // quote formatter below prefixes FINISHED Carve source, which is the
+        // only text it can prefix correctly.
+        $djot = $this->convertLists($djot);
+
         // Quotes
         $djot = $this->convertQuotes($djot);
-
-        // Lists
-        $djot = $this->convertLists($djot);
 
         // Other elements
         $djot = $this->convertOther($djot);
 
         // Clean up
         $djot = $this->cleanup($djot);
+        $djot = $this->expandListBoundaries($djot);
 
         $djot = $this->restoreCodeContent($djot, $codeStash);
 
@@ -138,33 +170,24 @@ class BbcodeToCarve
         [$open, $close] = DocumentSentinels::pick($text, 2, self::STASH_KEY_CODE);
         $this->codeSentinels = [$open, $close];
 
-        $protect = function (array $match) use (&$stash, $open, $close): string {
-            $stash[] = $match[2];
+        $protect = function (bool $trim) use (&$stash, $open, $close): Closure {
+            return function (array $match) use (&$stash, $open, $close, $trim): string {
+                $stash[] = $trim ? trim($match[2]) : $match[2];
 
-            return $match[1] . $open . (count($stash) - 1) . $close . $match[3];
+                return $match[1] . $open . (count($stash) - 1) . $close . $match[3];
+            };
         };
 
         $patterns = [
-            '/(\[code(?:=[^\]]*)?\])(.*?)(\[\/code\])/is',
-            '/(\[(?:c|icode)\])(.*?)(\[\/(?:c|icode)\])/is',
+            '/(\[code(?:=[^\]]*)?\])(.*?)(\[\/code\])/is' => true,
+            '/(\[(?:c|icode)\])(.*?)(\[\/(?:c|icode)\])/is' => false,
         ];
-        foreach ($patterns as $pattern) {
-            $text = preg_replace_callback($pattern, $protect, $text) ?? $text;
+        foreach ($patterns as $pattern => $trim) {
+            $text = preg_replace_callback($pattern, $protect($trim), $text) ?? $text;
         }
 
-        // [noparse] has no Carve construct to become. Its whole effect is "the
-        // enclosed text is literal", so the TAGS are consumed and the content
-        // is escaped to stay literal - the same treatment ordinary text gets.
-        // Keeping the tags emitted them into the output verbatim, and the
-        // cleanup pass then ate the closer, leaving an unbalanced `[noparse]`
-        // in a document that has no such construct (markup-carve/carve-php#1209).
-        // The content is already escaped: escapePlainBbcodeText() ran over the
-        // whole document before this, and it does not stash [noparse]. Escaping
-        // again here doubled the backslash - `a *b* c` became `a \\*b* c`,
-        // which renders a literal backslash AND the bold it was meant to
-        // prevent. So the content is stashed as it stands and only the tags go.
         $dropTags = function (array $match) use (&$stash, $open, $close): string {
-            $stash[] = $match[1];
+            $stash[] = $this->escapeLineInitialBlockSyntax($match[1]);
 
             return $open . (count($stash) - 1) . $close;
         };
@@ -174,6 +197,17 @@ class BbcodeToCarve
 
     /**
      * Put the code content back, after every pass that could rewrite it.
+     *
+     * ONE PASS IS NOT ENOUGH WHEN THE RUNS NEST. stashCodeContent() hides the
+     * two families in turn - the code runs first, [noparse] second - so a
+     * [noparse] body can hold a key that was spliced in moments earlier, and a
+     * single preg_replace_callback continues scanning AFTER each replacement
+     * and never looks at what it just wrote. The raw private-use pair reached
+     * the output for `[noparse][code]x[/code][/noparse]`, which is a sentinel
+     * escaping into user-visible text (markup-carve/carve-php#1611).
+     *
+     * Restoring in a bounded loop closes it. carve-js does the same in
+     * `stashLiteralRuns` (markup-carve/carve-js#1375).
      *
      * @param string $text
      * @param array<int, string> $stash
@@ -185,12 +219,101 @@ class BbcodeToCarve
         }
 
         [$open, $close] = $this->codeSentinels;
+        $pattern = '/' . preg_quote($open, '/') . '(\d+)' . preg_quote($close, '/') . '/u';
 
-        return preg_replace_callback(
-            '/' . preg_quote($open, '/') . '(\d+)' . preg_quote($close, '/') . '/u',
-            fn (array $match): string => $stash[(int)$match[1]],
-            $text,
-        ) ?? $text;
+        // The bound is the number of stashed spans, hoisted out of the loop
+        // condition: every pass that changes the text consumes at least one
+        // span, so no input can spin, and a pass that changes nothing breaks.
+        $bound = count($stash);
+
+        $restored = $text;
+        for ($pass = 0; $pass <= $bound; $pass++) {
+            $subject = $restored;
+            // MATCHED WITH OFFSETS, so each restored body can be given the
+            // BLOCK CONTEXT of the line its key sits on. A stashed body is many
+            // lines and the key standing for it is one, so convertQuotes()
+            // prefixed the key's LINE and lines 2..n of the body arrived
+            // afterwards at column 0 - outside the quote, and outside the fence
+            // convertCode() built around it. One quoted code run came back as
+            // two empty quoted fences with the body's own text parsed as markup
+            // between them (markup-carve/carve-php#1620).
+            $put = function (array $match) use ($stash, $subject): string {
+                $body = $stash[(int)$match[1][0]] ?? '';
+
+                return $this->indentToBlockContext($body, $this->blockPrefixAt($subject, (int)$match[0][1]));
+            };
+
+            $next = preg_replace_callback($pattern, $put, $restored, -1, $count, PREG_OFFSET_CAPTURE) ?? $restored;
+            if ($next === $restored) {
+                break;
+            }
+
+            $restored = $next;
+        }
+
+        return $restored;
+    }
+
+    /**
+     * The BLOCK PREFIX the line at that offset carries.
+     *
+     * The leading run of block-quote markers and indentation, and nothing else:
+     * what a container puts in front of EVERY line it holds, so a payload that
+     * gains lines can be given the same. Text further along the line is that
+     * line's content and is not repeated - an inline code span sits mid-line
+     * and its continuation belongs under the block, not under the words in
+     * front of it.
+     *
+     * A payload landing at column 0 gets an empty prefix, which is what it had.
+     *
+     * @param string $subject
+     * @param int $offset
+     */
+    protected function blockPrefixAt(string $subject, int $offset): string
+    {
+        $lineStart = strrpos(substr($subject, 0, $offset), "\n");
+        $lineStart = $lineStart === false ? 0 : $lineStart + 1;
+        // SCANNED RATHER THAN MATCHED. The equivalent pattern can match the
+        // empty string, so it matches at every offset and a guard on its return
+        // value would be a check that cannot fail. A scan bounded by the key's
+        // own offset states the same rule and has no branch that cannot be
+        // reached.
+        $prefix = '';
+        for ($at = $lineStart; $at < $offset; $at++) {
+            $char = $subject[$at];
+            if ($char !== ' ' && $char !== "\t" && $char !== '>') {
+                break;
+            }
+            $prefix .= $char;
+        }
+
+        return $prefix;
+    }
+
+    /**
+     * Give every line after the first the prefix its block context carries.
+     *
+     * A BLANK LINE TAKES THE PREFIX WITHOUT ITS TRAILING SPACE. Inside a fence
+     * the prefix's own trailing space would be content - a blank line of code
+     * would come back holding one - and `>` alone quotes an empty line just as
+     * `> ` does.
+     *
+     * @param string $body
+     * @param string $prefix
+     */
+    protected function indentToBlockContext(string $body, string $prefix): string
+    {
+        if ($prefix === '' || !str_contains($body, "\n")) {
+            return $body;
+        }
+
+        $lines = explode("\n", $body);
+        $out = (string)array_shift($lines);
+        foreach ($lines as $line) {
+            $out .= "\n" . ($line === '' ? rtrim($prefix) : $prefix . $line);
+        }
+
+        return $out;
     }
 
     protected function escapePlainBbcodeText(string $bbcode): string
@@ -302,20 +425,27 @@ class BbcodeToCarve
 
     protected function convertCode(string $text): string
     {
+        // THE BODY IS A KEY BY NOW, not the author's text. stashCodeContent()
+        // runs before every converter, so a trim here has no whitespace to find
+        // and the newlines it used to remove sit inside the stash - which is why
+        // it moved there rather than being kept in both places
+        // (markup-carve/carve-php#1612). One rule, one spelling: a trim left
+        // here would be a check that cannot fail.
+        //
         // [code=lang]...[/code] -> ```lang\n...\n```
         $text = preg_replace_callback(
             '/\[code=([^\]]+)\](.*?)\[\/code\]/is',
             // Neutralize a leading `=` in the [code=..] language so untrusted
             // Bbcode cannot mint a Carve `=html` raw-HTML block (live HTML under
             // the default renderer). `[code= =html]` -> inert ```html block.
-            fn ($m) => "\n\n```" . ltrim(ltrim(strtolower(trim($m[1])), '=')) . "\n" . trim($m[2]) . "\n```\n\n",
+            fn ($m) => "\n\n```" . ltrim(ltrim(strtolower(trim($m[1])), '=')) . "\n" . $m[2] . "\n```\n\n",
             $text,
         ) ?? $text;
 
         // [code]...[/code] -> ```\n...\n```
         $text = preg_replace_callback(
             '/\[code\](.*?)\[\/code\]/is',
-            fn ($m) => "\n\n```\n" . trim($m[1]) . "\n```\n\n",
+            fn ($m) => "\n\n```\n" . $m[1] . "\n```\n\n",
             $text,
         ) ?? $text;
 
@@ -406,7 +536,11 @@ class BbcodeToCarve
     {
         $content = trim($content);
         $lines = explode("\n", $content);
-        $quoted = array_map(fn ($line) => '> ' . $line, $lines);
+        // A BLANK LINE IN THE QUOTE IS PREFIXED WITH THE BARE MARKER. `> ` is
+        // the same block to the parser, but the trailing space is whitespace
+        // the author did not write, and inside a fence in the quote it would be
+        // content rather than layout.
+        $quoted = array_map(fn ($line) => $line === '' ? '>' : '> ' . $line, $lines);
 
         // Ensure blank line before blockquote for proper Djot block separation
         $output = "\n\n" . implode("\n", $quoted) . "\n";
@@ -483,57 +617,190 @@ class BbcodeToCarve
         return trim($output);
     }
 
+    /**
+     * Convert every BBCode list, at any depth, into Carve list source.
+     */
     protected function convertLists(string $text): string
     {
-        // Ordered list [list=1]...[/list]
-        $text = preg_replace_callback(
-            '/\[list=1\](.*?)\[\/list\]/is',
-            function ($m) {
-                $content = $m[1];
-                $counter = 1;
-                $content = preg_replace_callback(
-                    '/\[\*\](.*?)(?=\[\*\]|\z)/is',
-                    function ($item) use (&$counter) {
-                        $text = trim($item[1]);
+        $length = strlen($text);
+        $i = 0;
+        /** @var array<int, string> $contents */
+        $contents = [''];
+        /** @var array<int, bool> $ordered */
+        $ordered = [false];
+        // Where each level's last folded list block ENDED, so an adjacent
+        // sibling can be recognized by there being nothing but whitespace since.
+        /** @var array<int, int|null> $listEnded */
+        $listEnded = [null];
+        $top = 0;
 
-                        return $counter++ . '. ' . $text . "\n";
-                    },
-                    $content,
-                );
+        while ($i < $length) {
+            if (preg_match('/\G\[list(?:=([^\]]*))?\]/i', $text, $m, 0, $i) === 1) {
+                $contents[] = '';
+                $ordered[] = ($m[1] ?? '') !== '';
+                $listEnded[] = null;
+                $top++;
+                $i += strlen($m[0]);
 
-                // Ensure blank line before list for proper Djot block separation
-                return "\n\n" . $content . "\n";
-            },
-            $text,
-        ) ?? $text;
+                continue;
+            }
 
-        // Unordered list [list]...[/list]. Alternate the bullet marker per
-        // list so that two adjacent lists stay distinct in Carve (same-marker
-        // lists separated only by a blank line merge into one).
-        $bulletIndex = 0;
-        $text = preg_replace_callback(
-            '/\[list\](.*?)\[\/list\]/is',
-            function ($m) use (&$bulletIndex) {
-                $marker = $bulletIndex % 2 === 0 ? '-' : '*';
-                $bulletIndex++;
-                $content = $m[1];
-                $content = preg_replace_callback(
-                    '/\[\*\](.*?)(?=\[\*\]|\z)/is',
-                    function ($item) use ($marker) {
-                        $text = trim($item[1]);
+            if (preg_match('/\G\[\/list\]/i', $text, $m, 0, $i) === 1) {
+                $i += strlen($m[0]);
+                if ($top > 0) {
+                    $block = $this->formatAsList($contents[$top], $ordered[$top]);
+                    array_pop($contents);
+                    array_pop($ordered);
+                    array_pop($listEnded);
+                    $top--;
+                    $contents[$top] = $this->appendListBlock($contents[$top], $block, $top === 0, $listEnded[$top]);
+                    $listEnded[$top] = strlen($contents[$top]);
+                }
+                // A stray `[/list]` with no open list is dropped.
 
-                        return $marker . ' ' . $text . "\n";
-                    },
-                    $content,
-                );
+                continue;
+            }
 
-                // Ensure blank line before list for proper Carve block separation
-                return "\n\n" . $content . "\n";
-            },
-            $text,
-        ) ?? $text;
+            $contents[$top] .= $text[$i];
+            $i++;
+        }
 
-        return $text;
+        while ($top > 0) {
+            $block = $this->formatAsList($contents[$top], $ordered[$top]);
+            array_pop($contents);
+            array_pop($ordered);
+            array_pop($listEnded);
+            $top--;
+            $contents[$top] = $this->appendListBlock($contents[$top], $block, $top === 0, $listEnded[$top]);
+            $listEnded[$top] = strlen($contents[$top]);
+        }
+
+        return $contents[0];
+    }
+
+    /**
+     * Append a formatted list block to the buffer that holds it, parted from an
+     * ADJACENT SIBLING list by the hard list boundary.
+     *
+     * @param string $buffer
+     * @param string $block
+     * @param bool $topLevel
+     * @param int|null $previousListEnd Where this buffer's last list block ended, if it has one.
+     */
+    protected function appendListBlock(string $buffer, string $block, bool $topLevel, ?int $previousListEnd): string
+    {
+        if ($previousListEnd !== null && trim(substr($buffer, $previousListEnd)) === '') {
+            return substr($buffer, 0, $previousListEnd) . "\n" . $this->listBoundary . "\n" . $block . "\n";
+        }
+
+        // The trailing whitespace the tags left behind is dropped first, so the
+        // separator is the one this decides rather than that plus whatever the
+        // source laid out: a blank line at the top level, and a SINGLE newline
+        // for a list nested in an item, where a blank line would make the
+        // holding list loose and wrap every item in a paragraph.
+        return rtrim($buffer, " \t\n") . ($topLevel ? "\n\n" : "\n") . $block . "\n";
+    }
+
+    /**
+     * Format one list's content as Carve list source.
+     *
+     * @param string $content The text between this list's own tags, with every nested list already formatted.
+     * @param bool $ordered
+     */
+    protected function formatAsList(string $content, bool $ordered): string
+    {
+        if (preg_match_all('/\[\*\](.*?)(?=\[\*\]|\z)/is', $content, $matches) === 0) {
+            // A list holding no item is not a list. Its text is kept, so
+            // nothing the author wrote leaves with the tags.
+            return trim($content);
+        }
+
+        $items = [];
+        $loose = false;
+        $counter = 1;
+        foreach ($matches[1] as $raw) {
+            $body = trim($raw);
+            // A BLANK LINE INSIDE AN ITEM MAKES THE LIST LOOSE, and a loose
+            // list parts its items with one too - otherwise the second item
+            // abuts the first item's second paragraph and reads as part of it.
+            if (preg_match('/\n[ \t]*\n/', $body) === 1) {
+                $loose = true;
+            }
+            $items[] = $this->indentItemBody($ordered ? $counter++ . '. ' : '- ', $body);
+        }
+
+        return implode($loose ? "\n\n" : "\n", $items);
+    }
+
+    /**
+     * Write one item, with its continuation lines at the item's CONTENT COLUMN.
+     *
+     * The item callback used to write the body as it stood, so every line after
+     * the first landed at column 0. There a blank line ENDS THE LIST and the
+     * `[*]` after it is just a line of the paragraph that follows, so a
+     * two-item list came back as one item plus a paragraph that had swallowed
+     * the second (markup-carve/carve-php#1623). PART 9 §11: a continuation line
+     * belongs to the item when it reaches the item's content column, which is
+     * where the marker ends.
+     *
+     * A blank line is written EMPTY rather than as the indent, because inside a
+     * fence in that item the indent would be content rather than layout.
+     *
+     * @param string $marker
+     * @param string $body
+     */
+    protected function indentItemBody(string $marker, string $body): string
+    {
+        $indent = str_repeat(' ', strlen($marker));
+        $lines = explode("\n", $body);
+        $out = rtrim($marker . (string)array_shift($lines));
+        foreach ($lines as $line) {
+            $out .= "\n" . (trim($line) === '' ? '' : $indent . $line);
+        }
+
+        return $out;
+    }
+
+    /**
+     * Write every boundary sentinel out as the three blank lines it stands for.
+     *
+     * Runs after cleanup(), which is the pass the sentinel exists to survive.
+     * The blank line the layout above left on either side is absorbed, so the
+     * run is exactly three however the two lists were laid out.
+     *
+     * WHATEVER PREFIX ENDED UP TO THE SENTINEL'S LEFT is what the three lines
+     * carry, rather than their being written as bare blank lines: inside a
+     * block quote three EMPTY lines end the quote and drop the second list out
+     * of it. The HTML importer's expansion answers the same question the same
+     * way (markup-carve/carve-php#1598).
+     *
+     * @param string $text
+     */
+    protected function expandListBoundaries(string $text): string
+    {
+        if ($this->listBoundary === '' || !str_contains($text, $this->listBoundary)) {
+            return $text;
+        }
+
+        $expanded = [];
+        foreach (explode("\n", $text) as $line) {
+            $at = strpos($line, $this->listBoundary);
+            if ($at === false) {
+                $expanded[] = $line;
+
+                continue;
+            }
+
+            $prefix = rtrim(substr($line, 0, $at));
+            if ($expanded !== [] && rtrim((string)end($expanded)) === $prefix) {
+                array_pop($expanded);
+            }
+            $expanded[] = $prefix;
+            $expanded[] = $prefix;
+            $expanded[] = $prefix;
+        }
+
+        return implode("\n", $expanded);
     }
 
     protected function convertOther(string $text): string

@@ -53,12 +53,30 @@ namespace MarkupCarve\Carve\Ast;
 final class SourceSpan
 {
     public function __construct(
-        public readonly int $startLine,
-        public readonly int $endLine,
-        public readonly int $startColumn,
-        public readonly int $endColumn,
-        public readonly int $startOffset,
-        public readonly int $endOffset,
+        /**
+         * @readonly
+         */
+        public int $startLine,
+        /**
+         * @readonly
+         */
+        public int $endLine,
+        /**
+         * @readonly
+         */
+        public int $startColumn,
+        /**
+         * @readonly
+         */
+        public int $endColumn,
+        /**
+         * @readonly
+         */
+        public int $startOffset,
+        /**
+         * @readonly
+         */
+        public int $endOffset,
     ) {
     }
 

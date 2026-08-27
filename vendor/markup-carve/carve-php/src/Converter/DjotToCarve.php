@@ -102,23 +102,6 @@ class DjotToCarve
             'close' => '^}',
         ],
         [
-            // The `[A-Za-z0-9_]` lookarounds are a DELIBERATE DIVERGENCE from
-            // Djot, not a transcription of its rule, and they are the one place
-            // this converter knowingly changes what a document means.
-            //
-            // Djot puts no word boundary on emphasis at all. Its spec says only
-            // that a `_` opens "if it is not directly followed by whitespace"
-            // and closes "if it is not directly preceded by whitespace", so a
-            // strict reader emphasizes an intraword pair - pandoc's Djot reader
-            // turns `snake_case_name` into `snake<em>case</em>name`.
-            //
-            // This converter does not, because the documents it exists for -
-            // notes, READMEs, generated docs - are full of `snake_case`
-            // identifiers no author meant as emphasis, and Carve itself leaves
-            // an intraword `_` literal for that reason (carve-php#417). The
-            // migration is therefore faithful to INTENT rather than to a strict
-            // reading, and the cost is real and silent: a Djot document that
-            // did mean emphasis inside a word loses it with no warning.
             'id' => 'djot-emphasis-underscore',
             'family' => '_',
             'pattern' => '/(?<![A-Za-z0-9_])_(?!\s)((?:(?!\n[ \t]*\n)[^_])+?)(?<!\s)_(?![A-Za-z0-9_])/',
@@ -221,7 +204,7 @@ class DjotToCarve
             $source = substr($source, 0, $editStart) . $replacement . substr($source, $editEnd);
         }
 
-        $carve = $this->normalizePlusBullets($source, $masked);
+        $carve = $this->collapseFalseListBoundaries($this->normalizePlusBullets($source, $masked));
 
         return $this->applyHeadingIdPreservation($carve, $djot);
     }
@@ -380,26 +363,9 @@ class DjotToCarve
     {
         // Stage 1: fenced blocks, line by line.
         $lines = explode("\n", $source);
-        $fenceChar = null;
-        $fenceLen = 0;
-        foreach ($lines as $i => $line) {
-            if ($fenceChar !== null) {
-                if (
-                    preg_match('/^ {0,3}([`~]{3,})[ \t]*$/', $line, $close)
-                    && $close[1][0] === $fenceChar
-                    && strlen($close[1]) >= $fenceLen
-                ) {
-                    $fenceChar = null;
-                    $fenceLen = 0;
-                }
-                $lines[$i] = $this->blanks($line);
-
-                continue;
-            }
-            if (preg_match('/^\s*(`{3,}|~{3,})\s*[a-zA-Z0-9_-]*\s*$/', $line, $open)) {
-                $fenceChar = $open[1][0];
-                $fenceLen = strlen($open[1]);
-                $lines[$i] = $this->blanks($line);
+        foreach ($this->fencedLineMap($lines) as $i => $fenced) {
+            if ($fenced) {
+                $lines[$i] = $this->blanks($lines[$i]);
             }
         }
         $masked = implode("\n", $lines);
@@ -445,6 +411,159 @@ class DjotToCarve
         );
 
         return $masked ?? $source;
+    }
+
+    /**
+     * Which lines belong to a fenced block, opener and closer included?
+     *
+     * Shared by the code mask and the blank-run pass. The mask cannot answer
+     * this question after the fact: it replaces fence content with SPACES and
+     * keeps the newlines, so a masked code line and a blank line look the same.
+     * Anything that has to reason about blankness must consult this map first.
+     *
+     * Every line is read THROUGH its block-quote prefix. A fence written inside
+     * a quote starts its line with the quote marker, not with the delimiter
+     * run, so a test on the raw line recognizes neither the opener nor the
+     * closer and reports the whole block as ordinary text - and the blank-run
+     * pass then rewrites lines that are a code block's own content.
+     *
+     * @param array<int, string> $lines
+     *
+     * @return array<int, bool>
+     */
+    protected function fencedLineMap(array $lines): array
+    {
+        $fenced = [];
+        $fenceChar = null;
+        $fenceLen = 0;
+        foreach ($lines as $i => $line) {
+            [, $content] = $this->quoted($line);
+            if ($fenceChar !== null) {
+                if (
+                    preg_match('/^ {0,3}([`~]{3,})[ \t]*$/', $content, $close)
+                    && $close[1][0] === $fenceChar
+                    && strlen($close[1]) >= $fenceLen
+                ) {
+                    $fenceChar = null;
+                    $fenceLen = 0;
+                }
+                $fenced[$i] = true;
+
+                continue;
+            }
+            if (preg_match('/^\s*(`{3,}|~{3,})\s*[a-zA-Z0-9_-]*\s*$/', $content, $open)) {
+                $fenceChar = $open[1][0];
+                $fenceLen = strlen($open[1]);
+                $fenced[$i] = true;
+
+                continue;
+            }
+            $fenced[$i] = false;
+        }
+
+        return $fenced;
+    }
+
+    /**
+     * Collapse a blank-line run that only Carve reads as a list boundary.
+     */
+    protected function collapseFalseListBoundaries(string $source): string
+    {
+        $lines = explode("\n", $source);
+        $fenced = $this->fencedLineMap($lines);
+        $count = count($lines);
+
+        /** @var array<int, int> $depth */
+        $depth = [];
+        /** @var array<int, string> $content */
+        $content = [];
+        foreach ($lines as $i => $line) {
+            [$depth[$i], $content[$i]] = $this->quoted($line);
+        }
+
+        $result = [];
+        for ($i = 0; $i < $count; $i++) {
+            if ($fenced[$i] || trim($content[$i]) !== '') {
+                $result[] = $lines[$i];
+
+                continue;
+            }
+
+            $here = $depth[$i];
+            $end = $i;
+            while (
+                $end + 1 < $count
+                && !$fenced[$end + 1]
+                && trim($content[$end + 1]) === ''
+                && $depth[$end + 1] === $here
+            ) {
+                $end++;
+            }
+
+            $next = $end + 1;
+            if (
+                $end - $i + 1 >= 3
+                && $next < $count
+                && !$fenced[$next]
+                && $depth[$next] === $here
+                && $this->isMarkerLine($content[$next])
+            ) {
+                $above = -1;
+                for ($k = $i - 1; $k >= 0; $k--) {
+                    if (trim($content[$k]) !== '') {
+                        $above = $k;
+
+                        break;
+                    }
+                }
+                if (
+                    $above >= 0
+                    && $depth[$above] === $here
+                    && ($this->isMarkerLine($content[$above]) || preg_match('/^[ \t]/', $content[$above]))
+                ) {
+                    $result[] = $lines[$i];
+                    $i = $end;
+
+                    continue;
+                }
+            }
+
+            for ($k = $i; $k <= $end; $k++) {
+                $result[] = $lines[$k];
+            }
+            $i = $end;
+        }
+
+        return implode("\n", $result);
+    }
+
+    /**
+     * Split a line into its block-quote depth and the content inside it.
+     *
+     * A prefix is a run of `>` markers, each optionally followed by one space
+     * and repeatable for nesting, so `> > text` is depth 2 holding `text` and a
+     * lone `>` is a blank line one level in.
+     *
+     * @return array{0: int, 1: string}
+     */
+    protected function quoted(string $line): array
+    {
+        $depth = 0;
+        while (preg_match('/^[ \t]*>[ ]?/', $line, $prefix)) {
+            $depth++;
+            $line = substr($line, strlen($prefix[0]));
+        }
+
+        return [$depth, $line];
+    }
+
+    /**
+     * Does the line open a list item: a bullet, or an ordered marker, followed
+     * by a space and content?
+     */
+    protected function isMarkerLine(string $line): bool
+    {
+        return (bool)preg_match('/^[ \t]*(?:[-*+]|[0-9A-Za-z]+[.)])[ \t]+\S/', $line);
     }
 
     protected function maskProtectedInlineForms(string $masked): string
