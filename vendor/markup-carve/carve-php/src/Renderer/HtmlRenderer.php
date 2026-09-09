@@ -1473,6 +1473,11 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected function renderListItem(ListItem $node, bool $tight = true): string
     {
         $attrs = $this->renderAttributes($node);
+        // PART 10 section 11. Structural, so it leads the authored attributes.
+        $state = $node->getAuthoredTaskState();
+        if ($state !== null) {
+            $attrs = ' data-task-state="' . $this->escapeAttribute($state) . '"' . $attrs;
+        }
 
         // Render the item's direct children individually so paragraph
         // tightness can be applied per child. In a TIGHT item every top-level
@@ -2106,9 +2111,9 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             return $this->escape($rawRef);
         }
 
-        $attrs = $this->renderAttributesExcluding($node, ['href']);
         $href = $node->getDestination();
         $title = $node->getTitle();
+        $attrs = $this->renderAttributesExcluding($node, $title === null ? ['href'] : ['href', 'title']);
 
         // Always-on baseline: blank dangerous URL schemes (independent of safe
         // mode). Safe mode may then apply stricter (allowlist) URL policy.
@@ -2175,10 +2180,10 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             return $this->escape($rawRef);
         }
 
-        $attrs = $this->renderAttributesExcluding($node, ['src']);
         $alt = $this->escapeAttribute($node->getAlt());
         $src = $node->getSource();
         $title = $node->getTitle();
+        $attrs = $this->renderAttributesExcluding($node, $title === null ? ['src'] : ['src', 'title']);
 
         // Always-on baseline; safe mode may add stricter URL policy.
         $src = $this->sanitizeUrlBaseline($src);

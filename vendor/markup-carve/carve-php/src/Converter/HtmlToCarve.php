@@ -359,10 +359,13 @@ class HtmlToCarve
         try {
             $diagnostics = $this->inspectImportLoss($html);
             foreach ($this->captionFlattenDiagnostics as $diagnostic) {
-                if (count($diagnostics) >= $this->maxDiagnostics) {
-                    break;
-                }
-                $diagnostics[] = $diagnostic;
+                $this->addImportDiagnostic(
+                    $diagnostics,
+                    $diagnostic->code,
+                    $diagnostic->message,
+                    $diagnostic->severity,
+                    $diagnostic->path ?? '',
+                );
             }
         } finally {
             $this->inspectedCarve = null;
@@ -2920,8 +2923,8 @@ class HtmlToCarve
             // the CONVERSION and read by the INSPECTION, and a path that
             // disagrees drops the row silently, which is the exact failure the
             // rows keyed this way exist to prevent. Every row on the record -
-            // `structure-split`, the dropped `<dd>` and the lone-image
-            // paragraph - was missing on a document with a non-empty `<head>`.
+            // the dropped `<dd>` and the lone-image paragraph - was missing on
+            // a document with a non-empty `<head>`.
             $parentTag = strtolower($parent->tagName);
             if (
                 in_array($parentTag, ['head', 'body'], true)
@@ -5670,12 +5673,16 @@ class HtmlToCarve
                 // direct <input checked> (rendered form) or from data-checked
                 // (TipTap form, where the input is nested in a <label>).
                 $checkbox = '';
+                // Reset per item: a PHP loop variable survives its iteration.
+                $authoredState = null;
                 $checkboxInput = $this->getDirectCheckboxInput($child);
                 if ($isTaskList || $checkboxInput !== null) {
                     $isChecked = $child->hasAttribute('data-checked')
                         ? $child->getAttribute('data-checked') === 'true'
                         : ($checkboxInput?->hasAttribute('checked') ?? false);
-                    $checkbox = $isChecked ? '[x] ' : '[ ] ';
+                    // PART 10 section 11: the box cannot show these four.
+                    $authoredState = $this->readableTaskState($child, $isChecked);
+                    $checkbox = '[' . ($authoredState ?? ($isChecked ? 'x' : ' ')) . '] ';
 
                     // THE POINT OF CONSUMPTION, which is the only place that
                     // knows WHICH input became this marker (carve-php#1705).
@@ -5698,6 +5705,10 @@ class HtmlToCarve
                 }
 
                 $liSkipAttrs = $isTaskList ? ['data-type', 'data-checked'] : [];
+                // Consumed, not dropped as derived - it is half of the state.
+                if ($authoredState !== null) {
+                    $liSkipAttrs[] = 'data-task-state';
+                }
                 $liAttrs = $this->getElementAttributes($child, $liSkipAttrs);
                 $attrToken = $liAttrs !== '' ? '{' . $liAttrs . '}' : '';
 
@@ -6275,6 +6286,20 @@ class HtmlToCarve
         }
 
         return null;
+    }
+
+    /**
+     * The authored task state, where the attribute IS that state: one PART 10
+     * section 11 writes, on an empty box. Anything else is the author's.
+     */
+    protected function readableTaskState(DOMElement $li, bool $isChecked): ?string
+    {
+        if ($isChecked || !$li->hasAttribute('data-task-state')) {
+            return null;
+        }
+        $state = $li->getAttribute('data-task-state');
+
+        return in_array($state, ['-', '_', '>', '?'], true) ? $state : null;
     }
 
     /**

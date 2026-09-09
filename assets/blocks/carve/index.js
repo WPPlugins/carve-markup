@@ -19,7 +19,6 @@
 		ToolbarButton,
 		ToolbarDropdownMenu,
 	} = wp.components;
-	const ServerSideRender = wp.serverSideRender;
 	const { __ } = wp.i18n;
 
 	cfg = cfg || {};
@@ -42,7 +41,7 @@
 	// Innovation A: prefer the in-browser Carve engine for instant preview.
 	// `window.wpCarveEngine` is set by the optional carve-js module bundle
 	// (assets/js/vendor/carve.js). Falls back to the REST render endpoint.
-	function renderPreview( source, done, profile, forceServer, context, bibliography, citationMode ) {
+	function renderPreview( source, done, fail, profile, forceServer, context, bibliography, citationMode ) {
 		const engine = window.wpCarveEngine;
 		const ctx = context || 'post';
 		// The in-browser engine can't apply a WordPress content profile, nor the
@@ -69,7 +68,7 @@
 			data: { carve: source, context: ctx, profile: profile || '', post_id: postId, bibliography: bibliography || [], citation_mode: citationMode || 'numbered' },
 		} )
 			.then( ( res ) => done( res.html || '' ) )
-			.catch( () => done( '' ) );
+			.catch( ( error ) => fail( error.message || cfg.previewError || __( 'Preview failed.', 'carve-markup' ) ) );
 	}
 
 	// Optional Tiptap visual editor. Lazy-loaded as an ES module
@@ -115,15 +114,31 @@
 	function VisualMode( { attributes, setAttributes, approved, onApprove, onExit } ) {
 		const hostRef = useRef( null );
 		const ctlRef = useRef( null );
+		const currentSourceRef = useRef( attributes.carve || '' );
+		const visualRevisionRef = useRef( attributes.carve || '' );
+		const sessionActiveRef = useRef( true );
 		const [ lossy, setLossy ] = useState( null );
 		const [ ready, setReady ] = useState( false );
 		const [ failed, setFailed ] = useState( false );
+		const [ revisionConflict, setRevisionConflict ] = useState( false );
 		// eslint-disable-next-line no-unused-vars
 		const [ tick, setTick ] = useState( 0 );
 
 		useEffect( () => {
+			const current = attributes.carve || '';
+			currentSourceRef.current = current;
+			if ( current !== visualRevisionRef.current ) {
+				setRevisionConflict( true );
+				sessionActiveRef.current = false;
+				ctlRef.current?.destroy();
+				ctlRef.current = null;
+			}
+		}, [ attributes.carve ] );
+
+		useEffect( () => {
 			let active = true;
 			let ctl = null;
+			sessionActiveRef.current = true;
 			// Seed directly from Carve source through carve-grammars' AST loader.
 			// Preservation mode keeps unsupported subtrees source-local and makes an
 			// untouched open/save byte-for-byte lossless, which the old rendered-HTML
@@ -133,12 +148,22 @@
 			}
 			import( /* webpackIgnore: true */ cfg.visualEditor )
 					.then( ( mod ) =>
-						mod.initVisualEditor( hostRef.current, attributes.carve || '', ( carve ) =>
-							setAttributes( { carve } )
-						)
+						mod.initVisualEditor( hostRef.current, visualRevisionRef.current, ( carve ) => {
+							// Undo, collaborative editing, or a revision restore can replace
+							// the block source while the lazy visual editor is still open.
+							// Never overwrite that newer source with a serialization based on
+							// the stale visual snapshot.
+							if ( currentSourceRef.current !== visualRevisionRef.current ) {
+								setRevisionConflict( true );
+								return;
+							}
+							visualRevisionRef.current = carve;
+							currentSourceRef.current = carve;
+							setAttributes( { carve } );
+						} )
 					)
 					.then( ( instance ) => {
-						if ( ! active ) {
+						if ( ! active || ! sessionActiveRef.current ) {
 							instance.destroy();
 							return;
 						}
@@ -180,9 +205,11 @@
 					.catch( () => setFailed( true ) );
 			return () => {
 				active = false;
-				if ( ctl ) {
+				sessionActiveRef.current = false;
+				if ( ctl && ctlRef.current === ctl ) {
 					ctl.destroy();
 				}
+				ctlRef.current = null;
 			};
 			// Mount once per Visual-mode entry; edits flow out via onChange.
 			// eslint-disable-next-line react-hooks/exhaustive-deps
@@ -349,6 +376,11 @@
 					__( 'The visual editor could not preserve the rendered result for these constructs. Edit in the Visual tab anyway, or go back to the Write tab to keep them intact.', 'carve-markup' )
 				),
 				el(
+					'p',
+					{ className: 'description' },
+					__( 'The source comparison below shows the complete serialization and may also include harmless canonical formatting changes.', 'carve-markup' )
+				),
+				el(
 					'pre',
 					{ className: 'wpcarve-ve-diff' },
 					lossy.removed.slice( 0, 15 ).map( ( l, i ) => el( 'div', { key: 'r' + i, className: 'wpcarve-diff-del' }, '- ' + l ) ),
@@ -373,31 +405,43 @@
 				el( Button, { variant: 'secondary', size: 'small', onClick: onExit }, __( 'Back to Write', 'carve-markup' ) )
 			);
 
+		const revisionNotice = revisionConflict &&
+			el(
+				Notice,
+				{ status: 'error', isDismissible: false },
+				__( 'The block source changed outside this Visual session. Your newer revision was kept; reopen Visual mode to edit it.', 'carve-markup' ),
+				' ',
+				el( Button, { variant: 'secondary', size: 'small', onClick: onExit }, __( 'Back to Write', 'carve-markup' ) )
+			);
+
 		return el(
 			'div',
 			{ className: 'wpcarve-ve-wrap' },
 			failNotice,
-			visualToolbar,
-			modal,
+			revisionNotice,
+			revisionConflict ? null : visualToolbar,
+			revisionConflict ? null : modal,
 			el( 'div', {
 				className: 'wpcarve-ve',
 				ref: hostRef,
 				// Keep it mounted (needed to compute the round-trip) but hidden
 				// while the approval modal is up.
-				style: gated ? { display: 'none' } : undefined,
+				style: gated || revisionConflict ? { display: 'none' } : undefined,
 			} )
 		);
 	}
 
 	function Edit( props ) {
 		const { attributes, setAttributes, clientId } = props;
-		const blockProps = useBlockProps( { className: 'wpcarve-block' } );
+		const blockRef = useRef( null );
+		const blockProps = useBlockProps( { className: 'wpcarve-block', ref: blockRef } );
 		const source = attributes.carve || '';
 
 		const hasVisual = !! cfg.visualEditor;
 		const startMode = hasVisual && cfg.startMode === 'visual' ? 'visual' : 'write';
 		const [ mode, setMode ] = useState( startMode );
 		const [ html, setHtml ] = useState( '' );
+		const [ previewError, setPreviewError ] = useState( '' );
 		const [ ingest, setIngest ] = useState( null );
 		const [ tableOpen, setTableOpen ] = useState( false );
 		const [ cols, setCols ] = useState( 3 );
@@ -416,6 +460,42 @@
 		const taRef = useRef( null );
 		const previewRef = useRef( null );
 		const timer = useRef( null );
+
+		useEffect( () => {
+			const syncFullscreen = () => {
+				setFullscreen( document.fullscreenElement === blockRef.current );
+			};
+			document.addEventListener( 'fullscreenchange', syncFullscreen );
+			return () => document.removeEventListener( 'fullscreenchange', syncFullscreen );
+		}, [] );
+
+		// Escape is handled natively when the Fullscreen API is available. Keep
+		// the listener for browsers where the fixed-position fallback is used.
+		useEffect( () => {
+			if ( ! fullscreen || document.fullscreenElement ) {
+				return undefined;
+			}
+			const exitOnEscape = ( event ) => {
+				if ( event.key === 'Escape' ) {
+					setFullscreen( false );
+				}
+			};
+			window.addEventListener( 'keydown', exitOnEscape );
+			return () => window.removeEventListener( 'keydown', exitOnEscape );
+		}, [ fullscreen ] );
+
+		function toggleFullscreen() {
+			if ( document.fullscreenElement ) {
+				document.exitFullscreen();
+				return;
+			}
+			const block = blockRef.current;
+			if ( block && block.requestFullscreen ) {
+				block.requestFullscreen().catch( () => setFullscreen( true ) );
+				return;
+			}
+			setFullscreen( ! fullscreen );
+		}
 
 		const showPreview = mode === 'preview' || mode === 'split';
 		const engine = window.wpCarveEngine;
@@ -446,7 +526,16 @@
 			// in Split stays responsive.
 			let bibliography = [];
 			try { bibliography = attributes.bibliography ? JSON.parse( attributes.bibliography ) : []; } catch ( error ) { bibliography = []; }
-			timer.current = setTimeout( () => renderPreview( source, setHtml, attributes.profile || '', true, 'post', bibliography, attributes.citationMode ), 200 );
+			timer.current = setTimeout( () => renderPreview(
+				source,
+				( rendered ) => { setPreviewError( '' ); setHtml( rendered ); },
+				setPreviewError,
+				attributes.profile || '',
+				true,
+				'post',
+				bibliography,
+				attributes.citationMode
+			), 200 );
 			return () => clearTimeout( timer.current );
 		}, [ source, mode, showPreview, attributes.profile, attributes.bibliography, attributes.citationMode ] );
 
@@ -879,11 +968,12 @@
 					variant: 'tertiary',
 					className: 'wpcarve-fullscreen-toggle',
 					isPressed: fullscreen,
-					onClick: () => setFullscreen( ! fullscreen ),
+					onClick: toggleFullscreen,
 					icon: fullscreen ? 'fullscreen-exit-alt' : 'fullscreen-alt',
-					label: fullscreen ? __( 'Exit full screen', 'carve-markup' ) : __( 'Distraction-free', 'carve-markup' ),
+					label: fullscreen ? __( 'Exit full screen', 'carve-markup' ) : __( 'Full screen', 'carve-markup' ),
 					showTooltip: true,
-				}
+				},
+				fullscreen ? __( 'Exit full screen', 'carve-markup' ) : __( 'Full screen', 'carve-markup' )
 			)
 		);
 
@@ -943,11 +1033,13 @@
 			onScroll: syncScroll,
 		} );
 
-		const previewField = el( 'div', {
-			ref: previewRef,
-			className: 'wpcarve wpcarve-preview',
-			dangerouslySetInnerHTML: { __html: html },
-		} );
+		const previewField = previewError
+			? el( Notice, { status: 'error', isDismissible: false }, previewError )
+			: el( 'div', {
+				ref: previewRef,
+				className: 'wpcarve wpcarve-preview',
+				dangerouslySetInnerHTML: { __html: html },
+			} );
 
 		let body;
 		if ( mode === 'visual' ) {
@@ -974,9 +1066,13 @@
 			&& topLevelBlocks.length === 1
 			&& topLevelBlocks[ 0 ].name === 'carve/markup';
 
+		const blockClassName = ( blockProps.className || '' )
+			+ ( mode === 'split' ? ' is-carve-split-mode' : '' )
+			+ ( fullscreen ? ' is-carve-fullscreen' : '' );
+
 		return el(
 			'div',
-			{ ...blockProps, className: ( blockProps.className || '' ) + ( fullscreen ? ' is-carve-fullscreen' : '' ) },
+			{ ...blockProps, className: blockClassName },
 			toolbar,
 			el(
 				InspectorControls,
@@ -1189,6 +1285,65 @@
 		edit: Edit,
 		save: () => null, // dynamic (server-rendered)
 	} );
+
+	function NativeFragmentEdit( props ) {
+		const { attributes, setAttributes, name } = props;
+		const [ html, setHtml ] = useState( '' );
+		const timer = useRef( null );
+		const labels = {
+			'carve/admonition': __( 'Admonition source', 'carve-markup' ),
+			'carve/code-group': __( 'Code group source', 'carve-markup' ),
+			'carve/table-spans': __( 'Table with spans source', 'carve-markup' ),
+		};
+		const help = {
+			'carve/admonition': __( 'Use a ::: note, tip, warning, or danger container. Nested Carve remains editable as source.', 'carve-markup' ),
+			'carve/code-group': __( 'Put fenced code blocks directly inside a code-group container; each language becomes a tab.', 'carve-markup' ),
+			'carve/table-spans': __( 'Use Carve table markers, including ^ for row spans and < for column spans.', 'carve-markup' ),
+		};
+		const examples = {
+			'carve/admonition': '::: note\nWrite the note here.\n:::\n',
+			'carve/code-group': '::: code-group\n``` php\n$a = 1;\n```\n\n``` js\nconst a = 1;\n```\n:::\n',
+			'carve/table-spans': '|= Heading |= Value |\n| Group | First |\n| ^ | Second |\n| Wide | < |\n',
+		};
+		useEffect( () => {
+			clearTimeout( timer.current );
+			timer.current = setTimeout( () => renderPreview( attributes.carve || '', setHtml ), 150 );
+			return () => clearTimeout( timer.current );
+		}, [ attributes.carve ] );
+		return el(
+			'div',
+			useBlockProps( { className: 'wpcarve-native-block' } ),
+			el( TextareaControl, {
+				label: labels[ name ],
+				help: help[ name ],
+				value: attributes.carve || '',
+				placeholder: examples[ name ],
+				onChange: ( carve ) => setAttributes( { carve } ),
+				rows: 10,
+				__nextHasNoMarginBottom: true,
+			} ),
+			el( 'div', {
+				className: 'wpcarve wpcarve-preview',
+				dangerouslySetInnerHTML: { __html: html },
+			} )
+		);
+	}
+
+	[
+		[ 'carve/admonition', __( 'Carve Admonition', 'carve-markup' ), 'info' ],
+		[ 'carve/code-group', __( 'Carve Code Group', 'carve-markup' ), 'editor-code' ],
+		[ 'carve/table-spans', __( 'Carve Table with Spans', 'carve-markup' ), 'editor-table' ],
+	].forEach( ( [ name, title, icon ] ) => registerBlockType( name, {
+		apiVersion: 3,
+		title,
+		category: 'text',
+		icon,
+		description: __( 'A focused Carve construct with source-preserving server preview.', 'carve-markup' ),
+		attributes: { carve: { type: 'string', default: '' } },
+		supports: { html: false },
+		edit: NativeFragmentEdit,
+		save: () => null,
+	} ) );
 
 	function SlidesEdit( props ) {
 		const { attributes, setAttributes } = props;

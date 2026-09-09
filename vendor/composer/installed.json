@@ -2,17 +2,17 @@
     "packages": [
         {
             "name": "dereuromark/media-embed",
-            "version": "1.0.0",
-            "version_normalized": "1.0.0.0",
+            "version": "1.1.0",
+            "version_normalized": "1.1.0.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/dereuromark/media-embed.git",
-                "reference": "b75858432507c91d2d4471e621d701e298f0c286"
+                "reference": "aa200fae31aedb61800ec237a13b243aee208ca9"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/dereuromark/media-embed/zipball/b75858432507c91d2d4471e621d701e298f0c286",
-                "reference": "b75858432507c91d2d4471e621d701e298f0c286",
+                "url": "https://api.github.com/repos/dereuromark/media-embed/zipball/aa200fae31aedb61800ec237a13b243aee208ca9",
+                "reference": "aa200fae31aedb61800ec237a13b243aee208ca9",
                 "shasum": ""
             },
             "require": {
@@ -32,7 +32,7 @@
             "suggest": {
                 "jbroadway/urlify": "For best transliteration of non-ASCII provider names into slugs (otherwise a built-in ASCII slugger is used)"
             },
-            "time": "2026-06-29T12:26:13+00:00",
+            "time": "2026-08-25T16:42:22+00:00",
             "bin": [
                 "bin/generate-docs",
                 "bin/validate-providers.php"
@@ -356,23 +356,23 @@
         },
         {
             "name": "markup-carve/carve-grammars",
-            "version": "v0.1.5",
-            "version_normalized": "0.1.5.0",
+            "version": "v0.1.6",
+            "version_normalized": "0.1.6.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/markup-carve/carve-grammars.git",
-                "reference": "406a75b692f6c32873f1b1c5720fd23fb6a72b26"
+                "reference": "839a3241636af2755efce9f666d54d2ebf45f592"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/markup-carve/carve-grammars/zipball/406a75b692f6c32873f1b1c5720fd23fb6a72b26",
-                "reference": "406a75b692f6c32873f1b1c5720fd23fb6a72b26",
+                "url": "https://api.github.com/repos/markup-carve/carve-grammars/zipball/839a3241636af2755efce9f666d54d2ebf45f592",
+                "reference": "839a3241636af2755efce9f666d54d2ebf45f592",
                 "shasum": ""
             },
             "require": {
                 "php": ">=8.1"
             },
-            "time": "2026-08-27T01:19:24+00:00",
+            "time": "2026-08-27T23:33:08+00:00",
             "type": "library",
             "installation-source": "dist",
             "notification-url": "https://packagist.org/downloads/",
@@ -408,12 +408,12 @@
             "source": {
                 "type": "git",
                 "url": "https://github.com/markup-carve/carve-php.git",
-                "reference": "17d9339c52b070ddf3941cb704593bf0f4f97a3d"
+                "reference": "9fd773b229d4d63b8b468b87b122943d563c80dc"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/markup-carve/carve-php/zipball/17d9339c52b070ddf3941cb704593bf0f4f97a3d",
-                "reference": "17d9339c52b070ddf3941cb704593bf0f4f97a3d",
+                "url": "https://api.github.com/repos/markup-carve/carve-php/zipball/9fd773b229d4d63b8b468b87b122943d563c80dc",
+                "reference": "9fd773b229d4d63b8b468b87b122943d563c80dc",
                 "shasum": ""
             },
             "require": {
@@ -429,7 +429,7 @@
             "suggest": {
                 "ext-intl": "Recommended for heading-ID transliteration: enables ICU romanization of non-Latin scripts (e.g. CJK, Arabic). Without it, a baked map covers Latin/Cyrillic/punctuation identically and other scripts fall back to the generated `section` id."
             },
-            "time": "2026-08-27T23:27:13+00:00",
+            "time": "2026-09-07T20:57:46+00:00",
             "default-branch": true,
             "bin": [
                 "bin/carve"

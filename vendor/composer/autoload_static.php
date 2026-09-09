@@ -4,7 +4,7 @@
 
 namespace Composer\Autoload;
 
-class ComposerStaticIniteb17476b35b80552f3585508fd284748
+class ComposerStaticInitcf1c8bc63bb878daf8623ad257c243eb
 {
     public static $files = array (
         '6e3fae29631ef280660b3cdad06f25a8' => __DIR__ . '/..' . '/symfony/deprecation-contracts/function.php',
@@ -651,6 +651,9 @@ class ComposerStaticIniteb17476b35b80552f3585508fd284748
         'MarkupCarve\\Carve\\Renderer\\Utility\\DocumentSentinels' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/Utility/DocumentSentinels.php',
         'MarkupCarve\\Carve\\Renderer\\Utility\\EventDispatcherTrait' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Renderer/Utility/EventDispatcherTrait.php',
         'MarkupCarve\\Carve\\SafeMode' => __DIR__ . '/..' . '/markup-carve/carve-php/src/SafeMode.php',
+        'MarkupCarve\\Carve\\SourceEdit' => __DIR__ . '/..' . '/markup-carve/carve-php/src/SourceEdit.php',
+        'MarkupCarve\\Carve\\SourcePatch' => __DIR__ . '/..' . '/markup-carve/carve-php/src/SourcePatch.php',
+        'MarkupCarve\\Carve\\SourceSuggestion' => __DIR__ . '/..' . '/markup-carve/carve-php/src/SourceSuggestion.php',
         'MarkupCarve\\Carve\\Stamp' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Stamp.php',
         'MarkupCarve\\Carve\\Transform\\BlockImagePromotion' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Transform/BlockImagePromotion.php',
         'MarkupCarve\\Carve\\Transform\\HeadingLevelShiftTransform' => __DIR__ . '/..' . '/markup-carve/carve-php/src/Transform/HeadingLevelShiftTransform.php',
@@ -663,6 +666,7 @@ class ComposerStaticIniteb17476b35b80552f3585508fd284748
         'MediaEmbed\\Cache\\CacheInterface' => __DIR__ . '/..' . '/dereuromark/media-embed/src/Cache/CacheInterface.php',
         'MediaEmbed\\Docs\\DiffTrait' => __DIR__ . '/..' . '/dereuromark/media-embed/src/Docs/DiffTrait.php',
         'MediaEmbed\\Docs\\Generator' => __DIR__ . '/..' . '/dereuromark/media-embed/src/Docs/Generator.php',
+        'MediaEmbed\\Exception\\EmbedCodeUnavailableException' => __DIR__ . '/..' . '/dereuromark/media-embed/src/Exception/EmbedCodeUnavailableException.php',
         'MediaEmbed\\Exception\\FetchException' => __DIR__ . '/..' . '/dereuromark/media-embed/src/Exception/FetchException.php',
         'MediaEmbed\\Exception\\InvalidUrlException' => __DIR__ . '/..' . '/dereuromark/media-embed/src/Exception/InvalidUrlException.php',
         'MediaEmbed\\Exception\\MediaEmbedException' => __DIR__ . '/..' . '/dereuromark/media-embed/src/Exception/MediaEmbedException.php',
@@ -1004,9 +1008,9 @@ class ComposerStaticIniteb17476b35b80552f3585508fd284748
     public static function getInitializer(ClassLoader $loader)
     {
         return \Closure::bind(function () use ($loader) {
-            $loader->prefixLengthsPsr4 = ComposerStaticIniteb17476b35b80552f3585508fd284748::$prefixLengthsPsr4;
-            $loader->prefixDirsPsr4 = ComposerStaticIniteb17476b35b80552f3585508fd284748::$prefixDirsPsr4;
-            $loader->classMap = ComposerStaticIniteb17476b35b80552f3585508fd284748::$classMap;
+            $loader->prefixLengthsPsr4 = ComposerStaticInitcf1c8bc63bb878daf8623ad257c243eb::$prefixLengthsPsr4;
+            $loader->prefixDirsPsr4 = ComposerStaticInitcf1c8bc63bb878daf8623ad257c243eb::$prefixDirsPsr4;
+            $loader->classMap = ComposerStaticInitcf1c8bc63bb878daf8623ad257c243eb::$classMap;
 
         }, null, ClassLoader::class);
     }

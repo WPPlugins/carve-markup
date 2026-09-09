@@ -129,20 +129,22 @@ function opaqueDocument(source, ctx = null) {
 
 function sourceEnvelope(doc, sourceLayout, ctx = null) {
     // The rich projection is kept, but writing it back would not reproduce the
-    // document, so the source rides along and the serializer replays it while
-    // the document is untouched. The FIRST EDIT invalidates the fingerprint and
-    // the projection becomes what is written - which is why this is reported.
+    // document, so the source and canonical projection ride along as the two
+    // merge bases. Edits are applied to the authored branch, preserving layout
+    // outside the changed region.
     record(ctx, 'preserved', 'document',
-        'the rich projection is not write-identical; the source envelope carries the document until it is edited');
+        'the rich projection is not write-identical; edits are merged into its authored source envelope');
 
     const clean = { ...doc };
     delete clean.attrs;
+    const projectedSource = serializeToCarve(clean);
     return {
         ...clean,
         attrs: {
             carveSource: sourceLayout.source,
             carveFingerprint: pmFingerprint(clean),
             carveSourceLayout: JSON.stringify(sourceLayout),
+            carveProjectedSource: projectedSource,
         },
     };
 }
@@ -545,7 +547,10 @@ function convertBlock(node, ctx) {
         // does not faithfully represent. Throwing routes the category to SKIP.
         case 'abbreviation-def':
         case 'abbreviation_def':
-            return unsupported('abbreviation-def', node, ctx);
+            return {
+                type: 'carveAbbreviationDefinition',
+                attrs: { abbr: node.abbr || '', expansion: node.expansion || '' },
+            };
         case 'raw-block':
         case 'raw_block':
             return {
@@ -708,7 +713,23 @@ function convertDefinitionList(node, ctx) {
     // The list's OWN attribute run. Nothing read it, so `{loose}` above a
     // definition list was gone before the projection was even mounted - the
     // node arrived with no attrs at all (markup-carve/carve-grammars#344).
-    const attrs = convertAttrs(node.attrs);
+    // Looseness is CONTENT here - a loose description renders its body in a
+    // `<p>`, a tight one bare - and PART 9 section 17 L7 leaves `{loose}` as
+    // its only spelling, since no blank line can carry it.
+    //
+    // The engine used to leave it in the attribute run and now reads it into
+    // the node's own `loose` flag, so reading `attrs` alone dropped it. Folding
+    // it back into the run rather than inventing a second slot means the
+    // existing value-less-attribute path writes it, and a mount keeps it in
+    // `carveKeyValues`, which is already declared.
+    const runAttrs = node.loose === true
+        ? {
+            ...(node.attrs || {}),
+            keyValues: { loose: '', ...(node.attrs?.keyValues || {}) },
+            order: ['loose', ...((node.attrs?.order || []).filter((k) => k !== 'loose'))],
+        }
+        : node.attrs;
+    const attrs = convertAttrs(runAttrs);
     for (const item of node.items || []) {
         for (const term of item.terms || []) {
             content.push({ type: 'definitionTerm', content: convertInline(term, ctx) });
@@ -903,6 +924,24 @@ function convertInlineNode(node, marks, ctx) {
                 record(ctx, 'degraded', 'escaped_text',
                     'the escape is a source spelling; the character survives as text');
             }
+
+            return node.value
+                ? [{ type: 'text', text: node.value, ...(marks.length ? { marks } : {}) }]
+                : [];
+
+        // Smart punctuation is a TYPOGRAPHIC reading of characters the author
+        // typed, so the characters are what the editor carries: `node.value`
+        // is the authored spelling (`--`, `...`, `"`) and `node.glyph` the
+        // rendered one. Writing the glyph would bake the engine's reading into
+        // the source and change the document; writing the value re-parses to
+        // the same node, so the round trip is byte-identical.
+        //
+        // Left unmapped, the converter THREW on ordinary prose - an em dash, an
+        // ellipsis or a typographic quote was enough - so any such document
+        // took the whole-document fallback instead of being editable.
+        case 'smart_punctuation':
+            record(ctx, 'degraded', 'smart_punctuation',
+                'the typographic reading is re-derived on parse; the authored characters survive as text');
 
             return node.value
                 ? [{ type: 'text', text: node.value, ...(marks.length ? { marks } : {}) }]
@@ -1120,6 +1159,24 @@ function convertInlineNode(node, marks, ctx) {
                 attrs: { content: node.content || '', delimited: Boolean(node.delimited) },
             }];
 
+        case 'abbreviation':
+            // A definition-resolved abbreviation is still editable text. The
+            // mark carries its expansion for `<abbr title>`, while `resolved`
+            // tells the writer the author used the bare term rather than an
+            // explicit semantic span.
+            if (marks.some((mark) => mark.type === 'carveAbbreviation')) {
+                return [{ type: 'text', text: node.abbr || '', ...(marks.length ? { marks } : {}) }];
+            }
+            return [{ type: 'text', text: node.abbr || '', marks: [...marks, {
+                type: 'carveAbbreviation',
+                attrs: { title: node.expansion || '', resolved: true },
+            }] }];
+
+        case 'caption_number':
+            // `#` is the authored placeholder. Its rendered number is a
+            // resolution artifact and therefore does not belong on the wire.
+            return [{ type: 'text', text: '#', ...(marks.length ? { marks } : {}) }];
+
         default: {
             const markType = INLINE_MARKS[node.type];
             if (markType) {
@@ -1164,8 +1221,15 @@ function convertSpan(node, marks, ctx) {
         // Only a lone abbr attribute round-trips through carveAbbreviation; any
         // companion id/class/other key would be dropped.
         const extraKeys = Object.keys(a.keyValues).filter((k) => k !== 'abbr');
-        if (extraKeys.length || a.id || (a.classes && a.classes.length)) throw new UnsupportedNodeError('span-abbr-plus-attrs', node);
-        return descend(node, [...marks, { type: 'carveAbbreviation', attrs: { title: a.keyValues.abbr } }], ctx);
+        const hasCompanions = extraKeys.length || a.id || (a.classes && a.classes.length);
+        const abbrMark = {
+            type: 'carveAbbreviation',
+            attrs: {
+                title: a.keyValues.abbr,
+                ...(hasCompanions ? { resolved: false, ...(convertAttrs(a) || {}) } : {}),
+            },
+        };
+        return descend(node, [...marks, abbrMark], ctx);
     }
     const attrs = convertAttrs(a) || {};
     return descend(node, [...marks, { type: 'carveSpan', attrs }], ctx);

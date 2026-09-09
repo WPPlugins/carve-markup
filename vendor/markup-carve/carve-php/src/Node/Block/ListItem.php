@@ -80,6 +80,22 @@ class ListItem extends BlockNode
         return $this->taskMarker !== null && strtolower($this->taskMarker) === 'x';
     }
 
+    /**
+     * The authored state, when it is not the default for the box (PART 11 6g).
+     *
+     * Only PART 2's states: this constructor takes any character, and a marker
+     * the language does not spell would write `- [/] x`, which reads back as a
+     * paragraph.
+     */
+    public function getAuthoredTaskState(): ?string
+    {
+        if ($this->taskMarker === null || $this->isCompleted()) {
+            return null;
+        }
+
+        return in_array($this->taskMarker, ['-', '_', '>', '?'], true) ? $this->taskMarker : null;
+    }
+
     public function getType(): string
     {
         return 'list_item';

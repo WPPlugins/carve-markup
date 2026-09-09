@@ -23,6 +23,7 @@
  *   space (e.g. literal `**` immediately followed by bold text) - the run
  *   merges into a longer literal delimiter run on reparse.
  */
+import { diff3Merge } from 'node-diff3';
 
 /**
  * Serialize a Tiptap/ProseMirror JSON document to Carve markup
@@ -167,6 +168,17 @@ export function serializeToCarve(doc) {
         const clean = { ...doc };
         delete clean.attrs;
         if (pmFingerprint(clean) === preservedFingerprint) return preservedSource;
+        const projectedSource = doc?.attrs?.carveProjectedSource;
+        if (typeof projectedSource === 'string') {
+            // The authored source and the editable projection are two branches
+            // from the same canonical baseline. Merge the editor's changes
+            // into the authored branch so untouched columns, blank ownership,
+            // delimiter choices and marker placement survive. Where both sides
+            // changed the same characters, the editor wins: the user changed
+            // that construct and canonical Carve is safer than stale source.
+            const currentProjection = serializeToCarve(clean);
+            return mergeAuthoredSource(preservedSource, projectedSource, currentProjection);
+        }
     }
     // A whole-document fallback is already exact Carve source. Sending it
     // through the normal block joiner and edge trimmer would corrupt precisely
@@ -241,12 +253,26 @@ export function serializeToCarve(doc) {
                 // is present: a list whose items hold one paragraph each is
                 // loose or tight purely by the blank lines between them, which
                 // no amount of looking at the items can recover.
-                const isLoose = node.attrs?.carveTight === false || (node.content || []).some((item) => {
+                const multiBlockItem = (node.content || []).some((item) => {
                     const blocks = (item.content || []).filter(
                         (b) => !['bulletList', 'orderedList', 'taskList'].includes(b.type),
                     );
                     return blocks.length > 1;
                 });
+                const isLoose = node.attrs?.carveTight === false || multiBlockItem;
+                // Blank lines between items are how looseness is normally
+                // spelled, and they need two items to sit between. A loose list
+                // of ONE item whose item holds one block has nowhere to put
+                // them, so it reads back tight and the round trip changes the
+                // document - which is why the attribute is written instead.
+                //
+                // This only became reachable when the engine consumed `{loose}`
+                // into the list's own `tight`. While it stayed an ordinary
+                // attribute, serializeAttributes wrote it and nothing was lost.
+                if (node.attrs?.carveTight === false && !multiBlockItem
+                    && (node.content || []).length < 2) {
+                    output += indent + '{loose}\n';
+                }
                 let num = node.attrs?.start || 1;
                 // `carveOlType` carries the style from the Carve AST; `type` is what Tiptap's own
                 // OrderedList records when the editor is seeded from rendered
@@ -558,6 +584,10 @@ export function serializeToCarve(doc) {
                 break;
             }
 
+            case 'carveAbbreviationDefinition':
+                output += `*[${node.attrs?.abbr || ''}]: ${node.attrs?.expansion || ''}\n`;
+                break;
+
             case 'carveCitationDefinition': {
                 // `[@key]: {metadata} entry`. The metadata block LEADS the
                 // entry text here, unlike the link reference definition above
@@ -664,6 +694,10 @@ export function serializeToCarve(doc) {
         }
     }
 
+    // The column a description's continuation blocks sit at, set by the width
+    // of the canonical `: ` separator this serializer writes.
+    const DEFINITION_CONTENT_INDENT = '  ';
+
     function serializeDefinitionList(dl) {
         const children = dl.content || [];
         // The list's own attribute run, on its own line above the first term.
@@ -684,16 +718,45 @@ export function serializeToCarve(doc) {
                 output += ':: ' + serializeInline(child.content) + '\n';
                 afterDescription = false;
             } else if (child.type === 'definitionDescription') {
-                (child.content || []).forEach(block => {
-                    if (block.type === 'paragraph') {
-                        output += ': ' + serializeInline(block.content) + '\n';
-                    } else {
-                        // For other block types, serialize with indentation.
-                        const blockText = serializeNodeToString(block);
-                        blockText.split('\n').filter(l => l).forEach(line => {
-                            output += ': ' + line + '\n';
+                // ONE description, however many blocks it holds. Every block
+                // used to get its own `: ` marker, which spells a NEW
+                // description each time - a two-paragraph definition came back
+                // as two definitions of the same term. A continuation belongs
+                // at the description's content column, which the canonical
+                // `: ` separator puts at 2 (PART 9 section 17: the separator's
+                // width sets the column).
+                const blocks = child.content || [];
+                // A bare `:` is not an empty description: it is prose, and
+                // omitting the line removes the description altogether. Carve
+                // gives empty bodies an explicit canonical spelling so their
+                // boundary survives a rich-editor round trip.
+                if (blocks.length === 0) {
+                    output += ': {empty}\n';
+                    // Unlike a body-bearing pair, the canonical empty form is
+                    // glued to the next term; a blank would end the list.
+                    afterDescription = false;
+                    return;
+                }
+                blocks.forEach((block, i) => {
+                    const text = block.type === 'paragraph'
+                        ? serializeInline(block.content)
+                        : serializeNodeToString(block).replace(/\n+$/, '');
+                    const lines = text.split('\n');
+                    if (i === 0) {
+                        // The first line rides the marker; the rest are already
+                        // below it and only need the column.
+                        output += ': ' + lines[0] + '\n';
+                        lines.slice(1).forEach(line => {
+                            output += (line ? DEFINITION_CONTENT_INDENT + line : '') + '\n';
                         });
+
+                        return;
                     }
+                    // A blank line, or the block would join the one above it.
+                    output += '\n';
+                    lines.forEach(line => {
+                        output += (line ? DEFINITION_CONTENT_INDENT + line : '') + '\n';
+                    });
                 });
                 afterDescription = true;
             }
@@ -904,7 +967,16 @@ export function serializeToCarve(doc) {
     //
     // Widening this set is a measurement, not a judgement: add a case that
     // loses its paragraph without the escape, then add the character.
-    const CONTINUATION_BLOCK_OPENER = /\n([>#])/g;
+    // Every shape that OPENS a block at column 0, so a soft-break line holding
+    // one stops being text when it is written back there.
+    //
+    // Was `>` and `#` only, which left seven others leaking. `1. outer` with a
+    // lazy `  1. inner` under it came back as `1. outer` / `1. inner` - two
+    // items where the source had one, measured against the engine rather than
+    // reasoned about. A lookahead rather than a capture, because the fix is to
+    // insert a space and never to rewrite the opener.
+    const CONTINUATION_BLOCK_OPENER =
+        /\n(?=[>#|]|[-*][ \t]|-{3,}|:{2,}|(?:[0-9]{1,9}|[A-Za-z])[.)][ \t])/g;
 
     function escapeContinuationOpeners(text) {
         // A single SPACE, not a backslash. Both keep the line as text - the
@@ -918,7 +990,7 @@ export function serializeToCarve(doc) {
         // One space is below every item's content column (the shallowest is 2,
         // for `- `), so the line stays a lazy continuation rather than becoming
         // the block it would be at that column.
-        return text.replace(CONTINUATION_BLOCK_OPENER, (match, opener) => '\n ' + opener);
+        return text.replace(CONTINUATION_BLOCK_OPENER, '\n ');
     }
 
     function serializeParagraphText(content) {
@@ -941,7 +1013,7 @@ export function serializeToCarve(doc) {
         // each such atom on its own (no marks, so this recursion terminates) and
         // hand the result to the text path as a verbatim run that still carries
         // the marks.
-        const content = (rawContent || []).map((node) => (
+        const normalized = (rawContent || []).map((node) => (
             node && node.type !== 'text' && (node.marks || []).length
                 ? {
                     type: 'text',
@@ -951,6 +1023,48 @@ export function serializeToCarve(doc) {
                 }
                 : node
         ));
+        // ProseMirror splits one marked range whenever a nested mark begins or
+        // ends.  Serializing each resulting text node independently repeats the
+        // outer delimiter (`*a *` + `*/b/*` + `* c*`) instead of keeping it open
+        // across the inner span.  Collapse runs that share their outermost mark
+        // into one verbatim text node, then recurse over their contents after
+        // removing that mark.  Recursion handles arbitrary nesting depth while
+        // leaving the escaping and bare/autolink choices in the existing text
+        // path below.
+        const sameOuterMark = (left, right) => Boolean(left && right
+            && left.type === right.type
+            && pmFingerprint(left.attrs || {}) === pmFingerprint(right.attrs || {}));
+        const groupableDelimitedMarks = new Set([
+            'bold', 'italic', 'underline', 'strike', 'highlight',
+            'superscript', 'subscript', 'carveInsert', 'carveDelete',
+        ]);
+        const content = [];
+        for (let index = 0; index < normalized.length;) {
+            const node = normalized[index];
+            const candidateOuter = node?.type === 'text' ? node.marks?.[0] : null;
+            const outer = groupableDelimitedMarks.has(candidateOuter?.type) ? candidateOuter : null;
+            let end = index + 1;
+            while (outer && end < normalized.length) {
+                const candidate = normalized[end];
+                if (candidate?.type !== 'text' || !sameOuterMark(outer, candidate.marks?.[0])) break;
+                end++;
+            }
+            if (outer && end - index > 1) {
+                const inner = normalized.slice(index, end).map((part) => ({
+                    ...part,
+                    marks: (part.marks || []).slice(1),
+                }));
+                content.push({
+                    type: 'text',
+                    text: serializeInline(inner),
+                    marks: [outer],
+                    carveVerbatim: true,
+                });
+            } else {
+                content.push(node);
+            }
+            index = end;
+        }
         if (!content) return '';
         let result = '';
         let resumeDelimitedBold = false;
@@ -1296,7 +1410,12 @@ export function serializeToCarve(doc) {
                 // syntax: with that extension enabled the `abbr` attribute is
                 // promoted to a real `<abbr title="…">`; without it, it stays a
                 // `<span abbr="…">`. (Title escaped like a link title.)
-                if (abbr) t = '[' + t + ']{abbr="' + escapeTitle(abbr.attrs?.title || '') + '"}';
+                if (abbr && !abbr.attrs?.resolved) {
+                    const attrs = { ...abbr.attrs };
+                    attrs.carveKeyValues = { ...(attrs.carveKeyValues || {}), abbr: attrs.title || '' };
+                    attrs.carveAttrOrder ||= ['abbr'];
+                    t = '[' + t + ']' + serializeAttributes(attrs, ['title', 'resolved'], true);
+                }
 
                 result += t;
             } else if (node.type === 'hardBreak') {
@@ -1365,6 +1484,33 @@ export function serializeToCarve(doc) {
     return result;
 }
 
+function mergeAuthoredSource(authored, baseline, edited) {
+    // Appending and prepending blocks are the most common editor operations.
+    // Handle them without diff alignment: repeated punctuation can otherwise
+    // make a character diff align an untouched delimiter with the new text and
+    // needlessly replace the author's spelling in the original document.
+    const appended = edited.startsWith(baseline) ? edited.slice(baseline.length) : null;
+    const baselineClose = baseline.match(/(?:^|\n)([ \t]*(?:`{3,}|~{3,}|:{3,}))$/)?.[1];
+    const authoredHasClose = !baselineClose || authored.trimEnd().endsWith(baselineClose);
+    if (appended?.startsWith('\n\n') && authoredHasClose) return authored.trimEnd() + appended;
+    if (edited.endsWith(baseline)) return edited.slice(0, -baseline.length) + authored;
+
+    const characters = Math.max(authored.length, baseline.length, edited.length) <= 20_000;
+    const tokens = characters
+        ? (source) => [...source]
+        : (source) => source.match(/[^\n]*\n|[^\n]+$/g) || [];
+    const regions = diff3Merge(tokens(authored), tokens(baseline), tokens(edited), {
+        excludeFalseConflicts: true,
+    });
+    let merged = regions.flatMap((region) => region.ok || region.conflict?.b || []).join('');
+    // Canonical projections omit structural edge whitespace. It is outside the
+    // editable tree, so a content edit must not silently remove the author's
+    // terminal line ending.
+    const ending = authored.match(/\r\n$|[\r\n]$/)?.[0];
+    if (ending && !/[\r\n]$/.test(merged)) merged += ending;
+    return merged;
+}
+
 /**
  * Escape the "structural" Carve constructs in a text run - the ones whose
  * delimiters are unambiguous regardless of flanking. Used for both plain and
@@ -1384,7 +1530,16 @@ function escapeStructural(text, trailingSafe = false) {
         .replace(/`/g, '\\`')
         .replace(/\[(?=\^)/g, '\\[')
         .replace(/\[(?=[^\]\n]*\][([{:])/g, '\\[')
-        .replace(/\{(?=[+\-~#=%])/g, '\\{')
+        // An EMPTY doubled pair is text since carve-js 0.1.5, so escaping the
+        // brace there does not protect a construct - it creates a difference.
+        // `{--}` reaches smart typography and renders an en dash; `\{--}` is
+        // the literal characters, so the escape changed the document. Skip it
+        // for the five markers whose empty pair is text, the same way the
+        // `:name:` rule below only escapes where a symbol would form.
+        //
+        // `%` is NOT among them: `{%%}` is an empty COMMENT and renders to
+        // nothing, so its brace still has a construct to protect.
+        .replace(/\{(?!([+\-~#=])\1\})(?=[+\-~#=%])/g, '\\{')
         .replace(/(^|[^\w.])@(?=[A-Za-z0-9_])/g, '$1\\@')
         .replace(/(^|[^\w])#(?=[A-Za-z0-9_])/g, '$1\\#')
         // A `:name:` symbol only opens at a word boundary, and its name starts

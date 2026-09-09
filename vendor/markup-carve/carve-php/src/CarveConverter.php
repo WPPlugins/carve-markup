@@ -73,7 +73,7 @@ class CarveConverter
      *
      * @var string
      */
-    public const LIB_VERSION = '0.1.6';
+    public const LIB_VERSION = '0.1.7';
 
     protected BlockParser $parser;
 
@@ -195,6 +195,14 @@ class CarveConverter
         $converter = self::carve();
 
         return $converter->getRenderer()->render($converter->parse($source));
+    }
+
+    /**
+     * Prepare canonical formatting as a stale-safe patch without changing source.
+     */
+    public static function toCarvePatch(string $source): SourcePatch
+    {
+        return SourcePatch::create($source, self::toCarve($source), 'formatting', 'canonical-format');
     }
 
     /**
