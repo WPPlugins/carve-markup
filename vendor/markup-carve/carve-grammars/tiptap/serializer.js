@@ -161,7 +161,82 @@ const LINK_REF_DEF_ATTR_KEYS = ['label', 'href', 'title'];
 // line, not part of the authored `{author= year=}` run that leads the entry.
 const CITATION_DEF_ATTR_KEYS = ['key'];
 
-export function serializeToCarve(doc) {
+// Tiptap's stock mention (tiptap/extension-mention 3.29.2) keeps its name in
+// `id`/`label` and adds editor state; markup-carve/carve-php#2154 rules how a
+// bridge reads them.
+const MENTION_NAME = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
+const MENTION_EDITOR_ATTRS = new Set(['id', 'label', 'mentionSuggestionChar']);
+const MENTION_LABEL_DROPPED = 'the mention name is its id, so a different display label is not carried';
+
+function isText(value) {
+    return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
+}
+
+function recordLoss(report, bucket, key, reason) {
+    if (!report) return;
+    const into = report[bucket] || (report[bucket] = {});
+    if (!(key in into)) into[key] = reason;
+}
+
+function serializeMention(node, report) {
+    const kind = node.type === 'carveTag' ? 'tag' : 'mention';
+    const sigil = kind === 'tag' ? '#' : '@';
+    const attrs = node.attrs || {};
+    const id = isText(attrs.id) ? String(attrs.id) : '';
+    const label = isText(attrs.label) ? String(attrs.label) : '';
+    const name = id || label;
+    // A producer may keep the sigil in the id it sends. carve-php and carve-rs
+    // both read past one rather than writing a second (#495).
+    const bare = (value) => (value.startsWith(sigil) ? value.slice(1) : value);
+    const withSigil = (value) => (value.startsWith(sigil) ? value : sigil + value);
+    if (attrs.label != null && !isText(attrs.label)) {
+        const type = Array.isArray(attrs.label) ? 'array' : typeof attrs.label;
+        recordLoss(report, 'degraded', 'label', `a Carve attribute holds a string, and this value is of type ${type}`);
+    }
+    const ownAttributes = (reason) => {
+        for (const key of Object.keys(attrs)) {
+            if (!MENTION_EDITOR_ATTRS.has(key) && attrs[key] != null) recordLoss(report, 'dropped', key, reason);
+        }
+    };
+    if (name === '') {
+        recordLoss(report, 'dropped', kind, `a ${kind} with no name has nothing to write`);
+        // The node's own attributes go with it, and are named beside it rather
+        // than vanishing in silence (markup-carve/carve-php#2176).
+        ownAttributes(`a ${kind} has no Carve spelling for an attribute`);
+        return '';
+    }
+    const spellable = MENTION_NAME.test(bare(name));
+    ownAttributes(spellable
+        ? `a ${kind} has no Carve spelling for an attribute`
+        : `the ${kind} is written as text, which holds no attribute`);
+    if (spellable) {
+        if (id !== '' && label !== '' && label !== id) {
+            recordLoss(report, 'degraded', 'label', MENTION_LABEL_DROPPED);
+        }
+        return withSigil(name);
+    }
+    // Never normalized: a resolver would receive a key the author never wrote.
+    // The text is what the editor showed, which Tiptap takes from `label`.
+    recordLoss(report, 'degraded', id !== '' ? 'id' : 'label',
+        `the name has no Carve ${kind} spelling, so it is written as literal text`);
+    return escapeCarve(withSigil(label !== '' ? label : id));
+}
+
+/**
+ * Serialize and report what the Carve source could not carry: `dropped` names
+ * each attribute or node that is gone, `degraded` each name whose text survives
+ * as literal text and each field carried in a lesser form.
+ */
+export function serializeToCarveWithReport(doc) {
+    const report = {};
+    const source = serializeToCarve(doc, { report });
+    return { source, dropped: report.dropped || {}, degraded: report.degraded || {} };
+}
+
+const WORD_CHARACTER = /^[\p{L}\p{N}]$/u;
+
+export function serializeToCarve(doc, options = {}) {
+    const report = options.report && typeof options.report === 'object' ? options.report : null;
     const preservedSource = doc?.attrs?.carveSource;
     const preservedFingerprint = doc?.attrs?.carveFingerprint;
     if (typeof preservedSource === 'string' && typeof preservedFingerprint === 'string') {
@@ -176,7 +251,7 @@ export function serializeToCarve(doc) {
             // delimiter choices and marker placement survive. Where both sides
             // changed the same characters, the editor wins: the user changed
             // that construct and canonical Carve is safer than stale source.
-            const currentProjection = serializeToCarve(clean);
+            const currentProjection = serializeToCarve(clean, options);
             return mergeAuthoredSource(preservedSource, projectedSource, currentProjection);
         }
     }
@@ -281,6 +356,11 @@ export function serializeToCarve(doc) {
                 const htmlType = /^[aAiI]$/.test(String(node.attrs?.type ?? '')) ? node.attrs.type : null;
                 const olType = node.attrs?.carveOlType || htmlType;
                 const delim = node.attrs?.carveDelim === ')' ? ')' : '.';
+                // A bare dot can represent only decimal-dot numbering from 1.
+                // Ignore a stale/incompatible flag instead of silently losing
+                // an explicit start, alpha/roman dialect or `)` delimiter.
+                const useBareMarker = node.attrs?.carveBareMarker === true
+                    && num === 1 && !olType && delim === '.';
                 (node.content || []).forEach((item, i) => {
                     // The marker splits in two around the attribute slot: a
                     // marker attribute goes directly after the marker CHARACTER
@@ -289,11 +369,17 @@ export function serializeToCarve(doc) {
                     // makes the brace run an inline span on the item's text.
                     let marker, taskBox = '';
                     if (node.type === 'orderedList') {
-                        marker = (node.attrs?.carveBareMarker ? '' : orderedToken(num, olType, (node.content || []).length)) + delim;
+                        marker = (useBareMarker ? '' : orderedToken(num, olType, (node.content || []).length)) + delim;
                         num++;
                     } else if (node.type === 'taskList') {
                         marker = '-';
-                        taskBox = '[' + (item.attrs?.checked ? 'x' : ' ') + '] ';
+                        // `checked` wins: toggling the stock TaskItem checkbox
+                        // updates only `checked` and leaves `carveTaskState`
+                        // intact, so a user who checks a `[-]` item means `[x]`.
+                        // An unchecked item keeps its non-space state, or a
+                        // plain space when it has none.
+                        const taskState = item.attrs?.checked ? 'x' : (item.attrs?.carveTaskState || ' ');
+                        taskBox = '[' + taskState + '] ';
                     } else {
                         marker = '-';
                     }
@@ -301,7 +387,7 @@ export function serializeToCarve(doc) {
                     // (`- {.c} item`) is a different document: the brace is then
                     // content, either literal text or a block-attribute line for
                     // what follows (corpus 90-list-item-attributes-7, 172).
-                    const markerAttrs = serializeAttributes(item.attrs, ['checked']);
+                    const markerAttrs = serializeAttributes(item.attrs, ['checked', 'carveTaskState']);
                     const prefix = marker + markerAttrs + ' ';
                     output += indent + prefix + taskBox;
                     // The content column is measured from the prefix ACTUALLY
@@ -639,7 +725,7 @@ export function serializeToCarve(doc) {
                             if (inline.type === 'hardBreak') {
                                 line += '\n';
                             } else {
-                                line += serializeInline([inline]);
+                                line += serializeInline([inline], false);
                             }
                         }
                         output += line + '\n';
@@ -797,7 +883,7 @@ export function serializeToCarve(doc) {
                 const header = cell.type === 'tableHeader';
                 const content = (cell.content || [])
                     .map(p => (p.content || []).map(inline => {
-                        let rendered = serializeInline([inline]);
+                        let rendered = serializeInline([inline], false);
                         // Pipes inside code spans are literal already: escaping
                         // one there adds a real backslash to the code payload.
                         // Every other inline form still needs table-delimiter
@@ -828,7 +914,7 @@ export function serializeToCarve(doc) {
             let line = '';
             for (const c of out) {
                 const align = c.align === 'left' ? '<' : c.align === 'right' ? '>' : c.align === 'center' ? '~' : '';
-                const cellAttrs = serializeAttributes(c.attrs, ['colspan', 'rowspan', 'colwidth', 'textAlign', 'carveSpanMarker']);
+                const cellAttrs = serializeAttributes(c.attrs, ['colspan', 'rowspan', 'colwidth', 'textAlign', 'carveInheritedTextAlign', 'carveSpanMarker']);
                 // Cell attributes bind after the kind/alignment markers.
                 line += '|' + (c.header ? '=' : '') + align + cellAttrs + ' ' + c.content + ' ';
             }
@@ -1004,7 +1090,9 @@ export function serializeToCarve(doc) {
         return text;
     }
 
-    function serializeInline(rawContent) {
+    // `openRunEnds`: the caller's content ends where an unclosed backtick run
+    // may end, so a trailing empty code span can be written there.
+    function serializeInline(rawContent, openRunEnds = true) {
         // An inline ATOM inside a MARK - `[see </#H>](/u)`, `*:rocket:*` - carries
         // that mark like any other inline node, but only the text branch below
         // knows how to write a mark's delimiters. So the atom was written after
@@ -1013,16 +1101,24 @@ export function serializeToCarve(doc) {
         // each such atom on its own (no marks, so this recursion terminates) and
         // hand the result to the text path as a verbatim run that still carries
         // the marks.
-        const normalized = (rawContent || []).map((node) => (
-            node && node.type !== 'text' && (node.marks || []).length
-                ? {
-                    type: 'text',
-                    text: serializeInline([{ ...node, marks: [] }]),
-                    marks: node.marks,
-                    carveVerbatim: true,
-                }
-                : node
-        ));
+        const groupableDelimitedMarks = new Set([
+            'bold', 'italic', 'underline', 'strike', 'highlight',
+            'superscript', 'subscript', 'carveInsert', 'carveDelete',
+        ]);
+        const normalized = (rawContent || []).map((node) => {
+            if (!node || node.type === 'text' || !(node.marks || []).length) return node;
+            // An empty code span is an unclosed run: only a braced closer of an
+            // enclosing mark ends it, so without one it has no spelling.
+            const openRun = isEmptyCode(node);
+            const closable = node.marks.some((mark) => groupableDelimitedMarks.has(mark.type));
+            return {
+                type: 'text',
+                text: openRun && !closable ? '' : serializeInline([{ ...node, marks: [] }]),
+                marks: node.marks,
+                carveVerbatim: true,
+                ...(openRun && closable ? { carveOpenRun: true } : {}),
+            };
+        });
         // ProseMirror splits one marked range whenever a nested mark begins or
         // ends.  Serializing each resulting text node independently repeats the
         // outer delimiter (`*a *` + `*/b/*` + `* c*`) instead of keeping it open
@@ -1034,31 +1130,37 @@ export function serializeToCarve(doc) {
         const sameOuterMark = (left, right) => Boolean(left && right
             && left.type === right.type
             && pmFingerprint(left.attrs || {}) === pmFingerprint(right.attrs || {}));
-        const groupableDelimitedMarks = new Set([
-            'bold', 'italic', 'underline', 'strike', 'highlight',
-            'superscript', 'subscript', 'carveInsert', 'carveDelete',
-        ]);
+        // Position 0 is not the outermost mark once a document has been through
+        // a real editor: ProseMirror reorders a text node's marks by schema
+        // rank, so `code` or `link` can sit ahead of the delimited mark that
+        // spans the whole run. Scan for the first groupable mark instead. Where
+        // position 0 already holds one, this picks the same mark.
+        const outerMarkIndex = (node) => (node?.type === 'text'
+            ? (node.marks || []).findIndex((mark) => groupableDelimitedMarks.has(mark.type))
+            : -1);
         const content = [];
         for (let index = 0; index < normalized.length;) {
             const node = normalized[index];
-            const candidateOuter = node?.type === 'text' ? node.marks?.[0] : null;
-            const outer = groupableDelimitedMarks.has(candidateOuter?.type) ? candidateOuter : null;
+            const outerIndex = outerMarkIndex(node);
+            const outer = outerIndex === -1 ? null : node.marks[outerIndex];
             let end = index + 1;
             while (outer && end < normalized.length) {
                 const candidate = normalized[end];
-                if (candidate?.type !== 'text' || !sameOuterMark(outer, candidate.marks?.[0])) break;
+                const candidateIndex = outerMarkIndex(candidate);
+                if (candidateIndex === -1 || !sameOuterMark(outer, candidate.marks[candidateIndex])) break;
                 end++;
             }
             if (outer && end - index > 1) {
                 const inner = normalized.slice(index, end).map((part) => ({
                     ...part,
-                    marks: (part.marks || []).slice(1),
+                    marks: (part.marks || []).filter((_, at) => at !== outerMarkIndex(part)),
                 }));
                 content.push({
                     type: 'text',
                     text: serializeInline(inner),
                     marks: [outer],
                     carveVerbatim: true,
+                    ...(inner[inner.length - 1].carveOpenRun ? { carveOpenRun: true } : {}),
                 });
             } else {
                 content.push(node);
@@ -1095,12 +1197,12 @@ export function serializeToCarve(doc) {
                 // `[^label]` inside the body is literal text there and the
                 // structural escaper's `\\[^` is not only unnecessary but
                 // wrong - it re-spells text the author wrote plain.
-                const body = serializeInline(node.content).replace(/\\\[(?=\^)/g, '[');
+                const body = serializeInline(node.content, false).replace(/\\\[(?=\^)/g, '[');
                 result += '^[' + body + ']' + serializeAttributes(node.attrs, []);
                 return;
             }
             if (node.type === 'carveRawInline') {
-                const raw = node.attrs?.content || '';
+                const raw = (node.content || []).map(child => child.text || '').join('') || node.attrs?.content || '';
                 const longest = (raw.match(/`+/g) || []).reduce((m, run) => Math.max(m, run.length), 0);
                 const fence = '`'.repeat(longest + 1);
                 result += `${fence}${raw}${fence}{=${node.attrs?.format || ''}}`
@@ -1108,19 +1210,20 @@ export function serializeToCarve(doc) {
                 return;
             }
             if (node.type === 'carveLiteral') {
-                const literal = node.attrs?.content || '';
+                const literal = (node.content || []).map(child => child.text || '').join('') || node.attrs?.content || '';
                 const longest = (literal.match(/`+/g) || []).reduce((m, run) => Math.max(m, run.length), 0);
                 const fence = '`'.repeat(longest + 1);
                 result += `!${fence}${literal}${fence}` + serializeAttributes(node.attrs, ['content']);
                 return;
             }
             if (node.type === 'carveSubstitution') {
-                result += `{~${node.attrs?.oldText || ''}~>${node.attrs?.newText || ''}~}`
-                    + serializeAttributes(node.attrs, ['oldText', 'newText']);
+                const half = (side) => serializeInline(node.attrs?.[side] || [], false);
+                result += `{~${half('old')}~>${half('new')}~}`
+                    + serializeAttributes(node.attrs, ['old', 'new']);
                 return;
             }
             if (node.type === 'carveInlineExtension') {
-                result += `:${node.attrs?.name || ''}[${serializeInline(node.content)}]`
+                result += `:${node.attrs?.name || ''}[${serializeInline(node.content, false)}]`
                     + serializeAttributes(node.attrs, ['name']);
                 return;
             }
@@ -1138,6 +1241,8 @@ export function serializeToCarve(doc) {
                 return;
             }
             if (node.type === 'carveCommentInline') {
+                const comment = (node.content || []).map(child => child.text || '').join('')
+                    || node.attrs?.content || '';
                 if (node.attrs?.delimited) {
                     const previous = content[idx - 1];
                     const next = content[idx + 1];
@@ -1149,14 +1254,14 @@ export function serializeToCarve(doc) {
                         result = result.slice(0, -1);
                         resumeDelimitedBold = true;
                     }
-                    result += `{%${node.attrs?.content ? ` ${node.attrs.content} ` : ''}%}`;
+                    result += `{%${comment ? ` ${comment} ` : ''}%}`;
                     return;
                 }
                 // Inline comments require a separating space. Without it,
                 // mounting `text %% note` and serializing produced
                 // `text%% note`, which reparses as visible paragraph text.
                 if (result && !/\s$/.test(result)) result += ' ';
-                result += `%%${node.attrs?.content ? ` ${node.attrs.content}` : ''}`;
+                result += `%%${comment ? ` ${comment}` : ''}`;
                 return;
             }
             if (node.type === 'carveUnsupportedInline') {
@@ -1164,12 +1269,18 @@ export function serializeToCarve(doc) {
                 return;
             }
             if (node.type === 'carveEmptyMark') {
-                result += emptyMarkSource(node.attrs);
+                if (!isEmptyCode(node) || (openRunEnds && idx === content.length - 1)) {
+                    result += emptyMarkSource(node.attrs);
+                }
                 return;
             }
             if (node.type === 'text') {
                 let text = node.text || '';
                 const marks = node.marks || [];
+                if (node.carveOpenRun && !marks.some((mark) => groupableDelimitedMarks.has(mark.type))
+                    && (marks.length || !openRunEnds || idx < content.length - 1)) {
+                    text = '';
+                }
 
                 // Check each mark type
                 const codeMark = marks.find(m => m.type === 'code');
@@ -1302,6 +1413,10 @@ export function serializeToCarve(doc) {
                 // is literal text, so both always serialize braced.
                 // Innermost, because the content is literal: any other mark
                 // has to wrap the whole `{# ... #}`, never sit inside it.
+                // An unclosed run ends at the FIRST braced mark closer around
+                // it, so only the innermost mark needs its forced form and
+                // every mark outside it follows the ordinary bare rules.
+                let runOpen = !!node.carveOpenRun;
                 if (hasCriticComment) t = '{#' + t + '#}';
                 if (hasSub) t = '{,' + t + ',}';
                 if (hasSup) t = '{^' + t + '^}';
@@ -1310,11 +1425,36 @@ export function serializeToCarve(doc) {
                 // cannot round-trip - a Carve limitation, not fixable here.
                 if (hasInsert) t = '{+' + t + '+}';
                 if (hasDelete) t = '{-' + t + '-}';
-                if (hasStrike && !hasDelete) t = '~' + t + '~';
-                if (hasHighlight) t = bareable('=') ? '=' + t + '=' : '{=' + t + '=}';
-                if (hasUnderline) t = '_' + t + '_';
-                if (hasItalic) t = '/' + t + '/';
-                if (hasBold) t = '*' + t + '*';
+                // Every one of those is braced, so any of them already ended it.
+                if (hasCriticComment || hasSub || hasSup || hasInsert || hasDelete) runOpen = false;
+                // The outermost bare delimiter touches the neighboring text. Where
+                // the spec's bare_opener or bare_closer would refuse it there,
+                // only the forced form keeps the mark.
+                const outermost = link || carveSpan || abbr ? null
+                    : hasBold ? '*' : hasItalic ? '/' : hasUnderline ? '_' : hasStrike && !hasDelete ? '~' : null;
+                const previous = result.slice(-1);
+                const beforePrevious = result.slice(-2, -1);
+                // A marked neighbor starts with its own delimiter or bracket.
+                const next = content[idx + 1];
+                const following = next?.type === 'text' && !(next.marks || []).length ? (next.text || '')[0] || '' : '';
+                const glued = (delim) => WORD_CHARACTER.test(previous) || previous === delim
+                    || ((delim === '/' || delim === '_') && (previous === '/' || previous === '_')
+                        && beforePrevious !== '' && !/\s/.test(beforePrevious))
+                    || WORD_CHARACTER.test(following);
+                const wrap = (delim) => {
+                    const forced = runOpen || (delim === outermost && glued(delim));
+                    runOpen = false;
+                    return forced ? '{' + delim + t + delim + '}' : delim + t + delim;
+                };
+                if (hasStrike && !hasDelete) t = wrap('~');
+                if (hasHighlight) {
+                    const forced = runOpen || !bareable('=');
+                    runOpen = false;
+                    t = forced ? '{=' + t + '=}' : '=' + t + '=';
+                }
+                if (hasUnderline) t = wrap('_');
+                if (hasItalic) t = wrap('/');
+                if (hasBold) t = wrap('*');
                 if (resumeDelimitedBold && hasBold && t.startsWith('*')) {
                     t = t.slice(1);
                     resumeDelimitedBold = false;
@@ -1438,10 +1578,8 @@ export function serializeToCarve(doc) {
                 } else {
                     result += '![' + alt + '](' + src + title + ')' + imgAttrs;
                 }
-            } else if (node.type === 'carveMention') {
-                result += '@' + (node.attrs?.id || '');
-            } else if (node.type === 'carveTag') {
-                result += '#' + (node.attrs?.id || '');
+            } else if (node.type === 'carveMention' || node.type === 'mention' || node.type === 'carveTag') {
+                result += serializeMention(node, report);
             } else if (node.type === 'carveFootnote') {
                 if (node.attrs?.carveSource) {
                     result += node.attrs.carveSource;
@@ -1683,9 +1821,17 @@ function emptyMarkSource(attrs) {
             return '{++}' + serializeAttributes(markAttrs);
         case 'carveDelete':
             return '{--}' + serializeAttributes(markAttrs);
+        case 'code':
+            // An attribute run after an unclosed run is code content, so the
+            // span's attributes have no spelling.
+            return '``';
         default:
             return '';
     }
+}
+
+function isEmptyCode(node) {
+    return node?.type === 'carveEmptyMark' && node.attrs?.markType === 'code';
 }
 
 /**

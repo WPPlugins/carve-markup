@@ -6,11 +6,14 @@ export const CarveLiteral = Node.create({
     name: 'carveLiteral',
     group: 'inline',
     inline: true,
-    atom: true,
-    addAttributes() { return { content: { default: '' }, ...attributeSlots(['data-carve-literal']) }; },
-    parseHTML() { return [{ tag: 'code[data-carve-literal]' }]; },
+    content: 'text*',
+    marks: '',
+    addAttributes() { return { content: { default: null }, ...attributeSlots(['content', 'data-carve-literal']) }; },
+    // Above the default 50: the Code mark claims any <code>, and it would
+    // then read this node's marker as an authored key/value.
+    parseHTML() { return [{ tag: 'code[data-carve-literal]', priority: 60 }]; },
     renderHTML({ HTMLAttributes, node }) {
-        return ['code', mergeAttributes(HTMLAttributes, { 'data-carve-literal': 'true' }), node.attrs.content];
+        return ['code', mergeAttributes(HTMLAttributes, { 'data-carve-literal': 'true' }), 0];
     },
 });
 

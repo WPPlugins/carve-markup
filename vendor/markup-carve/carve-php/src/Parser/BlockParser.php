@@ -54,7 +54,7 @@ use MarkupCarve\Carve\Transform\BlockImagePromotion;
 use MarkupCarve\Carve\Util\StringUtil;
 
 /**
- * Block-level parser for Djot
+ * Block-level parser for Carve
  */
 class BlockParser
 {
@@ -213,6 +213,17 @@ class BlockParser
      * @var int
      */
     private const FOOTNOTE_BODY_COLUMN = 2;
+
+    /**
+     * How many footnote bodies the current parse is inside.
+     *
+     * Only a note nested in another note's body needs its floor measured on the
+     * authored source; a note in a list item or a description body is placed by
+     * the host's own content column and has always been read correctly from
+     * this coordinate system. carve-js#1666 draws the same line with its
+     * `hostIsFootnoteBody` parameter.
+     */
+    private int $footnoteBodyDepth = 0;
 
     /**
      * @var int
@@ -1433,9 +1444,11 @@ class BlockParser
                 $outerPendingAttributeOrder = $this->pendingAttributeOrder;
                 $this->pendingAttributes = [];
                 $this->pendingAttributeOrder = [];
+                $this->footnoteBodyDepth++;
                 try {
                     $this->parseBlocks($this->footnotes[$label], $body['lines'], 0, $body['lineMap']);
                 } finally {
+                    $this->footnoteBodyDepth--;
                     $this->discoveringDefinitions = false;
                     $this->pendingAttributes = $outerPendingAttributes;
                     $this->pendingAttributeOrder = $outerPendingAttributeOrder;
@@ -2127,9 +2140,11 @@ class BlockParser
             $outerPendingAttributeOrder = $this->pendingAttributeOrder;
             $this->pendingAttributes = [];
             $this->pendingAttributeOrder = [];
+            $this->footnoteBodyDepth++;
             try {
                 $this->parseBlocks($this->footnotes[$label], $body['lines'], 0, $body['lineMap']);
             } finally {
+                $this->footnoteBodyDepth--;
                 $this->pendingAttributes = $outerPendingAttributes;
                 $this->pendingAttributeOrder = $outerPendingAttributeOrder;
             }
@@ -2924,7 +2939,7 @@ class BlockParser
         $singleLineAttrStr = $this->parseSingleLineBlockAttributePayload($line);
         if ($singleLineAttrStr !== null) {
             $attrStr = $singleLineAttrStr;
-            if (!preg_match('/^[.#:a-zA-Z]/', $attrStr) || str_starts_with($attrStr, '%')) {
+            if (!preg_match('/^[.#:a-zA-Z_]/', $attrStr) || str_starts_with($attrStr, '%')) {
                 return null;
             }
             $consumed = 1;
@@ -2941,7 +2956,7 @@ class BlockParser
             $nextLine = $lines[$i];
             if (preg_match('/^(.*)\}[ \t]*$/', $nextLine, $closeMatch)) {
                 $attrStr = trim($attrContent . ' ' . $closeMatch[1]);
-                if (!preg_match('/^[.#:a-zA-Z]/', $attrStr) || str_starts_with($attrStr, '%')) {
+                if (!preg_match('/^[.#:a-zA-Z_]/', $attrStr) || str_starts_with($attrStr, '%')) {
                     return null;
                 }
                 $consumed = $i - $start + 1;
@@ -3417,6 +3432,47 @@ class BlockParser
         }
     }
 
+    /**
+     * The column `$line`'s content occupies in the AUTHORED source, or null
+     * when this parse cannot place it there.
+     *
+     * Not the authored line's leading whitespace: the first line of a container
+     * body still carries the opener that introduced it, so a note written into
+     * a description body measures as column 0 while its marker stands at the
+     * column the `:` left it in. The body line is the authored line's tail, so
+     * the columns the prefix occupies are the answer, whatever the prefix is
+     * made of.
+     */
+    private function authoredColumnOf(int $index, string $line): ?int
+    {
+        $sourceLine = $this->sourceLineFor($index);
+        $authored = $this->sourceLines[$sourceLine] ?? null;
+        if ($authored === null) {
+            return null;
+        }
+
+        $content = ltrim($line, " \t");
+        if ($content === '' || !str_ends_with($authored, $content)) {
+            return IndentationHelper::getLeadingColumns($authored);
+        }
+
+        $prefix = substr($authored, 0, strlen($authored) - strlen($content));
+
+        return IndentationHelper::getLeadingColumns((string)preg_replace('/[^\t]/', ' ', $prefix) . 'x');
+    }
+
+    /**
+     * A note's body floor on the AUTHORED source: two columns past the column
+     * its `[^label]:` marker was written at. Null when the mapping is absent, so
+     * the caller keeps the coordinate-system floor it used before.
+     */
+    private function authoredFootnoteBodyFloor(int $definitionIndex, string $definitionLine): ?int
+    {
+        $marker = $this->authoredColumnOf($definitionIndex, $definitionLine);
+
+        return $marker === null ? null : $marker + self::FOOTNOTE_BODY_COLUMN;
+    }
+
     private function sourceLineFor(int $index): int
     {
         return $this->currentLineMap[$index] ?? ($this->currentLineMap === null ? $index : -1);
@@ -3669,8 +3725,11 @@ class BlockParser
         $singleLineAttrStr = $this->parseSingleLineBlockAttributePayload($line);
         if ($singleLineAttrStr !== null) {
             $attrStr = $singleLineAttrStr;
-            // Exclude _ * = + - ~ ^ which are braced inline markers (not block attributes)
-            if (!preg_match('/^[.#:a-zA-Z]/', $attrStr) || str_starts_with($attrStr, '%')) {
+            // Exclude * = + - ~ ^ which are braced inline markers. `_` leads an
+            // identifier, so `{_k=1}` is a block-attribute line; the boolean
+            // form that collides with forced underline is refused by
+            // `isValidAttrPayload` instead (carve-php#2021).
+            if (!preg_match('/^[.#:a-zA-Z_]/', $attrStr) || str_starts_with($attrStr, '%')) {
                 return null;
             }
 
@@ -3718,8 +3777,9 @@ class BlockParser
                 $attrContent .= ' ' . $closeMatch[1];
                 $attrStr = trim($attrContent);
 
-                // Exclude _ * = + - ~ ^ which are braced inline markers (not block attributes)
-                if (!preg_match('/^[.#:a-zA-Z]/', $attrStr) || str_starts_with($attrStr, '%')) {
+                // Exclude * = + - ~ ^ which are braced inline markers; `_` leads an
+                // identifier and is refused for the boolean form alone.
+                if (!preg_match('/^[.#:a-zA-Z_]/', $attrStr) || str_starts_with($attrStr, '%')) {
                     return null;
                 }
                 // The whole payload must be valid, else it is not a block-
@@ -4821,27 +4881,6 @@ class BlockParser
         return $count;
     }
 
-    /**
-     * Does any non-blank line follow `$index` in this stream?
-     *
-     * The stream, not the document: a container hands its own dedented body
-     * lines to the paragraph reader, so the same run is followed by a body at
-     * document level and by nothing inside a container.
-     *
-     * @param array<string> $lines
-     * @param int $index
-     */
-    protected function hasNonBlankLineAfter(array $lines, int $index): bool
-    {
-        for ($j = $index + 1, $count = count($lines); $j < $count; $j++) {
-            if (!IndentationHelper::isBlankLine($lines[$j])) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     protected function isBareColonFence(string $line, ?int &$length = null): bool
     {
         if (preg_match('/^(:+)[ \t]*$/', $line, $m) !== 1 || strlen($m[1]) < 3) {
@@ -5915,7 +5954,13 @@ class BlockParser
                         // If we've seen content at a higher indent level (actual nested content),
                         // and now we're back at the marker level (subIndent) after a blank line,
                         // this content belongs to the parent level - break to let parent handle it
-                        if ($lineIndent === $subIndent && $maxContentIndent > $subIndent && $sawBlankLine) {
+                        // UNLESS IT CONTINUES THE LIST ALREADY COLLECTED. A
+                        // marker at the column the collected list opened at is
+                        // that list's next item, whatever a deeper list did in
+                        // between (markup-carve/carve-php#2140).
+                        $continuesCollectedList = $subSawListMarker
+                            && $this->listParser->parseListItemMarker(ltrim(IndentationHelper::stripLeadingColumns($subLine, $subIndent), " \t")) !== null;
+                        if ($lineIndent === $subIndent && $maxContentIndent > $subIndent && $sawBlankLine && !$continuesCollectedList) {
                             // Set flags so parent loop handles this as continuation content
                             $lastItemHadBlankAfter = true;
                             $brokeForParentContent = true;
@@ -6094,7 +6139,7 @@ class BlockParser
                     if ($subLines !== []) {
                         $this->parseItemBlocks($lastItem, $subLines, $subLineMap, $subEligible);
                     }
-                    // In djot, blank lines within nested content don't make the parent list loose
+                    // Blank lines within nested content don't make the parent list loose
                     // The list is only loose if there's a blank line directly after item content
                     // (before nested content starts), which is already handled elsewhere
                     // Only reset if we didn't break to handle content at parent level
@@ -6654,6 +6699,14 @@ class BlockParser
      * @param bool $includeSublists
      * @param bool $skipOpaqueAtMinimum
      * @param bool $skipOnlyClosedOpaqueAtMinimum
+     * @param bool $absorbLeadNoteBody When the chunk's own LEAD is a footnote
+     *   definition, its body owns a block opener at PART 9 §16's floor too, so
+     *   the opener is absorbed by the note rather than rebased into the host.
+     *   Only the description-body host passes this: markup-carve/carve#1974
+     *   rules the opener-at-a-dd-hosted-note's-floor corner to match a plain
+     *   continuation line, which this engine already owns to the note. A note
+     *   reached AFTER other content is the `$i > $firstContentLine` case the
+     *   walk already handles for every host.
      *
      * @return array<string>
      */
@@ -6664,6 +6717,7 @@ class BlockParser
         bool $includeSublists = false,
         bool $skipOpaqueAtMinimum = true,
         bool $skipOnlyClosedOpaqueAtMinimum = false,
+        bool $absorbLeadNoteBody = false,
     ): array {
         // An uninterrupted marker-line descendant owns the entire chunk. Its
         // own recursive item parse will see any opener that reaches that item's
@@ -6901,9 +6955,21 @@ class BlockParser
                     // (carve-php#1907). A line ONE column past stays below the
                     // body column and is untouched here, so the host keeps it
                     // (carve#1957).
+                    //
+                    // A NOTE THAT IS THE CHUNK'S OWN LEAD OWNS ITS BODY TOO,
+                    // but only where the host asks it (markup-carve/carve#1974).
+                    // The lead-note form is where carve-js and carve-rs diverge,
+                    // so it stayed pinned to `$i > $firstContentLine` for every
+                    // host; carve#1974 rules it for the description body, where
+                    // an opener at the note's §16 floor is the note's exactly as
+                    // a plain continuation line already is - and the description
+                    // collector is the one caller that passes the flag.
                     if (
                         $firstContentLine !== null
-                        && $i > $firstContentLine
+                        && (
+                            $i > $firstContentLine
+                            || ($absorbLeadNoteBody && $i === $firstContentLine)
+                        )
                         && preg_match(self::FOOTNOTE_DEFINITION_PATTERN, $line) === 1
                     ) {
                         $i = $this->footnoteDefinitionBodyExtent($lines, $i, $count);
@@ -9188,6 +9254,10 @@ class BlockParser
                     $body,
                     includeSublists: true,
                     skipOnlyClosedOpaqueAtMinimum: true,
+                    // A block opener at a description-hosted note's §16 floor is
+                    // owned by the note, not rebased into the `dd` as its own
+                    // block (markup-carve/carve#1974).
+                    absorbLeadNoteBody: true,
                 );
                 $dd = new DefinitionDescription();
                 $this->stampNodeSourceLine($dd, $this->sourceLineFor($definitionStart));
@@ -9501,6 +9571,7 @@ class BlockParser
             implode("\n", $texts),
             $lines[0][1],
             sourceMap: $this->lineBlockMap(array_merge($segments, $endingSegments)),
+            lineBlock: true,
         );
         $this->convertParagraphSoftBreaksToHardBreaks($paragraph, $lineEndings);
         $this->placeVerseComments($paragraph, $verseComments, $verseCommentSources);
@@ -10875,7 +10946,25 @@ class BlockParser
 
                 continue;
             }
-            if (IndentationHelper::getLeadingColumns($nextLine, self::FOOTNOTE_BODY_COLUMN) >= self::FOOTNOTE_BODY_COLUMN) {
+            // TWO COLUMNS PAST THE NOTE'S OWN MARKER, measured on the AUTHORED
+            // source rather than on this coordinate system. A nested note is
+            // handed here already dedented to the column it reaches, so its
+            // marker reads as flush and a fixed floor of two let the note claim
+            // a trailing line BELOW its own content column - which PART 0's
+            // owner-selection table gives to the nearest surviving ancestor
+            // (markup-carve/carve#1971). The authored columns are still on
+            // `sourceLines`, so the comparison is made there and the dedent that
+            // placement depends on is left alone. carve-js#1666 and
+            // carve-rs#1575 measure the same floor from the marker they were
+            // written at.
+            $authoredFloor = $this->footnoteBodyDepth > 0
+                ? $this->authoredFootnoteBodyFloor($start, $lines[$start])
+                : null;
+            $authoredNext = $this->authoredColumnOf($i, $nextLine);
+            $reaches = $authoredFloor === null || $authoredNext === null
+                ? IndentationHelper::getLeadingColumns($nextLine, self::FOOTNOTE_BODY_COLUMN) >= self::FOOTNOTE_BODY_COLUMN
+                : $authoredNext >= $authoredFloor;
+            if ($reaches) {
                 $bodyLines[] = IndentationHelper::stripLeadingColumns($nextLine, self::FOOTNOTE_BODY_COLUMN);
                 $bodyLineMap[] = $this->sourceLineFor($i);
                 $i++;
@@ -12341,19 +12430,14 @@ class BlockParser
             return $this->isCaptionableParagraphContent(implode("\n", $contentLines), $sourceLine);
         }
 
-        // A BARE COLON RUN INTERRUPTS ONLY WITH A BODY BELOW IT (PART 9 §12).
-        // Written with no info string the line is closer-shaped, and §12 lets
-        // one open a block only when a non-blank line follows it in the stream
-        // it was read from - which is why the SAME three lines answer two ways
-        // at two hosts: at document level `after` follows the run, and in a
-        // container body the run is the last line the container holds. Asking
-        // only whether the paragraph already carries an unclaimed opener left
-        // the container case opening an empty div and ending a paragraph the
-        // run belongs to (markup-carve/carve-php#1893).
-        if (
-            $this->isBareColonFence($line)
-            && ($hasUnclaimedColonFenceLine || !$this->hasNonBlankLineAfter($lines, $i))
-        ) {
+        // A bare colon run does not interrupt only when the open paragraph
+        // already carries an unclaimed colon opener the run would close (PART
+        // 9 §12). Otherwise an opener ALWAYS opens: a wrong-width bare run is
+        // an ordinary opener, and it interrupts the paragraph and opens an
+        // (empty) block - matching carve-js / carve-rs and grammar §12
+        // (markup-carve/carve#1970). The lazy-folded `- :::` marker-line
+        // exception is handled in the list-item collector, not here.
+        if ($this->isBareColonFence($line) && $hasUnclaimedColonFenceLine) {
             return false;
         }
 
@@ -12722,7 +12806,7 @@ class BlockParser
      * Whether a line is a standalone single-line block-attribute line: a
      * `{...}` block alone on the line that yields attributes (matching the
      * single-line case recognised by tryParseBlockAttributes). Braced inline
-     * markers (`_ * = + - ~ ^`) and comment blocks (`%`) are excluded.
+     * markers (`* = + - ~ ^`) and comment blocks (`%`) are excluded.
      */
     protected function isBlockAttributeLine(string $line): bool
     {
@@ -12735,7 +12819,7 @@ class BlockParser
         // start with an attribute char: an invalid one like `{# id}` (a
         // space-broken id) is NOT a block-attribute line, so it continues the
         // paragraph as text rather than splitting it. Matches carve-js / carve-rs.
-        return preg_match('/^[.#:a-zA-Z]/', $attrStr) === 1
+        return preg_match('/^[.#:a-zA-Z_]/', $attrStr) === 1
             && !str_starts_with($attrStr, '%')
             && $this->inlineParser->isValidAttrPayload($attrStr);
     }
@@ -13650,8 +13734,25 @@ class BlockParser
                     && $this->isReferenceDefinitionLine($trimmed)
                     && ($nested === 0 || $base < $nested)
                 ) {
-                    $lines[$index] = $trimmed . substr($line, strlen($opener));
-                    $opener = $trimmed;
+                    // DEDENT TO THE NOTE IT REACHES, not flush to the outer
+                    // body. By [CARVE-P0-004] the line belongs to the innermost
+                    // ENCLOSING note whose body content column it still reaches
+                    // (markup-carve/carve#1921 owner selection). Trimming flush
+                    // had only two sinks and no mid tier, so a definition - and
+                    // the run below a consumed one - in the band between the mid
+                    // and inner body columns landed in the OUTER note
+                    // (markup-carve/carve-php#1895). Leaving exactly the reached
+                    // note's body column keeps it there for the re-collect; no
+                    // note reached means column 0, the original flush.
+                    $target = 0;
+                    foreach ($noteColumns as $column) {
+                        if ($column <= $base && $column > $target) {
+                            $target = $column;
+                        }
+                    }
+                    $reached = IndentationHelper::stripLeadingColumns($opener, $base - $target);
+                    $lines[$index] = $reached . substr($line, strlen($opener));
+                    $opener = $reached;
                 }
             }
             // ARMED OFF THE DEFINITION LINE ITSELF, not off the tracker's
@@ -13663,8 +13764,15 @@ class BlockParser
             // dedents out of the inner one.
             $local = ltrim($opener, " \t");
             if (preg_match(self::FOOTNOTE_DEFINITION_PATTERN, $local) === 1) {
-                // A NOTE AT OR ABOVE AN OPEN ONE'S BASE CLOSES IT FIRST.
-                while ($noteColumns !== [] && $base <= end($noteColumns) - self::FOOTNOTE_BODY_COLUMN) {
+                // A NOTE THAT DOES NOT REACH THE OPEN ONE'S BODY COLUMN CLOSES
+                // IT FIRST. A note nests in another only when its marker reaches
+                // that note's body content column (marker + 2); a marker one
+                // column shy of it is a SIBLING, not a child, so the enclosing
+                // note closes (carve-js#1664, markup-carve/carve#1946). Popping
+                // at the enclosing MARKER instead kept a shy note nested and let
+                // it - and the consumed definition below it - over-reach a
+                // trailing line that belongs to the ancestor (carve-php#1895).
+                while ($noteColumns !== [] && $base < end($noteColumns)) {
                     array_pop($noteColumns);
                 }
                 $noteColumns[] = $base + self::FOOTNOTE_BODY_COLUMN;
@@ -15247,9 +15355,38 @@ class BlockParser
 
         $document = new Document();
         $this->extractDefinitions($lines, $this->normalizedSource);
+        // ARMED THE SAME WAY parse() ARMS IT. `extractDefinitions()` only sets
+        // the flag; the definitions themselves are collected by the structural
+        // walk below, and only while discovery is on. The first pass turns it
+        // OFF before finishing, so without this the second walk collected no
+        // definitions at all and every reference in the rebuilt tree was
+        // unresolvable (carve-php#1937).
+        if ($this->integratedDefinitionPass) {
+            $this->discoveringDefinitions = true;
+        }
         $this->extractHeadingReferences($lines);
         $this->seedHeadingReferences($headingReferences);
         $this->parseBlocks($document, $lines, 0, topLevel: true);
+        // THE SECOND PASS HAS TO FINISH THE SAME WAY THE FIRST ONE DOES.
+        //
+        // Inline parsing resolves a reference against the definitions
+        // collected SO FAR, so a definition written below its use is still
+        // missing when the link is built. `parse()` repairs that afterwards by
+        // running this same block - but on the tree the FIRST pass produced,
+        // which this pass has just replaced. So the rebuilt tree kept every
+        // forward reference unresolved and rendered it as its source text:
+        // `[text][ref]` written above `[ref]: /target` came out literally
+        // (carve-php#1937).
+        //
+        // Calling the whole finish rather than the forward-reference walk
+        // alone is deliberate: `extractDefinitions()` above re-arms the
+        // integrated pass, and the work it defers - footnote bodies discovered
+        // mid-walk, caption slots, the collected definitions themselves - has
+        // to land before anything can be resolved against it.
+        if ($this->integratedDefinitionPass) {
+            $this->discoveringDefinitions = false;
+            $this->finishIntegratedDefinitionPass($document, $lines);
+        }
         $document->setSourceLength($sourceLength);
 
         return $document;

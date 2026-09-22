@@ -378,6 +378,7 @@ class ProseMirrorRenderer
      */
     protected function renderInlines(array $nodes, array $marks): array
     {
+        $this->noteMergeableSiblings($nodes);
         $out = [];
         foreach ($nodes as $node) {
             $rawRef = UnresolvedReference::sourceOf($node);
@@ -531,7 +532,9 @@ class ProseMirrorRenderer
             if ($marks !== []) {
                 $inline['marks'] = $marks;
             }
-            $children = $this->renderInlines($node->getChildren(), []);
+            // A substitution is an editor atom: both halves ride on its attrs,
+            // so its `substitution_half` children are not editor content.
+            $children = $node instanceof Substitution ? [] : $this->renderInlines($node->getChildren(), []);
             if ($children !== []) {
                 $inline['content'] = $children;
             }
@@ -539,6 +542,39 @@ class ProseMirrorRenderer
         }
 
         return $out;
+    }
+
+    /**
+     * Records two sibling marks the editor model cannot hold apart.
+     *
+     * A mark set carries no boundary, so `{/x/}{/y/}` comes back as one run:
+     * ProseMirrorToCarve::mergeAdjacentMarks() has to merge them, because a
+     * single Carve mark arrives as several text nodes and reassembling it
+     * needs the same rule. The HTML differs, so the document is not fully
+     * covered (carve-php#2014).
+     *
+     * The condition mirrors that merge: same class, same attributes, and not
+     * one of the two content-bearing marks, whose text rides on the node and
+     * which renderInlines() therefore emits one text node each.
+     *
+     * @param array<\MarkupCarve\Carve\Node\Node> $nodes
+     */
+    protected function noteMergeableSiblings(array $nodes): void
+    {
+        $previous = null;
+        foreach ($nodes as $node) {
+            if (
+                $previous !== null
+                && SchemaMap::isMark($node->getType())
+                && !$node instanceof Code
+                && !$node instanceof CriticComment
+                && SchemaMap::isSameMark($previous, $node)
+            ) {
+                $this->degraded[$node->getType()] = 'a mark set carries no boundary, so two abutting '
+                    . 'spans of it come back as one run';
+            }
+            $previous = $node;
+        }
     }
 
     /**
@@ -832,6 +868,15 @@ class ProseMirrorRenderer
         } elseif ($node instanceof Substitution) {
             $attrs['oldText'] = $node->getOldText();
             $attrs['newText'] = $node->getNewText();
+            // The editor keeps each half as plain text, so markup inside one is
+            // flattened (markup-carve/carve-grammars#466).
+            foreach ([$node->getOld(), $node->getNew()] as $half) {
+                foreach ($half->getChildren() as $child) {
+                    if (!$child instanceof Text) {
+                        $this->degraded['substitution'] = 'the editor keeps each half as plain text, so inline markup inside it is flattened';
+                    }
+                }
+            }
         } elseif ($node instanceof HeadingRef) {
             // The resolved href is a resolution artifact; the target is the
             // authored identity, so only it is carried.

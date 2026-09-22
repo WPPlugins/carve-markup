@@ -147,6 +147,11 @@
     // ... and additionally not opening on the `^` that marks a footnote
     // reference, for the two span rules that guarded against it before.
     var bracketTextSpan = '(?![\\]^])' + bracketText;
+    // An escaped opener is text: `\[x](u)` is not a link (carve-grammars#460).
+    // The lookbehind sits after the opener, so it only runs where one matched.
+    var unescaped = function (opener) {
+        return opener + '(?<!(?:^|[^\\\\])(?:\\\\\\\\)*\\\\' + opener + ')';
+    };
     // An EMPTY block is valid only glued to a preceding `]` (`[x]{}` ->
     // <span>x</span>); a bare `{}` in prose is literal text (corpus 123).
     // An EMPTY attribute block is valid only where it is glued to a preceding
@@ -154,7 +159,7 @@
     // (corpus 123). Prism tokenizes left to right, so the span and its empty
     // block have to be ONE rule -- a lookbehind would lose its `]` to the span.
     var spanEmptyAttrs = {
-        pattern: new RegExp('\\[' + bracketTextSpan + '\\]\\{\\s*\\}'),
+        pattern: new RegExp(unescaped('\\[') + bracketTextSpan + '\\]\\{\\s*\\}'),
         inside: {
             'attr-value': { pattern: /\{\s*\}/, inside: { 'punctuation': /[{}]/ } },
             'string': new RegExp('\\[' + bracketText + '\\]'),
@@ -176,9 +181,13 @@
         // hard-break rule - Prism applies a pattern to the remaining text chunk,
         // so `^` matches at a chunk boundary rather than a real line start.
         pattern: RegExp(
-            '(?<=(?:^|\\n)[ \\t]*)\\{\\s*' + attrItem + '(?:\\s+' + attrItem + ')*\\s*\\}'
-            + '|\\{[ \\t]*' + attrItem + '(?:[ \\t]+' + attrItem + ')*[ \\t]*\\}',
+            // A block at a line start must fill its line: `{.c} para` and `- {.c} text` are text.
+            '(?<=(?:^|\\n)[ \\t]*)\\{(?!__\\})\\s*' + attrItem + '(?:\\s+' + attrItem + ')*\\s*\\}' + '(?=(?:[ \\t]*\\{(?:"(?:\\\\.|[^"\\\\\\n])*"|\'(?:\\\\.|[^\'\\\\\\n])*\'|[^{}"\'\\n])*\\})*[ \\t]*(?:\\n|$))'
+            + '|(?<=[*/_~=`>}:)\\]$<|])' + '\\{(?!__\\})[ \\t]*' + attrItem + '(?:[ \\t]+' + attrItem + ')*[ \\t]*\\}'
+            + '|(?<=(?:^|\\n)[ \\t]*(?:[-+*]|\\d{1,9}[.)]|[A-Za-z]{1,8}[.)]|\\.))' + '\\{(?!__\\})[ \\t]*' + attrItem + '(?:[ \\t]+' + attrItem + ')*[ \\t]*\\}'
+            + '|(?<=(?:^|\\n)[ \\t]*(?:[-+*]|\\d{1,9}[.)]|[A-Za-z]{1,8}[.)]|\\.)(?:\\{[^{}\\n]*\\})?(?:[ \\t]+\\[[ xX]\\])?[ \\t]+)' + '\\{(?!__\\})\\s*' + attrItem + '(?:\\s+' + attrItem + ')*\\s*\\}' + '(?=[ \\t]*(?:\\n|$))',
         ),
+        greedy: true,
         alias: 'attr-value',
         inside: {
             'id': /#[A-Za-z_][\w-]*/,
@@ -195,16 +204,173 @@
 
     var bracedCommentPattern = /\{%(?:[^%\n]|\n(?![ \t\r]*\n)){0,4096}(?:%(?!\})(?:[^%\n]|\n(?![ \t\r]*\n)){0,4096}){0,32}%\}/;
 
+    // A bare delimiter cannot close through a braced inline. Keep each member
+    // of the brace-pair family atomic while a surrounding bare span searches
+    // for its closer. The bodies use the same bounded, tempered shape as the
+    // individual forced/editorial rules below.
+    var bracedKinds = ['\\*', '/', '_', '\\^', ',', '~', '=', '\\+', '-', '#', '%'];
+    function bracedInline(kinds) {
+        return '\\{(?:' + kinds.map(function (kind) {
+            return kind + '(?:[^' + kind + '\\n]|' + kind + '(?!\\})){1,4096}' + kind;
+        }).join('|') + ')\\}';
+    }
+    var opaqueBracedInline = bracedInline(bracedKinds);
+
+    // Link destinations and autolinks are opaque too (PART 9 section 9 E2a): the
+    // `/` in `/see [x](http://a.b/c) now/` does not close the italic. Each part
+    // accepts only what its production does: a complete label before `](`
+    // (`link_text`, four levels deep), the destination and title escapes, one
+    // space before a title, and the `url_char` and `email_autolink` alphabets.
+    // Parentheses nest two levels inside a destination.
+    var labelLineEnd = '\\n(?![ \\t]*\\n)';
+    var labelComment = '#(?:[^#\\n]|#(?!\\})|' + labelLineEnd + '){1,512}#\\}';
+    var labelCode = [3, 2, 1].map(function (n) {
+        var run = '```'.slice(0, n);
+        return run + '(?:[^`\\n]|' + (n > 1 ? '`(?!' + run.slice(1) + ')|' : '') + labelLineEnd + '){1,512}' + run + '(?!`)';
+    }).join('|');
+    var labelChar = '\\\\(?:[^\\n]|(?=\\n))|' + labelCode + '|\\{' + labelComment
+        + '|\\{(?!' + labelComment + ')|[^\\[\\]\\\\`{\\n]|' + labelLineEnd;
+    var opaqueLabel = '(?:' + labelChar + '){0,512}';
+    for (var labelDepth = 0; labelDepth < 3; labelDepth++) {
+        opaqueLabel = '(?:' + labelChar + '|\\[' + opaqueLabel + '\\]){0,512}';
+    }
+    // `email_autolink` letters are Unicode letters. Without the `u` flag any
+    // non-ASCII character that is not whitespace stands in for one.
+    var emailClass = function (chars) {
+        return '(?:[A-Za-z' + chars + ']|[^\\x00-\\x7F\\s])';
+    };
+    var destChar = '\\\\[()\\\\]|\\\\(?![()\\\\])|[^ \\t\\r\\n()\\\\]';
+    var destination = '(?:' + destChar + '|\\((?:' + destChar + '|\\((?:' + destChar + '){0,256}\\)){0,256}\\)){0,2048}';
+    // A destination is never empty (carve#2070): `[x]()` and `[x]( "t")` are text.
+    var nonEmptyDestination = '(?![ \\t\\r\\n)])' + destination;
+    var titled = function (quote) {
+        return quote + '(?:\\\\' + quote + '|\\\\(?!' + quote + ')|[^' + quote + '\\\\\\r\\n]){0,512}' + quote;
+    };
+    // `url_char` outside ASCII excludes C1 controls, White_Space and format
+    // characters; a format character above the BMP is caught at its surrogates.
+    var urlChar = '(?:[A-Za-z0-9\\-._~:/?#\\[\\]@!$&\'()*+,;=%]'
+        + '|(?!\\uD804[\\uDCBD\\uDCCD]|\\uD80D[\\uDC30-\\uDC3F]|\\uD82F[\\uDCA0-\\uDCA3]|\\uD834[\\uDD73-\\uDD7A]|\\uDB40[\\uDC01\\uDC20-\\uDC7F])'
+        + '[^\\x00-\\xA0\\xAD\\u0600-\\u0605\\u061C\\u06DD\\u070F\\u0890\\u0891\\u08E2\\u1680\\u180E\\u2000-\\u200F\\u2028-\\u202F\\u205F-\\u2064\\u2066-\\u206F\\u3000\\uFEFF\\uFFF9-\\uFFFB])';
+    // The same `url_char` for a pattern built with the `u` flag, where an astral
+    // character is one code point rather than a surrogate pair.
+    var urlCharUnicode = urlChar.replace(/\(\?!\\uD804.*?\)(?=\[\^)/,
+        '(?![\\u{110BD}\\u{110CD}\\u{13430}-\\u{1343F}\\u{1BCA0}-\\u{1BCA3}\\u{1D173}-\\u{1D17A}\\u{E0001}\\u{E0020}-\\u{E007F}])');
+    var linkTail = '\\]\\(' + nonEmptyDestination + '(?: (?:' + titled('"') + '|' + titled('\'') + '))?\\)';
+    // Only a title directly before the closing `)` is a string.
+    var linkTitle = /(?<= )(?:"(?:\\"|\\(?!")|[^"\\\r\n])*"|'(?:\\'|\\(?!')|[^'\\\r\n])*')(?=\)$)/;
+    var opaqueInline = '(?:' + opaqueBracedInline
+        + '|\\[' + opaqueLabel + linkTail
+        + '|<[a-zA-Z][a-zA-Z0-9+.\\-]{0,2047}:' + urlChar + '{1,2048}>'
+        + '|<' + emailClass('0-9\\-_.+') + '{1,512}@(?:' + emailClass('0-9\\-_') + '{1,512}\\.){1,64}' + emailClass('') + '{1,512}>'
+        + ')';
+
+    // A substitution splits at its first top-level arrow: code, a comment and
+    // an escape are opaque (markup-carve/carve#2092).
+    var substitutionAtom = '\\\\[^\\n]'
+        + '|```(?:[^`\\n]|`(?!``)){1,4096}```(?!`)|``(?:[^`\\n]|`(?!`)){1,4096}``(?!`)|`[^`\\n]{1,4096}`(?!`)'
+        + '|\\{#(?:[^#\\n]|#(?!\\})){0,4096}#\\}|\\{%(?:[^%\\n]|%(?!\\})){0,4096}%\\}';
+    function substitutionHalf(notAfterTilde) {
+        var closedComment = '#(?:[^#\\n]|#(?!\\})){0,4096}#\\}|%(?:[^%\\n]|%(?!\\})){0,4096}%\\}';
+        // A code span still open at the closer ends there.
+        var openCode = notAfterTilde === '}' ? '|`+(?![^`\\n]{0,4096}`)' : '';
+        return '(?:' + substitutionAtom + openCode + '|\\{(?!' + closedComment + ')|[^\\\\`{~\\n]|~(?![' + notAfterTilde + '])){0,4096}?';
+    }
+
+    // The bare run as markup-carve/vscode-carve#258 reads it: a closed code span
+    // and a braced span of ANOTHER kind are atoms, and a delimiter of its own
+    // kind is body text where it cannot close. Built with the `u` flag.
+    var bareCode = '```(?:[^`\\n]|`(?!``)){1,4096}```(?!`)|``(?:[^`\\n]|`(?!`)){1,4096}``(?!`)|`[^`\\n]{1,4096}`(?!`)';
+    // A braced span's body: a braced span of another kind, a closed code span
+    // and a link destination or autolink are atoms, so the closer is the first
+    // one outside all three. `kinds` is empty for an insertion or deletion,
+    // which closes at its first closer.
+    function forcedBody(delimiter, kinds) {
+        var atom = '(?:' + (kinds === undefined ? bracedInline(bracedKinds.filter(function (kind) { return kind !== delimiter; })) + '|' : '')
+            + bareCode + '|\\[' + opaqueLabel + linkTail
+            + '|<[a-zA-Z][a-zA-Z0-9+.\\-]{0,2047}:' + urlChar + '{1,2048}>'
+            + '|<' + emailClass('0-9\\-_.+') + '{1,512}@(?:' + emailClass('0-9\\-_') + '{1,512}\\.){1,64}' + emailClass('') + '{1,512}>)';
+        // The cheap scan, tempered on the delimiter, fails fast where no closer
+        // exists at all.
+        var run = '(?:[^' + delimiter + '\\n]|\\n(?![ \\t\\r]*\\n)){0,4096}';
+        return '(?=' + run + '(?:' + delimiter + '(?!\\})' + run + '){0,32}' + delimiter + '\\})'
+            + '(?:' + atom + '|\\\\[^\\n]|(?!' + atom + ')[^\\n\\\\]|\\n(?![ \\t\\r]*\\n)){0,4096}?';
+    }
+
+    function bareRun(delimiter) {
+        var braced = bracedInline(bracedKinds.filter(function (kind) { return kind !== delimiter; }));
+        var opaque = '(?:' + braced
+            + '|\\[' + opaqueLabel + linkTail
+            + '|<[a-zA-Z][a-zA-Z0-9+.\\-]{0,2047}:' + urlCharUnicode + '{1,2048}>'
+            + '|<' + emailClass('0-9\\-_.+') + '{1,512}@(?:' + emailClass('0-9\\-_') + '{1,512}\\.){1,64}' + emailClass('') + '{1,512}>'
+            + ')';
+        return '(?:\\\\[^\\n]|' + bareCode + '|' + opaque
+            + '|(?<=\\s)' + delimiter + '|' + delimiter + '(?=[\\p{L}\\p{N}])'
+            + '|(?!' + opaque + ')[^' + delimiter + '\\\\\\n`]){1,4096}?';
+    }
+
     // Shared inline emphasis/markup, referenced from block tokens that contain
     // running text (headings, list items, table cells, quotes).
     var inline = {
-        'bold-italic': {
-            pattern: /\/\*(?=\S)[^*]+\*\//,
+        // No top-level arrow: forced-strike.
+        'changed': {
+            pattern: RegExp('\\{~' + substitutionHalf('>}') + '~>' + substitutionHalf('}') + '~\\}'),
+            greedy: true,
             alias: 'important',
         },
-        // The "no leading/trailing space" rule is expressed without JS
-        // lookbehind (unsupported on Safari < 16.4 and some engines): the first
-        // and last content chars are required to be non-space directly.
+        // BOTH NESTING ORDERS. The engine renders `/*both*/` and `*/both/*`
+        // identically - each is <strong><em>both</em></strong> - and only the
+        // canonical order had a branch, so the mirrored one fell through to
+        // 'bold' and came back a bold run holding two literal slashes
+        // (carve-grammars#375).
+        //
+        // The mirrored branch carries guards the canonical one must not have,
+        // and each is the engine's own asymmetry:
+        //
+        //   - `x/*b*/y` IS bold-italic and `x*/b/*y` is `x*<em>b</em>*y`,
+        //     because the mirrored opener leads with `*` and a `*` glued to a
+        //     word opens nothing.
+        //   - a `/` before the opener makes the pair ambiguous with a canonical
+        //     opener: `a /*/a/* b` is `a <em>*/a</em>* b`.
+        //   - the closer may not follow a `*`: `a */b*/* c` is
+        //     `a <strong>/b</strong>/* c`, while `a */*b/* c` IS combined - so
+        //     it is the character before the closer that decides.
+        //
+        // BOTH BODIES ARE TEMPERED, BY DIFFERENT AMOUNTS (carve-grammars#382),
+        // and the asymmetry was measured rather than chosen. The canonical body
+        // admits any `*` that does not start the closer. The MIRRORED body may
+        // not do the same: a `/` that does not start the closer is still
+        // ambiguous with a canonical opener, so its `/` is admitted only
+        // BETWEEN TWO WORD CHARACTERS, which is what lets `a */b/c/* d` read as
+        // the combined run the engine renders while `x *///* y` stays bold.
+        //
+        // The opener's `(?!\*[\s*])` is what pays for it. Over all 21,844
+        // documents `x */ body /* y` for every body of up to seven characters
+        // drawn from `* / space a`, judged by asking whether the engine renders
+        // the WHOLE body as one combined run:
+        //
+        //   strict (before)                    over 440   missed 603   wrong 1043
+        //   any non-closing slash (rejected)   over 5091  missed 161   wrong 5252
+        //   word-flanked slash alone           over 510   missed 461   wrong 971
+        //   word-flanked + opener guard (this) over 226   missed 461   wrong 687
+        //
+        // The temper alone RAISES over-colouring, and every shape it adds is
+        // one the opener guard refuses - `a */**a/a/* d` and `a */* a/a/* d`
+        // are bold runs in the engine. The guard costs nothing: `missed` is
+        // unchanged with and without it. Repeated over `* / space a .` to
+        // separate a word-character flank from a non-space one, the word-
+        // character spelling wins there too (311 wrong against 454).
+        //
+        // Both bodies are non-space at each end, and both may cross a line
+        // without crossing a blank one - corpus 208 is a combined run spanning
+        // two lines, and the highlight.js rule spells the same body. `a /*b */ c`
+        // is `<em>*b *</em>` and not a combined run; the old `[^*]+` body,
+        // guarded only at the opener, read it as one.
+        'bold-italic': {
+            pattern: /\/\*(?=\S)(?:[^*\n]|\*(?!\/)|\n(?!\s*\n)){1,4096}(?<=\S)\*\/|(?<![\w*/])\*\/(?=\S)(?!\*[\s*])(?:[^/\n]|(?<=\w)\/(?=\w)|\n(?!\s*\n)){1,4096}(?<![\s*])\/\*(?!\w)/,
+            alias: 'important',
+        },
+        // Bare runs require non-space flanks. Forced runs do not: braces make
+        // `{~ ~}` unambiguous, and the body only has to be non-empty.
         // Forced intraword family (PART 9 S22): `{*x*}` `{/x/}` `{_x_}` `{~x~}`.
         // Content may contain the delimiter -- `{/a/b/}` is <em>a/b</em> -- so the
         // run ends at the closing `X}`. These MUST precede 'attributes', or
@@ -222,43 +388,43 @@
         // past them is simply not matched and the `{` stays plain text, which is
         // the safe direction.
         'forced-bold': {
-            pattern: /\{\*(?=\S)[^*\n]{0,4096}(?:\*(?!\})[^*\n]{0,4096}){0,32}\*\}/,
+            pattern: RegExp('\\{\\*(?!\\*\\})' + forcedBody('\\*') + '\\*\\}'),
             alias: 'bold',
         },
         'forced-italic': {
-            pattern: /\{\/(?=\S)[^/\n]{0,4096}(?:\/(?!\})[^/\n]{0,4096}){0,32}\/\}/,
+            pattern: RegExp('\\{/(?!/\\})' + forcedBody('/') + '/\\}'),
             alias: 'italic',
         },
         'forced-underline': {
-            pattern: /\{_(?=\S)[^_\n]{0,4096}(?:_(?!\})[^_\n]{0,4096}){0,32}_\}/,
+            pattern: RegExp('\\{_(?!_\\})' + forcedBody('_') + '_\\}'),
             alias: 'underline',
         },
         'forced-strike': {
-            // `~` is tempered against BOTH `>` and `}` here: `(?!~>)` in the
-            // old form barred a substitution arrow from the body, and the lazy
-            // scan stopped at the first `~}`, so a `~` inside the body is
-            // neither.
-            pattern: /\{~(?=\S)[^~\n]{0,4096}(?:~(?![>}])[^~\n]{0,4096}){0,32}~\}/,
+            // An arrow is body text here: `changed` runs first and takes a
+            // top-level one.
+            // `(?!~\})` rejects the empty `{~~}` while admitting whitespace
+            // as real content, including the corpus spelling `{~ ~}`.
+            pattern: RegExp('\\{~(?!~\\})' + forcedBody('~') + '~\\}'),
             alias: 'deleted',
         },
         'bold': {
-            pattern: /\*[^*\s\n](?:[^*\n]*?[^*\s\n])?\*/,
+            // A `*` glued to a closer opens nothing: `*a**b* c` bolds only `a`.
+            pattern: new RegExp('(?<![\\w*])\\*(?![\\s*])' + bareRun('\\*') + '(?<=\\S)\\*(?![\\p{L}\\p{N}])', 'u'),
             alias: 'bold',
         },
         'italic': {
-            // leading guard via Prism lookbehind (avoids URLs, paths); the
-            // trailing `(?![\w/])` lookahead is fine (lookahead is universal).
-            pattern: /(^|[^\w/])\/[^/\s\n](?:[^/\n]*?[^/\s\n])?\/(?![\w/])/,
+            // The leading guard avoids URLs and paths.
+            pattern: new RegExp('(^|[^\\w/])/(?![\\s/])' + bareRun('/') + '(?<=\\S)/(?![\\p{L}\\p{N}])', 'u'),
             lookbehind: true,
             alias: 'italic',
         },
         'underline': {
-            pattern: /(^|[^\w_])_[^_\s\n](?:[^_\n]*?[^_\s\n])?_(?![\w_])/,
+            pattern: new RegExp('(^|[^\\w_/])_(?![\\s_])' + bareRun('_') + '(?<=\\S)_(?![\\p{L}\\p{N}])', 'u'),
             lookbehind: true,
             alias: 'underline',
         },
         'strike': {
-            pattern: /~[^~\s\n](?:[^~\n]*?[^~\s\n])?~/,
+            pattern: new RegExp('(?<![\\w~])~(?![\\s~])' + bareRun('~') + '(?<=\\S)~(?![\\p{L}\\p{N}])', 'u'),
             alias: 'deleted',
         },
         'highlight': {
@@ -285,13 +451,70 @@
             // the characters that changed a measurement when reverted, which
             // is why the three spellings are not identical.
             //
-            // The closer is deliberately unguarded - once a highlight is open
-            // the closer wins over the pattern in the engine too, so
-            // `x =y z<= w` marks `y z<`.
+            // AND AN ESCAPED FLANK IS NOT A FLANK (carve-grammars#380). A
+            // lookbehind sees a character, not whether it was escaped, so
+            // `a \!=b c= d` - where the `!` is literal and the `=` after it is
+            // an ordinary opener the engine marks - was refused, and
+            // `a \=b c= d`, whose `=` cannot open at all, was taken.
+            //
+            // BACKSLASHES NEST, so both halves count them rather than looking
+            // at one character: the opener needs an EVEN run behind it (`\\=`
+            // is a literal backslash and an ordinary opener) and the admission
+            // needs an ODD one in front of the flank (`\\!=` is a literal
+            // backslash and a comparison, which the engine leaves alone). A
+            // first draft looked one character back and got both of those
+            // backwards.
+            //
+            // THE PAIR REPETITION IS BOUNDED, like every other scan in this
+            // file. Written as an unbounded repetition inside a lookbehind it
+            // backtracks superlinearly over a long backslash run - measured at
+            // 7 / 30 / 91 / 346 ms for 4K / 8K / 16K / 32K backslashes, four
+            // times per doubling, and 4 / 3 / 8 / 7 ms bounded. 64 backslashes
+            // in front of a highlight opener is not a document; past the bound
+            // the run does not open, which is the safe direction.
+            //
+            // A LOOKBEHIND IS WHAT THIS RULE HAS TO USE. Moving the `escape`
+            // token in front of this one does not help: the rule is `greedy`,
+            // so Prism runs it against the ORIGINAL text from the current
+            // offset and the lookbehind still sees the flank an earlier token
+            // consumed. Measured - with `escape` moved ahead of the inline
+            // family, `a \!=b c= d` still scoped nothing. The other two
+            // grammars need none of this, because their escape rule really
+            // does consume the flank before the highlight rule is asked.
+            // THE CLOSER IS UNGUARDED AGAINST SMART TYPOGRAPHY, deliberately -
+            // once a highlight is open the closer wins over the pattern in the
+            // engine too, so `x =y z<= w` marks `y z<`. AN ESCAPE IS A
+            // DIFFERENT QUESTION (carve-grammars#385): an escaped `=` is not a
+            // delimiter at all, so `x =\= y` renders `x == y` with no mark and
+            // this rule closed on it. THE BODY CONSUMES AN ESCAPE AS A PAIR and
+            // refuses a bare backslash, which settles both directions at once -
+            // the escaped `=` is eaten before the closer can see it, and a body
+            // that could not hold one would stop there and never reach the real
+            // closer past it, so `a =b c\= d= e`, which the engine marks, would
+            // have gone from wrongly-coloured to uncoloured. The closer needs no
+            // guard of its own as a CONSEQUENCE, not a simplification: the body
+            // can only get past a backslash by taking the pair, so the position
+            // immediately before an escaped `=` is never a body end.
+            // #385 COUNTED THE RUN IN A LOOKBEHIND on the closer and its odd
+            // twin on the body, and carve-grammars#390 replaced both. Every
+            // bound is reachable: at `{0,32}` the guard stopped seeing the run
+            // at 66 backslashes and this rule refused a highlight the engine
+            // marks. A pair has no bound - and the same spelling is what the
+            // TextMate family had to use, since one TextMate engine refuses a
+            // variable-length lookbehind outright. The OPENER's two lookbehinds
+            // stay: they are the escaped-FLANK guard from carve-grammars#380,
+            // which is a different question and which this rule cannot avoid
+            // for the `greedy` reason above.
             // ONE SHAPE IT COSTS: `<https://e.example>=hi=`, where the `>`
             // closes an autolink rather than opening a comparison; a
             // fixed-width lookbehind cannot tell the two apart, and this takes
             // the under-colouring side of that trade.
+            // THE BOUND COUNTS ATOMS, and an escape pair is two characters, so
+            // the worst case is 8192 characters rather than 4096. That is still
+            // a constant per position, which is all the bound is for; measured,
+            // an all-escape body costs what a plain body of the same LENGTH
+            // costs. Halving it to keep the character count would halve every
+            // ordinary body too.
             // ONE TOKEN, TWO FORMS, so the bare `=x=` alternative shares a
             // line with the braced one. Its `[^=\n]+?` was never the defect
             // this rule was fixed for - the class already excludes its own
@@ -299,16 +522,22 @@
             // the last unbounded quantifier on a line that spells a braced
             // construct, and the derived family check below reads lines. Given
             // a bound, at the same 4096 the rest of the file uses.
-            pattern: /\{=(?=\S)[^=\n]{0,4096}(?:=(?!\})[^=\n]{0,4096}){0,32}=\}|(?<![\w=<>!])=(?=\S)(?!>)[^=\n]{1,4096}?(?<=\S)=(?![\w=])/,
+            pattern: new RegExp(
+                '\\{=(?!=\\})' + forcedBody('=') + '=\\}|'
+                + /(?:(?<=(?:^|[^\\])(?:\\\\){0,32})(?<![\w=<>!])|(?<=(?:^|[^\\])(?:\\\\){0,32}\\[<>!]))=(?=\S)(?![>=])/.source
+                + bareRun('=')
+                + /(?<=\S)=(?![\p{L}\p{N}])/.source,
+                'u',
+            ),
             alias: 'important',
         },
         // Braced-only: a bare `^` / `,` is literal text (no bare sup/sub).
         'superscript': {
-            pattern: /\{\^(?=\S)[^\^\n]{0,4096}(?:\^(?!\})[^\^\n]{0,4096}){0,32}\^\}/,
+            pattern: RegExp('\\{\\^(?!\\^\\})' + forcedBody('\\^') + '\\^\\}'),
             alias: 'important',
         },
         'subscript': {
-            pattern: /\{,(?=\S)[^,\n]{0,4096}(?:,(?!\})[^,\n]{0,4096}){0,32},\}/,
+            pattern: RegExp('\\{,(?!,\\})' + forcedBody(',') + ',\\}'),
             alias: 'important',
         },
     };
@@ -387,6 +616,10 @@
      * line it should not.
      */
     var notEscaped = '(?<!(?<!\\\\)(?:\\\\\\\\){0,32}\\\\)';
+    // A backtick a quoted attribute value used up opens no code span
+    // (carve#2074): `[a]{title="`"} and [n](u)` is a span, a text run and a
+    // link. The attribute rules run after 'code', so the guard is here.
+    var attrValueFree = '(?<!\\{[^{}\\n]{0,512}=["\'][^"\'\\n]{0,512})';
     var maximalRun = '(?<!`)`+(?!`)';
     var narrowRun = '(?<!`)`{1,2}(?!`)';
     var unpartneredTail =
@@ -402,6 +635,47 @@
     function unpartneredRun(sigil, run) {
         return RegExp(notEscaped + sigil + run + unpartneredTail, 'm');
     }
+
+    /**
+     * One PART of an include directive - what sits between two spaces inside
+     * `{{ ... }}` - with a `}` admitted inside a quoted run.
+     *
+     * `quoted_value` is `character - '"' - '\' - newline`, so a brace between
+     * the quotes is the value's. A part run spelled `[^\s}]+` stopped at it and
+     * killed the WHOLE match: `{{ ch.crv @label:"a}b" }}` carried no scope
+     * anywhere on the line, and the `#section` of such a directive fell back to
+     * the tag rule - the defect the owning rule exists to prevent
+     * (carve-grammars#412).
+     *
+     * THE QUOTE DECIDES THE BRANCH. A quote's two alternatives carry lookaheads
+     * that negate each other, so exactly one is ever viable, and the ordinary
+     * class excludes both quote characters so nothing else can claim one. The
+     * alternation therefore offers the engine no second path to re-enter. That
+     * is what keeps the scan linear: as a plain alternation a `"` is both an
+     * opener and an ordinary character, and a directive with no closer on the
+     * line makes the engine try both at every quote
+     * (scripts/scan-superlinear.mjs, tests/scans-are-bounded-test.js).
+     *
+     * A QUOTED RUN MAY HOLD THE `}}` PAIR, and the directive's closer is the
+     * first pair OUTSIDE one (markup-carve/carve#2013, superseding the
+     * `\}(?!\})` bound of #413). It is the QUOTE'S TERMINATION that decides,
+     * not the pair: `@label:"a }} more" }} end` closes at the second pair
+     * because the run is terminated, while an unterminated quote opens no run,
+     * falls to the negative branch above, and leaves the closer at the first
+     * pair - which is what still leaves a malformed directive as text (#403,
+     * #409).
+     *
+     * @param {string} quote - `"` or `'`.
+     * @returns {string} that quote's two alternatives, as regex source.
+     */
+    function includeQuotedPart(quote) {
+        var body = '(?:\\\\[^\\n]|[^' + quote + '\\\\\\n])*';
+        return quote + '(?=' + body + quote + ')' + body + quote
+            + '|' + quote + '(?!' + body + quote + ')';
+    }
+
+    var includePart =
+        '(?:' + includeQuotedPart('"') + '|' + includeQuotedPart("'") + '|[^\\s}"\'])';
 
     // A definition-list entry: the opening term line plus every following
     // line that is not some OTHER block opener (see above).
@@ -611,17 +885,63 @@
             },
         ],
 
-        // YAML/typed front matter delimited by --- at the very top of the file.
-        // `^` (no `m` flag) anchors to the start of the document; the close is
-        // matched at end-of-line so a document body may follow.
-        'front-matter': {
-            pattern: /^\uFEFF?---[ \t]*[A-Za-z0-9_-]*[ \t]*\n[\s\S]*?\n---[ \t]*(?:\n|$)/,
-            alias: 'comment',
-            greedy: true,
-            inside: {
-                'punctuation': /---/,
+        // Typed front matter. Bare `---` is YAML; known payloads receive their
+        // native Prism grammar when the host registered it, with compact local
+        // fallbacks so the standalone Carve grammar still provides useful
+        // highlighting. Unknown format tokens remain opaque metadata.
+        'front-matter': [
+            {
+                pattern: /^\uFEFF?--- ?json[ \t]*\n[\s\S]*?\n---[ \t]*(?:\n|$)/,
+                greedy: true,
+                inside: Object.assign({
+                    'frontmatter-delimiter': { pattern: /^\uFEFF?--- ?json|^---[ \t]*$/m, alias: 'punctuation' },
+                }, Prism.languages.json || {
+                    property: { pattern: /(^|[^\\])"(?:\\.|[^"\\])*"(?=\s*:)/, lookbehind: true },
+                    string: { pattern: /(^|[^\\])"(?:\\.|[^"\\])*"/, lookbehind: true },
+                    comment: /\/\*[\s\S]*?\*\/|\/\/.*/,
+                    number: /\b-?(?:0x[\dA-Fa-f]+|\d*\.?\d+(?:[Ee][+-]?\d+)?)\b/,
+                    punctuation: /[{}[\],]/,
+                    operator: /:/,
+                    boolean: /\b(?:false|true)\b/,
+                    null: { pattern: /\bnull\b/, alias: 'keyword' },
+                }),
             },
-        },
+            {
+                pattern: /^\uFEFF?--- ?toml[ \t]*\n[\s\S]*?\n---[ \t]*(?:\n|$)/,
+                greedy: true,
+                inside: Object.assign({
+                    'frontmatter-delimiter': { pattern: /^\uFEFF?--- ?toml|^---[ \t]*$/m, alias: 'punctuation' },
+                }, Prism.languages.toml || {
+                    comment: /#.*/,
+                    table: { pattern: /^\s*\[\[?.*?\]\]?\s*$/m, alias: 'class-name' },
+                    key: { pattern: /^[ \t]*[A-Za-z0-9_-]+(?=\s*=)/m, alias: 'property' },
+                    string: /"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'[^']*'/,
+                    number: /\b[+-]?(?:0x[\dA-Fa-f_]+|0o[0-7_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[Ee][+-]?\d[\d_]*)?)\b/,
+                    boolean: /\b(?:false|true)\b/,
+                    punctuation: /[=[\]{},.]/,
+                }),
+            },
+            {
+                pattern: /^\uFEFF?---(?: ?(?:yaml|yml))?[ \t]*\n[\s\S]*?\n---[ \t]*(?:\n|$)/,
+                greedy: true,
+                inside: Object.assign({
+                    'frontmatter-delimiter': { pattern: /^\uFEFF?---(?: ?(?:yaml|yml))?|^---[ \t]*$/m, alias: 'punctuation' },
+                }, Prism.languages.yaml || {
+                    comment: /#.*/,
+                    key: { pattern: /(^|\n)[ \t]*[\w.-]+(?=\s*:)/, lookbehind: true, alias: 'property' },
+                    string: /"(?:\\.|[^"\\])*"|'(?:''|[^'])*'/,
+                    number: /\b[+-]?(?:0x[\dA-Fa-f]+|\d*\.?\d+(?:[Ee][+-]?\d+)?)\b/,
+                    boolean: /\b(?:false|true|null)\b/,
+                    punctuation: /---|[[\]{},:>|-]/,
+                }),
+            },
+            {
+                pattern: /^\uFEFF?--- ?[A-Za-z0-9_-]+[ \t]*\n[\s\S]*?\n---[ \t]*(?:\n|$)/,
+                alias: 'comment',
+                greedy: true,
+                inside: { 'frontmatter-delimiter': { pattern: /^\uFEFF?--- ?[A-Za-z0-9_-]+|^---[ \t]*$/m, alias: 'punctuation' } },
+            },
+        ],
 
         // Fenced code blocks: ``` lang ... ``` or ~~~ lang ... ~~~
         'code-block': {
@@ -652,12 +972,17 @@
             pattern: /^(?:(?<![\s\S])\uFEFF)?([ \t]*)((`|~)\3{2,})[ \t]*[^\n]{0,512}\n[\s\S]*?^\1\2\3*[ \t]*$/m,
             greedy: true,
             inside: {
-                'punctuation': /^\uFEFF?(?:`{3,}|~{3,})|(?:`{3,}|~{3,})$/,
+                // BEFORE `punctuation`, which consumes the opening fence this
+                // rule's lookbehind needs. Listed after it the language word
+                // never matched, and carried the same class as the code body
+                // while TextMate names it `fenced_code.block.language` and
+                // highlight.js scopes the opener `keyword` (#523).
                 'language': {
                     pattern: /(^\uFEFF?(?:`{3,}|~{3,})[ \t]*)[^\s`~]+/,
                     lookbehind: true,
                     alias: 'class-name',
                 },
+                'punctuation': /^\uFEFF?(?:`{3,}|~{3,})|(?:`{3,}|~{3,})$/,
             },
         },
 
@@ -851,18 +1176,25 @@
                 },
                 'punctuation': /\|=|\|/,
                 'attributes': attributes,
-                'url': /\[[^\]]+\]\([^\s)]+\)/,
+                'url': new RegExp(unescaped('\\[') + /[^\]]+\]\([^\s)]+\)/.source),
             }, inline),
         },
 
-        // Table continuation / list continuation: a lone `+`
-        // Table/list continuation: a lone `+` (grammar.ebnf
-        // `continuation_marker`) or a continuation ROW carrying cells
-        // (`continuation_row`, corpus 63-table-multi-line-cell-continuation).
-        // The row form has to end in `|`, so `one + two` in prose stays
-        // literal.
+        // A lone `+` is grammar.ebnf `continuation_marker`, which attaches a
+        // block to a list item, quote, footnote or description; it is not
+        // table syntax (#523).
+        'continuation-marker': {
+            pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*\+[ \t]*$/m,
+            inside: {
+                'punctuation': /\+/,
+            },
+        },
+
+        // A continuation ROW carrying cells (`continuation_row`, corpus
+        // 63-table-multi-line-cell-continuation). It has to end in `|`, so
+        // `one + two` in prose stays literal.
         'table-continuation': {
-            pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*\+(?:[ \t]*$|[^\n]*\|[ \t]*$)/m,
+            pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*\+[^\n]*\|[ \t]*$/m,
             inside: Object.assign({
                 'punctuation': /^\uFEFF?[ \t]*\+|\|/,
             }, inline),
@@ -926,8 +1258,8 @@
             // quote, and `{title="a}b"} x` is a valid item (#85).
             pattern: RegExp(
                 '^(?:(?<![\\s\\S])\\uFEFF)?[ \\t]*(?:(?:[-*] +)*[-*](?:(?= )|' + gluedAttrBlock
-                + ') *(?:\\[[ xX\\-_>?]\\] +)?(?![ \\t]*$)|(?:(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?:(?= )|'
-                + gluedAttrBlock + ') *(?![ \\t]*$))',
+                + ')(?: *(?![ {])|(?= *\\{))(?:\\[[ xX\\-_>?]\\](?: +(?![ {])|(?= +\\{)))?(?![ \\t]*$)|(?:(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?:(?= )|'
+                + gluedAttrBlock + ')(?: *(?![ {])|(?= *\\{))(?![ \\t]*$))',
                 'm',
             ),
             alias: 'punctuation',
@@ -1000,11 +1332,19 @@
         },
 
         // Reference link / abbreviation definitions
+        // Anchored at end of line (grammar.ebnf `reference_definition`):
+        // `[a]: /u zzz` is prose, not a definition (#533).
         'reference-definition': {
-            pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*\[[^\]]+\]: +\S+.*$/m,
+            pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*\[(?!@|\^[^\]])[^\]]+\]: [^\S\n]*(?:\S|\uFEFF)+(?: (?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))?(?: \{[^{}\n]*\})?[ \t]*$/m,
             alias: 'url',
             inside: {
                 'constant': /^\uFEFF?[ \t]*\[[^\]]+\]:/,
+                // `link_title`, one space after the destination, scoped as an
+                // inline link's title is rather than as part of the URL (#523).
+                'string': {
+                    pattern: /(^ [^\S\n]*(?:\S|\uFEFF)+ )(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')(?=(?: \{[^\n]*\})?[ \t]*$)/,
+                    lookbehind: true,
+                },
             },
         },
         // `abbreviation_term = (letter | digit)+`, and `letter` is enumerated
@@ -1108,6 +1448,30 @@
         },
 
         // Inline code spans
+        // CriticMarkup: {+ins+} {-del-} {~old~>new~} {#comment#}
+        //
+        // WORSE THAN THE LINE-SCANNING FAMILY ABOVE, WHICH IS WHY THESE TWO WERE
+        // THE SLOWEST ROWS IN THE SWEEP. `[^}]*` excludes neither the closer's
+        // own character NOR the newline, so an unclosed `{+` scanned to the end
+        // of the DOCUMENT rather than the end of the line (#300: 215 ms for `{+`
+        // and 211 ms for `{-` on 24 KB against 42-145 ms for the seven
+        // line-scanning rules). Unrolled the same way, tempered on `+`/`-`
+        // instead of on `\n`, so the run still crosses lines the way `[^}]*`
+        // did and a body may still hold a non-closing `+`.
+        'inserted': {
+            pattern: RegExp('\\{\\+(?!\\+\\})' + forcedBody('\\+', []) + '\\+\\}'),
+            alias: 'inserted',
+        },
+        // THE BODY IS NOT EMPTY. `{--}` is a braced EN DASH, not an empty
+        // deletion - the engine renders `a {--} b` as `a \u2013 b` - and this rule
+        // read it as `{-` plus nothing plus `-}` (carve-grammars#378). One
+        // character is enough: `{- -}`, `{---}` and `{----}` are all deletions.
+        'deleted': {
+            pattern: RegExp('\\{-(?!-\\})' + forcedBody('-', []) + '-\\}'),
+            alias: 'deleted',
+        },
+        'changed': inline['changed'],
+
         'code': [
             {
                 /*
@@ -1121,7 +1485,14 @@
                  * the same statement about the opener - a run is entered at
                  * its own start, never one character in.
                  */
-                pattern: /(?<!`)(`{1,16})(?:[^`]|[^`][\s\S]{0,4096}?[^`])\1(?!`)/,
+                pattern: RegExp(attrValueFree + '(?<!`)(`{1,2})(?:[^`]|[^`](?:[^\\n]|\\n(?![ \\t\\r]*\\n)){0,4096}?[^`])\\1(?!`)'),
+                greedy: true,
+            },
+            {
+                // A run of three or more is a fence spelling, and a fence's
+                // payload may hold a blank line. A narrow run may not: a code
+                // span ends with its paragraph (carve#2074).
+                pattern: RegExp(attrValueFree + '(?<!`)(`{3,16})(?:[^`]|[^`][\\s\\S]{0,4096}?[^`])\\1(?!`)'),
                 greedy: true,
             },
             {
@@ -1170,20 +1541,92 @@
                  * is a residual this grammar keeps on purpose rather than
                  * guessing at (tests/opaque-payload-test.js).
                  */
-                pattern: unpartneredRun('', narrowRun),
+                pattern: RegExp(attrValueFree + unpartneredRun('', narrowRun).source, 'm'),
                 greedy: true,
             },
         ],
 
+        /*
+         * Reserved processor syntax: `{{ path #section @key:value }}` (PART 9
+         * section 19, grammar.ebnf `include_directive`). The core leaves it
+         * literal; a processor expands it only when a host supplies a
+         * resolver.
+         *
+         * One owning token with semantic child tokens, because its selector is spelled with other
+         * constructs: `#section` is 'tag' syntax and an option slot is
+         * 'mention' syntax, so without this rule `{{ ch.crv #intro }}`
+         * coloured `#intro` as a hashtag. Same defect class as the
+         * cross-reference one 'cross-ref' exists for (#307).
+         *
+         * It sits AFTER 'code' so a directive inside a code span stays
+         * verbatim, and BEFORE 'attributes', 'mention' and 'tag', which would
+         * otherwise claim parts of it.
+         */
+        'include-directive': {
+            pattern: RegExp(
+                '\\{\\{[ \\t]+(?:"(?:\\\\.|[^"\\\\\\n])*"|[^#@}\\s"][^#@}\\s]*)'
+                + '(?:#[A-Za-z_][\\w-]*)?'
+                + '(?:[ \\t]+' + includePart + '+)*'
+                + '[ \\t]+\\}\\}',
+            ),
+            greedy: true,
+            alias: 'important',
+            // BY PART. The outer pattern is what keeps the tag and mention
+            // rules out of the directive, so painting the whole run one colour
+            // buys nothing a reader wants - and a path should look like a path.
+            //
+            // A QUOTED RUN STOPS AT THE NEWLINE. `quoted_include_path` is
+            // `character - ('"' | newline)` and the same bound is normative for
+            // `quoted_value` [CARVE-P4-006]. Prism scans the whole document, so
+            // without it the opening quote paired with one lines away and
+            // painted everything between as directive (carve-grammars#409).
+            inside: {
+                'include-section': {
+                    pattern: /((?:"(?:\\.|[^"\\\n])*"|[^#@}\s"][^#@}\s]*))#[A-Za-z_][\w-]*/,
+                    lookbehind: true,
+                    alias: 'symbol',
+                },
+                // FIRST, and anchored on the opening braces through a
+                // lookbehind: `inside` tokenizes what earlier rules left, so a
+                // path rule running after `punctuation` no longer sees the
+                // `{{` it needs to anchor on, and a rule loose enough to match
+                // without it would claim any leftover run.
+                'include-path': {
+                    pattern: /(\{\{[ \t]+)(?:"(?:\\.|[^"\\\n])*"|[^#@}\s"][^#@}\s]*)/,
+                    lookbehind: true,
+                    alias: 'url',
+                },
+                'punctuation': /^\{\{|\}\}$/,
+                // The value is an `attribute_value`, so it may be quoted and
+                // then carries spaces. An unterminated quote falls back to the
+                // unquoted run rather than pairing with a later one.
+                'include-option': {
+                    pattern: /(\s)@[A-Za-z_][\w-]*:(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s}]+)/,
+                    lookbehind: true,
+                    inside: {
+                        'include-option-name': {
+                            pattern: /^@[A-Za-z_][\w-]*/,
+                            alias: 'keyword',
+                        },
+                        'punctuation': /^:/,
+                        'include-option-value': {
+                            pattern: /(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s}]+)$/,
+                            alias: 'string',
+                        },
+                    },
+                },
+            },
+        },
+
         // Images: ![alt](src "title"); the title may contain
         // backslash-escaped quotes like the link title.
         'image': {
-            pattern: new RegExp('!\\[' + bracketText + '\\]\\([^\\s)]{1,2048}(?:[ \\t]+"(?:[^"\\\\]|\\\\[\\s\\S])*")?\\)'),
+            pattern: new RegExp(unescaped('!') + '\\[' + bracketText + linkTail),
             greedy: true,
             alias: 'url',
             inside: {
-                'string': /"(?:[^"\\]|\\[\s\S])*"/,
-                'punctuation': /!\[|\]\(|\)/,
+                'string': linkTitle,
+                'punctuation': /^!\[|\]\((?=(?:[^\]]|\](?!\())*$)|\)$/,
             },
         },
 
@@ -1221,7 +1664,7 @@
         // text may be empty too, so it uses `bracketText` rather than the
         // non-empty body: `![][r]` is an image, where `[][r]` is not a link.
         'reference-image': {
-            pattern: new RegExp('!\\[' + bracketText + '\\]\\[[^\\]\\n]{0,512}\\]'),
+            pattern: new RegExp(unescaped('!') + '\\[' + bracketText + '\\]\\[[^\\]\\n]{0,512}\\]'),
             greedy: true,
             alias: 'url',
             inside: {
@@ -1234,7 +1677,7 @@
         // from the reference `[^label]` below - the caret leads here - and
         // matched first so neither rule claims the other's brackets.
         'inline-footnote': {
-            pattern: /\^\[[^\]\n]{0,512}\]/,
+            pattern: new RegExp(unescaped('\\^') + /\[[^\]\n]{0,512}\]/.source),
             alias: 'symbol',
             // The body is ordinary inline content - `^[see *later*]` keeps its
             // bold - so the shared inline rules apply inside it.
@@ -1245,7 +1688,7 @@
 
         // Footnote references: [^label]
         'footnote': {
-            pattern: /\[\^[^\]]{1,512}\]/,
+            pattern: new RegExp(unescaped('\\[') + /\^[^\]]{1,512}\]/.source),
             alias: 'symbol',
         },
 
@@ -1254,7 +1697,7 @@
         // `(url)`, `[ref]`, or `{attrs}` suffix. The bracket MUST contain at
         // least one `@key` item.
         'citation': {
-            pattern: /\[\+?(?:[^\]@]{0,512}@[A-Za-z0-9_][A-Za-z0-9_.:#$%&+?<>~\/-]*(?:[^\]]{0,512})?)\](?!\(|\[|\{)/,
+            pattern: new RegExp(unescaped('\\[') + /\+?(?:[^\]@]{0,512}@[A-Za-z0-9_][A-Za-z0-9_.:#$%&+?<>~\/-]*(?:[^\]]{0,512})?)\](?!\(|\[|\{)/.source),
             greedy: true,
             alias: 'string',
             inside: {
@@ -1301,15 +1744,15 @@
                 // The link text may be empty ([](url), spec corpus 03-links-8)
                 // and the title may contain backslash-escaped quotes:
                 // [t](/url "ti\"tle") (spec corpus 03-links-4).
-                pattern: new RegExp('\\[' + bracketText + '\\]\\([^\\s)]+(?:[ \\t]+"(?:[^"\\\\]|\\\\[\\s\\S])*")?\\)'),
+                pattern: new RegExp(unescaped('\\[') + bracketText + linkTail),
                 greedy: true,
                 inside: {
-                    'string': /"(?:[^"\\]|\\[\s\S])*"/,
-                    'punctuation': /\[|\]\(|\)/,
+                    'string': linkTitle,
+                    'punctuation': /^\[|\]\((?=(?:[^\]]|\](?!\())*$)|\)$/,
                 },
             },
             {
-                pattern: new RegExp('\\[' + bracketTextNonEmpty + '\\]\\[[^\\]]{0,512}\\]'),
+                pattern: new RegExp(unescaped('\\[') + bracketTextNonEmpty + '\\]\\[[^\\]]{0,512}\\]'),
                 greedy: true,
                 inside: {
                     'punctuation': /\[|\]\[|\]/,
@@ -1348,39 +1791,16 @@
         },
 
         'span': {
-            pattern: new RegExp('\\[' + bracketTextSpan + '\\](?=\\{)'),
+            pattern: new RegExp(unescaped('\\[') + bracketTextSpan + '\\](?=\\{)'),
             alias: 'string',
         },
 
-        // CriticMarkup: {+ins+} {-del-} {~old~>new~} {#comment#}
-        //
-        // WORSE THAN THE LINE-SCANNING FAMILY ABOVE, WHICH IS WHY THESE TWO WERE
-        // THE SLOWEST ROWS IN THE SWEEP. `[^}]*` excludes neither the closer's
-        // own character NOR the newline, so an unclosed `{+` scanned to the end
-        // of the DOCUMENT rather than the end of the line (#300: 215 ms for `{+`
-        // and 211 ms for `{-` on 24 KB against 42-145 ms for the seven
-        // line-scanning rules). Unrolled the same way, tempered on `+`/`-`
-        // instead of on `\n`, so the run still crosses lines the way `[^}]*`
-        // did and a body may still hold a non-closing `+`.
-        'inserted': {
-            pattern: /\{\+[^+}]{0,4096}(?:\+(?!\})[^+}]{0,4096}){0,32}\+\}/,
-            alias: 'inserted',
-        },
-        'deleted': {
-            pattern: /\{-[^\-}]{0,4096}(?:-(?!\})[^\-}]{0,4096}){0,32}-\}/,
-            alias: 'deleted',
-        },
-        // The one `{~ ... ~}` rule the sweep did NOT flag - a substitution's two
-        // halves are each delimited by `~`, so the scan already stops at the
-        // next one. Bounded anyway: it is the last unbounded scan in the braced
-        // family, and the derived check below asserts the family as a whole
-        // rather than a list somebody has to remember to extend.
-        'changed': {
-            pattern: /\{~[^~]{0,4096}~>[^~]{0,4096}~\}/,
-            alias: 'important',
-        },
+
         'critic-comment': {
-            pattern: /\{#[^}]{0,4096}#\}/,
+            // A `}` inside the payload is text; glued to a construct and closed
+            // by `}`, the braces are an attribute block instead.
+            pattern: /\{#(?!#\})(?=(?:[^#\n]|#(?!\})|\n(?![ \t\r]*\n)){0,4096}#\})(?:(?<![^\s\w"'][{]#)|(?![^}\n]{0,4096}(?<!#)[}]))(?:[^#\n]|#(?!\})|\n(?![ \t\r]*\n)){0,4096}#\}/,
+            greedy: true,
             alias: 'comment',
         },
 
@@ -1452,7 +1872,7 @@
         // around the dash alternatives: preceded by a non-space, or not
         // followed by a word character.
         'typography': {
-            pattern: /\.\.\.|<-->|<--|-->|<=>|<==|==>|<->|<-|->|(?:(?<=\S)(?:---|--)|(?:---|--)(?!\w))|!=|<=|>=|\+-|\(c\)|\(r\)|\(tm\)/,
+            pattern: /\{--\}|\.\.\.|<-->|<--|-->|<=>|<==|==>|<->|<-|->|(?:(?<=\S)(?:---|--)|(?:---|--)(?!\w))|!=|<=|>=|\+-|\(c\)|\(r\)|\(tm\)/,
             alias: 'constant',
         },
     };
@@ -1468,6 +1888,43 @@
     // delimiter-specific 'div-delimiter' entry already on 'div'.inside is
     // spread first, so it still wins over the body patterns for the
     // opener/closer lines themselves.
+    // Each half of a substitution is inline content.
+    var substitutionContent = { 'comment': { pattern: bracedCommentPattern, greedy: true } };
+    ['math', 'literal', 'raw-inline', 'code', 'image', 'reference-image', 'inline-footnote',
+        'footnote', 'cross-ref', 'url', 'span', 'critic-comment', 'forced-bold', 'forced-italic',
+        'forced-underline', 'forced-strike', 'bold-italic', 'bold', 'italic', 'underline', 'strike',
+        'highlight', 'superscript', 'subscript', 'inserted', 'deleted', 'mention', 'tag', 'escape', 'typography',
+    ].forEach(function (name) { substitutionContent[name] = Prism.languages.carve[name]; });
+    // A bare or braced run's content is inline content too. Its own rules are
+    // left out, or the run would match itself again, and inside a braced span
+    // its own delimiter is text.
+    [
+        ['bold', ['bold', 'forced-bold']], ['italic', ['italic', 'forced-italic']],
+        ['underline', ['underline', 'forced-underline']], ['strike', ['strike', 'forced-strike']],
+        ['highlight', ['highlight']], ['forced-bold', ['bold', 'forced-bold']],
+        ['forced-italic', ['italic', 'forced-italic']], ['forced-underline', ['underline', 'forced-underline']],
+        ['forced-strike', ['strike', 'forced-strike']], ['superscript', ['superscript']],
+        // A deletion's own `-` delimiters would read as a dash.
+        ['subscript', ['subscript']], ['inserted', ['inserted']], ['deleted', ['deleted', 'typography']],
+    ].forEach(function (pair) {
+        var content = Object.assign({ 'changed': inline['changed'] }, substitutionContent);
+        pair[1].forEach(function (name) { delete content[name]; });
+        (inline[pair[0]] || Prism.languages.carve[pair[0]]).inside = content;
+    });
+    inline['changed'].inside = {
+        'deleted': {
+            pattern: RegExp('^(\\{~)(?!~>)' + substitutionHalf('>}') + '(?=~>)'),
+            lookbehind: true,
+            inside: substitutionContent,
+        },
+        'inserted': {
+            pattern: /(~>)[\s\S]+(?=~\}$)/,
+            lookbehind: true,
+            inside: substitutionContent,
+        },
+        'punctuation': /\{~|~>|~\}/,
+    };
+
     var divDelimiterOnly = Prism.languages.carve.div.inside;
     var figureGroupDelimiterOnly = Prism.languages.carve['figure-group'].inside;
     var divBody = Object.assign({}, Prism.languages.carve);

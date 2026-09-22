@@ -60,6 +60,7 @@ use MarkupCarve\Carve\Node\Inline\Strike;
 use MarkupCarve\Carve\Node\Inline\Strong;
 use MarkupCarve\Carve\Node\Inline\Subscript;
 use MarkupCarve\Carve\Node\Inline\Substitution;
+use MarkupCarve\Carve\Node\Inline\SubstitutionHalf;
 use MarkupCarve\Carve\Node\Inline\Superscript;
 use MarkupCarve\Carve\Node\Inline\Symbol;
 use MarkupCarve\Carve\Node\Inline\Text;
@@ -71,6 +72,7 @@ use MarkupCarve\Carve\Renderer\HeadingIdTracker;
 use ReflectionClass;
 use ReflectionNamedType;
 use RuntimeException;
+use WeakMap;
 
 /**
  * Builds a Carve AST from a ProseMirror (Tiptap) document.
@@ -136,6 +138,27 @@ class ProseMirrorToCarve
     protected array $droppedAttributes = [];
 
     /**
+     * @var array<string, string> attribute name => why it is carried in a lesser form
+     */
+    protected array $degradedAttributes = [];
+
+    /**
+     * Stock mentions whose name the mention grammar rejects, with the text
+     * each is written as instead.
+     *
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Inline\Mention, string>|null
+     */
+    protected ?WeakMap $mentionsAsText = null;
+
+    /**
+     * Stock mentions and tags that carry no name at all, which the bridge
+     * leaves out of the document (markup-carve/carve-php#2176).
+     *
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Inline\Mention, true>|null
+     */
+    protected ?WeakMap $namelessMentions = null;
+
+    /**
      * @var array<string, \Closure(array<string, mixed>): \MarkupCarve\Carve\Node\Node>
      */
     protected array $factories = [];
@@ -166,6 +189,9 @@ class ProseMirrorToCarve
         }
 
         $this->droppedAttributes = [];
+        $this->degradedAttributes = [];
+        $this->mentionsAsText = new WeakMap();
+        $this->namelessMentions = new WeakMap();
 
         $rootAttrs = is_array($document['attrs'] ?? null) ? $document['attrs'] : [];
         $incomingAbbreviations = $rootAttrs['carveAbbreviations'] ?? [];
@@ -318,6 +344,22 @@ class ProseMirrorToCarve
     public function droppedAttributes(): array
     {
         return $this->droppedAttributes;
+    }
+
+    /**
+     * What the last conversion carried in a lesser form, as name => reason.
+     *
+     * A name the mention grammar rejects is here rather than in
+     * `droppedAttributes()`, because its text survives as literal text; so is a
+     * display label the mention writes no slot for. carve-rs and
+     * carve-grammars key and word each row the same way
+     * (markup-carve/carve-php#2167).
+     *
+     * @return array<string, string>
+     */
+    public function degradedAttributes(): array
+    {
+        return $this->degradedAttributes;
     }
 
     public function convertJson(string $json): Document
@@ -824,12 +866,7 @@ class ProseMirrorToCarve
             $mergeable = SchemaMap::isMark($node->getType())
                 && !isset(self::CONTENT_BEARING_MARKS[$node->getType()]);
 
-            if (
-                $previous !== null
-                && $previous::class === $node::class
-                && $mergeable
-                && $previous->getAttributes() === $node->getAttributes()
-            ) {
+            if ($previous !== null && $mergeable && SchemaMap::isSameMark($previous, $node)) {
                 foreach ($node->getChildren() as $child) {
                     $previous->appendChild($child);
                 }
@@ -953,6 +990,12 @@ class ProseMirrorToCarve
 
         $node = $this->instantiate($name, $data);
         $this->applyAttributes($node, $data);
+        if ($node instanceof Mention && isset($this->mentionsAsText[$node])) {
+            return [$this->wrapInMarks(new Text($this->mentionsAsText[$node]), $data['marks'] ?? [])];
+        }
+        if ($node instanceof Mention && isset($this->namelessMentions[$node])) {
+            return [];
+        }
         foreach ($this->childrenOf($data) as $child) {
             foreach ($this->buildInlines($child) as $built) {
                 $node->appendChild($built);
@@ -1419,7 +1462,13 @@ class ProseMirrorToCarve
         }
 
         $consumed = [];
+        if ($node instanceof Mention && !self::hasContent($data)) {
+            $consumed = $this->applyStockMentionName($node, $attrs);
+        }
         foreach ($attrs as $key => $value) {
+            if (array_key_exists($key, $consumed)) {
+                continue;
+            }
             $consumed[$key] = match (true) {
                 $node instanceof Heading && $key === 'level' => $this->setState($node, 'level', self::asInt($value)),
                 $node instanceof CodeBlock && $key === 'language' => $this->setState($node, 'language', self::asString($value)),
@@ -1537,8 +1586,10 @@ class ProseMirrorToCarve
                 $node instanceof LinkReferenceDefinition && $key === 'href' => $this->setState($node, 'href', self::asString($value)),
                 $node instanceof LinkReferenceDefinition && $key === 'title' => $this->setState($node, 'title', self::asString($value)),
                 $node instanceof Symbol && $key === 'name' => $this->setState($node, 'name', self::asString($value)),
-                $node instanceof Substitution && $key === 'oldText' => $this->setState($node, 'oldText', self::asString($value)),
-                $node instanceof Substitution && $key === 'newText' => $this->setState($node, 'newText', self::asString($value)),
+                // The editor keeps both halves as plain-text attrs; the node
+                // holds them as inline content (markup-carve/carve-php#2104).
+                $node instanceof Substitution && $key === 'oldText' => $this->fillSubstitutionHalf($node->getOld(), self::asString($value)),
+                $node instanceof Substitution && $key === 'newText' => $this->fillSubstitutionHalf($node->getNew(), self::asString($value)),
                 $node instanceof HeadingRef && $key === 'target' => $this->setState($node, 'targetId', self::asString($value)),
                 $node instanceof CitationGroup && $key === 'raw' => $this->setState($node, 'raw', self::asString($value)),
                 $node instanceof CitationGroup && $key === 'integral' => $this->setState($node, 'integral', self::asBool($value)),
@@ -1549,20 +1600,6 @@ class ProseMirrorToCarve
                 // Replayed after the loop below, once every slot it names has
                 // actually been set on the node.
                 $key === 'carveAttrOrder' => true,
-                // A mention's visible name is a child Text node here, but
-                // tiptap/extension-mention is an atom that keeps it in `label`
-                // (`id` when unlabelled). Left as an attribute it becomes a
-                // stray `label="Alice"` and the mention renders with nothing to
-                // show - so it drops out of Carve source entirely. CarveKit's
-                // own carveMention never sends `label`, so consuming it cannot
-                // collide. The sigil is tiptap's default `@`; an editor
-                // configured for `#` registers its own factory.
-                $node instanceof Mention && $key === 'label' && !self::hasContent($data) => $this->addMentionLabel(
-                    $node,
-                    self::asString($value),
-                ),
-                $node instanceof Mention && $key === 'id' && !self::hasContent($data)
-                    && !array_key_exists('label', $attrs) => $this->addMentionLabel($node, self::asString($value)),
                 ($node instanceof Image || $node instanceof Link) && $key === 'title' => $this->setState($node, 'title', self::asString($value)),
                 // Editor bookkeeping that has no Carve meaning.
                 in_array($key, ['checked', 'carveTaskState', 'languageRaw'], true) => true,
@@ -1572,6 +1609,11 @@ class ProseMirrorToCarve
 
         foreach ($attrs as $key => $value) {
             if ($key === 'carveKeyValues') {
+                if ($node instanceof Mention) {
+                    $this->dropAttributesAMentionCannotSpell($node, is_array($value) ? $value : []);
+
+                    continue;
+                }
                 $this->applyKeyValues($node, $value);
 
                 continue;
@@ -1580,6 +1622,11 @@ class ProseMirrorToCarve
                 continue;
             }
             if (is_scalar($value)) {
+                if ($node instanceof Mention) {
+                    $this->dropAttributesAMentionCannotSpell($node, [$key => $value]);
+
+                    continue;
+                }
                 $node->setAttribute((string)$key, self::asString($value));
 
                 continue;
@@ -1814,6 +1861,140 @@ class ProseMirrorToCarve
     }
 
     /**
+     * The name of a stock tiptap mention, which keeps it in `id` and `label`
+     * rather than a child (markup-carve/carve-php#2154). The name is `id`,
+     * the stable key a resolver needs; `label` stands in only when `id` is
+     * missing, and a different label is reported rather than lost. A `null`
+     * counts as absent, and `mentionSuggestionChar` is editor state.
+     *
+     * @param \MarkupCarve\Carve\Node\Inline\Mention $node
+     * @param array<mixed> $attrs
+     *
+     * @return array<string, bool> the keys this consumed
+     */
+    protected function applyStockMentionName(Mention $node, array $attrs): array
+    {
+        $consumed = [];
+        if (array_key_exists('mentionSuggestionChar', $attrs)) {
+            $consumed['mentionSuggestionChar'] = true;
+        }
+        $id = is_scalar($attrs['id'] ?? null) ? self::asString($attrs['id']) : '';
+        $label = is_scalar($attrs['label'] ?? null) ? self::asString($attrs['label']) : '';
+        $labelIsText = array_key_exists('label', $attrs) && ($attrs['label'] === null || is_scalar($attrs['label']));
+        if (array_key_exists('label', $attrs) && !$labelIsText) {
+            // A label the node cannot carry, on either path below. Reported
+            // here rather than by the generic loop, so it reads as a lesser
+            // form of the same slot a differing label lands in.
+            $consumed['label'] = true;
+            $this->degradedAttributes['label'] = sprintf(
+                'a Carve attribute holds a string, and this value is of type %s',
+                get_debug_type($attrs['label']),
+            );
+        }
+        $name = $id !== '' ? $id : $label;
+        $flavor = $node->getCssClass() === 'tag' ? 'tag' : 'mention';
+        $hasDestination = is_scalar($attrs['href'] ?? null) && self::asString($attrs['href']) !== '';
+        if ($name !== '' && !$hasDestination && !$this->isMentionName($node, $name)) {
+            // Written as the text Tiptap shows (`label ?? id`), never as a
+            // normalized name the resolver would read as someone else.
+            $consumed['id'] = array_key_exists('id', $attrs);
+            $consumed['label'] = $consumed['label'] ?? $labelIsText;
+            $this->degradedAttributes[$id !== '' ? 'id' : 'label'] = sprintf(
+                'the name has no Carve %s spelling, so it is written as literal text',
+                $flavor,
+            );
+            $this->reportAttributesTheTextPathHolds($attrs, $flavor);
+            $this->mentionsAsText ??= new WeakMap();
+            $this->mentionsAsText[$node] = $this->withSigil($node, $label !== '' ? $label : $id);
+
+            return array_filter($consumed);
+        }
+        if ($id !== '') {
+            $consumed['id'] = $this->addMentionLabel($node, $id);
+            if ($labelIsText && ($label === '' || $label === $id)) {
+                $consumed['label'] = true;
+            } elseif ($label !== '') {
+                $consumed['label'] = true;
+                $this->degradedAttributes['label'] = 'the mention name is its id, so a different display label is not carried';
+            }
+        } elseif ($label !== '') {
+            $consumed['label'] = $this->addMentionLabel($node, $label);
+        } else {
+            // Neither field holds a name, so there is nothing to write and no
+            // field to key the loss on (markup-carve/carve-php#2176). A bare
+            // sigil would invent a character the payload never carried.
+            $this->namelessMentions ??= new WeakMap();
+            $this->namelessMentions[$node] = true;
+            $this->droppedAttributes[$flavor] = sprintf(
+                'a %s with no name has nothing to write',
+                $flavor,
+            );
+        }
+
+        return $consumed;
+    }
+
+    /**
+     * Drop the mention's or tag's own attributes and name each one.
+     *
+     * No mention or tag can spell an attribute (markup-carve/carve-php#2083),
+     * and this bridge has a report channel, so it writes the mention and names
+     * the loss; only the writer throws (markup-carve/carve-php#2167). A key
+     * already reported keeps its first reason, which is how the text path's
+     * own wording survives.
+     *
+     * @param \MarkupCarve\Carve\Node\Inline\Mention $node
+     * @param array<mixed> $attrs
+     */
+    protected function dropAttributesAMentionCannotSpell(Mention $node, array $attrs): void
+    {
+        $flavor = $node->getCssClass() === 'tag' ? 'tag' : 'mention';
+        foreach ($attrs as $key => $value) {
+            if (!is_scalar($value)) {
+                continue;
+            }
+            $name = (string)$key;
+            // Editor state, never an attribute, on any path.
+            if ($name === 'mentionSuggestionChar' || isset($this->droppedAttributes[$name])) {
+                continue;
+            }
+            $this->droppedAttributes[$name] = sprintf(
+                'a %s has no Carve spelling for an attribute',
+                $flavor,
+            );
+        }
+    }
+
+    /**
+     * Report the mention's own attributes, which the Text node cannot hold.
+     *
+     * The text path replaces the node, so without this nothing says they are
+     * gone. carve-rs reports the same set (markup-carve/carve-rs#1763).
+     *
+     * @param array<mixed> $attrs
+     * @param string $flavor
+     */
+    protected function reportAttributesTheTextPathHolds(array $attrs, string $flavor): void
+    {
+        foreach ($attrs as $key => $value) {
+            $name = (string)$key;
+            if (in_array($name, ['id', 'label', 'mentionSuggestionChar', 'cssClass'], true)) {
+                continue;
+            }
+            // A non-string value is reported by applyAttributes with its own
+            // reason, and editor bookkeeping under `carve*` is not the
+            // author's attribute.
+            if (!is_string($value) || str_starts_with($name, 'carve')) {
+                continue;
+            }
+            $this->droppedAttributes[$name] = sprintf(
+                'the %s is written as text, which holds no attribute',
+                $flavor,
+            );
+        }
+    }
+
+    /**
      * The visible name as the child Text node a Mention carries it in.
      */
     protected function addMentionLabel(Mention $node, string $label): bool
@@ -1822,11 +2003,46 @@ class ProseMirrorToCarve
             return false;
         }
 
-        // The sigil follows the flavor the class records, not the stock `@`.
-        // A carveTag arrives with its name in `id` and no sigil anywhere, so
-        // hardcoding `@` here rewrote every tag into a mention.
+        $node->appendChild(new Text($this->withSigil($node, $label)));
+
+        return true;
+    }
+
+    /**
+     * The sigil follows the flavor the class records, not the stock `@`.
+     * A carveTag arrives with its name in `id` and no sigil anywhere, so
+     * hardcoding `@` rewrote every tag into a mention.
+     */
+    protected function withSigil(Mention $node, string $name): string
+    {
         $sigil = $node->getCssClass() === 'tag' ? '#' : '@';
-        $node->appendChild(new Text(str_starts_with($label, $sigil) ? $label : $sigil . $label));
+
+        return str_starts_with($name, $sigil) ? $name : $sigil . $name;
+    }
+
+    /**
+     * `mention_name = name_word, {'.', name_word}` over ASCII, the set the
+     * parser reads; one leading sigil is not part of the name.
+     */
+    protected function isMentionName(Mention $node, string $name): bool
+    {
+        $sigil = $node->getCssClass() === 'tag' ? '#' : '@';
+        $bare = str_starts_with($name, $sigil) ? substr($name, 1) : $name;
+
+        return preg_match('/^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/', $bare) === 1;
+    }
+
+    /**
+     * Put an editor attribute's text into one half of a substitution.
+     */
+    protected function fillSubstitutionHalf(SubstitutionHalf $half, string $text): bool
+    {
+        foreach ($half->getChildren() as $child) {
+            $half->removeChild($child);
+        }
+        if ($text !== '') {
+            $half->appendChild(new Text($text));
+        }
 
         return true;
     }
@@ -1893,6 +2109,9 @@ class ProseMirrorToCarve
         // Bypassing the constructor leaves typed properties uninitialized, which
         // throws on first read; give each its declared or constructor default.
         foreach ($reflection->getProperties() as $property) {
+            if (PHP_VERSION_ID < 80100) {
+                $property->setAccessible(true);
+            }
             if ($property->isStatic() || $property->isInitialized($node)) {
                 continue;
             }

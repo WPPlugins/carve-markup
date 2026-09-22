@@ -4,8 +4,14 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Converter;
 
+use Closure;
+use MarkupCarve\Carve\Ast\AstCodec;
+use MarkupCarve\Carve\CarveConverter;
 use MarkupCarve\Carve\Converter\HeadingId\PreservesHeadingIds;
+use MarkupCarve\Carve\Node\Block\ListBlock;
+use MarkupCarve\Carve\Renderer\CarveRenderer;
 use RuntimeException;
+use Throwable;
 
 /**
  * Converts Markdown syntax to Carve syntax.
@@ -35,8 +41,18 @@ use RuntimeException;
  */
 class MarkdownToCarve
 {
+    use ReportsMigrationFidelity;
     use EscapesCarveConstructs;
     use PreservesHeadingIds;
+
+    /**
+     * A CommonMark thematic break, matched against a line already stripped of
+     * its container prefix: three or more `-`, `*` or `_`, spaces and tabs
+     * allowed anywhere between and after them.
+     *
+     * @var string
+     */
+    protected const THEMATIC_BREAK = '/^([-*_])(?:[ \t]*\1){2,}[ \t]*$/';
 
     /**
      * When true, rewrite paired-dollar Markdown-flavour math spans to Carve
@@ -68,6 +84,29 @@ class MarkdownToCarve
     protected bool $convertAbbreviations = false;
 
     /**
+     * Normalized labels whose first reference definition has an empty
+     * destination, mapped to that definition's decoded title.
+     *
+     * @var array<string, string>
+     */
+    protected array $emptyDestinationLabels = [];
+
+    /**
+     * Every normalized reference definition label.
+     *
+     * @var array<string, true>
+     */
+    protected array $definedReferenceLabels = [];
+
+    /**
+     * The source label of each normalized label's first definition with a
+     * destination.
+     *
+     * @var array<string, string>
+     */
+    protected array $referenceDefinitionLabels = [];
+
+    /**
      * When true, carry `::: note` fences across as Carve containers (Pandoc /
      * Quarto fenced divs). Default false: in CommonMark both fence lines are
      * paragraph text, and left bare they disappeared from the render and
@@ -82,6 +121,8 @@ class MarkdownToCarve
      */
     protected bool $convertAttributes = false;
 
+    protected bool $convertRawHtml = false;
+
     public function __construct(
         bool $convertMath = false,
         bool $convertHighlight = false,
@@ -89,6 +130,7 @@ class MarkdownToCarve
         bool $convertAbbreviations = false,
         bool $convertFencedDivs = false,
         bool $convertAttributes = false,
+        bool $convertRawHtml = false,
     ) {
         $this->convertMath = $convertMath;
         $this->convertHighlight = $convertHighlight;
@@ -96,6 +138,7 @@ class MarkdownToCarve
         $this->convertAbbreviations = $convertAbbreviations;
         $this->convertFencedDivs = $convertFencedDivs;
         $this->convertAttributes = $convertAttributes;
+        $this->convertRawHtml = $convertRawHtml;
     }
 
     /**
@@ -112,7 +155,7 @@ class MarkdownToCarve
         // the opening `---` becomes a thematic break and the closing one a
         // setext underline, turning `description: y` into an `##` heading.
         $frontmatter = $this->splitFrontmatter($allLines);
-        $lines = array_slice($allLines, count($frontmatter));
+        $lines = $this->removeEmptyDestinationDefinitions(array_slice($allLines, count($frontmatter)));
         $result = [];
         $inCodeBlock = false;
         $fenceChar = '';
@@ -120,6 +163,8 @@ class MarkdownToCarve
         // Leading spaces to strip from the open fence's opener/body/closer, so
         // the migrated fence sits at its container's content column (see opener).
         $fenceStrip = 0;
+        // The list item content column an open fence sits in; 0 at top level.
+        $fenceItemCol = 0;
         // Stack of enclosing list items' content columns (outermost first), so
         // a fence is re-based to the DEEPEST item that still contains it.
         $listCols = [];
@@ -137,6 +182,9 @@ class MarkdownToCarve
         $activeBulletMd = null;
         $activeBulletCarve = null;
         $bulletRunBroken = true;
+        // The markers of the nested bullet lists copied through the item-text
+        // branch, by indent: the Markdown marker and the Carve one it became.
+        $nestedBullets = [];
 
         // Raw-HTML block tracking. `$htmlCloser` is the terminator pattern of an
         // open CommonMark condition 1-5 block (`</script>`, `-->`, ...),
@@ -177,10 +225,14 @@ class MarkdownToCarve
                 // way a heading or a fence does, so a dedented one leaves the
                 // item rather than being read as more of its paragraph.
                 $startsBlock = preg_match('/^(#{1,6}([ \t]|$)|>|`{3,}|~{3,}|-{3,}$|\*{3,}$|_{3,}$)/', $trimmed) === 1
+                    || preg_match(self::THEMATIC_BREAK, $trimmed) === 1
                     || $this->htmlBlockInterrupts($trimmed);
                 if (
                     preg_match('/^([ \t]*)(?:[-*+]|[0-9]+[.)]) +/', $line, $lm) === 1
                     && preg_match('/\S/', substr($line, strlen($lm[0]))) === 1
+                    // A thematic break outranks a list marker in CommonMark, so
+                    // `- - -` opens no item and closes the ones it dedents past.
+                    && preg_match(self::THEMATIC_BREAK, $trimmed) !== 1
                 ) {
                     $markerIndent = $this->columnWidth($lm[1]);
                     while ($listCols !== [] && end($listCols) > $markerIndent) {
@@ -194,7 +246,18 @@ class MarkdownToCarve
                 }
             }
 
-            if (!$inCodeBlock && preg_match('/^(\s{0,3})(`{3,}|~{3,})(.*)$/', $line, $matches)) {
+            // A fence may be indented up to three columns past its CONTAINER's
+            // content column, not past column 0.
+            $fenceContentCol = $listCols === [] ? 0 : (int)end($listCols);
+            if (
+                !$inCodeBlock
+                && preg_match('/^([ \t]*)(`{3,}|~{3,})(.*)$/', $line, $matches) === 1
+                && $this->columnWidth($matches[1]) <= $fenceContentCol + 3
+                // A backtick in a backtick fence's info string makes it a code
+                // span, not a fence, as it already does in a quote or on an
+                // item's first line.
+                && !($matches[2][0] === '`' && str_contains($matches[3], '`'))
+            ) {
                 if ($prevLineType !== 'blank' && $result !== []) {
                     $result[] = '';
                 }
@@ -202,47 +265,59 @@ class MarkdownToCarve
                 $inCodeBlock = true;
                 $fenceChar = $matches[2][0];
                 $fenceLength = strlen($matches[2]);
-                // Canonical fence opener has no space between the fence and the
-                // info string (```php, not ``` php). Carve accepts both info
-                // spellings, but emits the no-space form. The rest of the info
-                // is preserved (c++, js title="x").
-                // A foreign code-fence info string is a LANGUAGE, never a raw
-                // block directive. Neutralize a leading `=` so untrusted
-                // Markdown cannot mint a Carve `=html` raw-HTML block (which the
-                // default renderer would emit as live HTML). `=html` -> `html`
-                // stays an inert, escaped code block.
-                $info = ltrim($matches[3]);
-                if (str_starts_with($info, '=')) {
-                    $info = ltrim(ltrim($info, '='));
-                }
+                $info = $this->fenceLanguage($matches[3]);
                 // Re-base the fence to its container's content column: strip
                 // only the indentation ABOVE that column. At document level the
-                // column is 0, so a 1-3 space Markdown fence dedents fully;
-                // inside a list item the fence's own indent IS the content
-                // column, so nothing is stripped and it stays in the item. The
-                // same strip comes off the body and closer.
-                $openerIndent = strlen($matches[1]);
-                $contentCol = $listCols === [] ? 0 : end($listCols);
-                $fenceStrip = max(0, $openerIndent - $contentCol);
-                $result[] = substr($matches[1], $fenceStrip) . $matches[2] . $info;
+                // column is 0, so a 1-3 space Markdown fence dedents fully; a
+                // fence sitting at its item's content column keeps its place in
+                // the item. The same strip comes off the body and closer.
+                $openerIndent = $this->columnWidth($matches[1]);
+                $fenceStrip = max(0, $openerIndent - $fenceContentCol);
+                $fenceItemCol = $fenceContentCol;
+                $result[] = $this->stripColumns($matches[1], $fenceStrip) . $matches[2] . $info;
                 $prevLineType = 'code_fence';
                 $bulletRunBroken = true;
 
                 continue;
             }
 
+            // A fence in a list item ends where the item does (CommonMark), so
+            // a dedented line closes it and is read again outside it.
+            if ($inCodeBlock && $fenceItemCol > 0 && trim($line) !== '' && $this->indentWidth($line) < $fenceItemCol) {
+                $result[] = str_repeat(' ', $fenceItemCol) . str_repeat($fenceChar, $fenceLength);
+                // After a nested item's closer Carve reads the line as lazy content of
+                // the parent item: keep the Markdown blank line, and add one when the line leaves the list.
+                if (count($listCols) > 1 && ($wasPrevBlank || $this->indentWidth($line) < (int)$listCols[0])) {
+                    $result[] = '';
+                }
+                $inCodeBlock = false;
+                $fenceChar = '';
+                $fenceLength = 0;
+                $fenceStrip = 0;
+                $fenceItemCol = 0;
+                $i--;
+
+                continue;
+            }
+
             if ($inCodeBlock) {
                 $bulletRunBroken = true;
-                $pattern = '/^\s{0,3}' . preg_quote($fenceChar, '/') . '{' . $fenceLength . ',}\s*$/';
-                $dedented = $fenceStrip > 0
-                    ? preg_replace('/^ {0,' . $fenceStrip . '}/', '', $line)
-                    : $line;
-                if (preg_match($pattern, $line)) {
+                $closerIndent = $this->indentWidth($line);
+                // The strip never reaches below the item's own column: a body
+                // line indented no further than the item keeps its place in it.
+                $lineStrip = min($fenceStrip, max(0, $closerIndent - $fenceItemCol));
+                $dedented = $lineStrip > 0 ? $this->stripColumns($line, $lineStrip) : $line;
+                if (
+                    $closerIndent <= $fenceItemCol + 3
+                    && preg_match('/^' . preg_quote($fenceChar, '/') . '{' . $fenceLength . ',}\s*$/', ltrim($line, " \t")) === 1
+                ) {
                     $inCodeBlock = false;
                     $fenceChar = '';
                     $fenceLength = 0;
                     $fenceStrip = 0;
-                    $result[] = $dedented;
+                    // An item's closer is written at the item column, whatever its tabs.
+                    $result[] = $fenceItemCol > 0 ? str_repeat(' ', $fenceItemCol) . rtrim(ltrim($line, " \t")) : $dedented;
+                    $fenceItemCol = 0;
                     if ($i + 1 < $lineCount && trim($lines[$i + 1]) !== '') {
                         $result[] = '';
                     }
@@ -255,6 +330,16 @@ class MarkdownToCarve
                 continue;
             }
 
+            // An empty item has no bare spelling in Carve (CARVE-P2-009), so
+            // it takes the first-block form. After text a bare `-` is a setext underline.
+            if (
+                $prevLineType !== 'text'
+                && ($listCols === [] || strspn($line, ' ') < (int)end($listCols))
+                && preg_match('/^([-*+]|\d{1,9}[.)])[ \t]*$/', $trimmed) === 1
+            ) {
+                $line = rtrim($line, " \t") . ' +';
+                $trimmed = $trimmed . ' +';
+            }
             $isBlank = $trimmed === '';
             $isHeading = (bool)preg_match('/^#{1,6}\s/', $trimmed);
             $indent = strlen($line) - strlen(ltrim($line));
@@ -264,6 +349,76 @@ class MarkdownToCarve
                 && !($prevLineType === 'text' && $ordered !== null && (int)$ordered[1] !== 1);
 
             $contentCol = $listCols === [] ? 0 : (int)end($listCols);
+
+            // Inside an open raw-HTML block the line is literal content, not a
+            // break, so nothing respells it there.
+            $inHtmlBlock = $this->convertRawHtml && ($htmlCloser !== null || $htmlBlockOpen);
+            // A break closes every open block, so the line after it opens one
+            // of its own: 'blank', not 'text', or a bare `-` below the rule
+            // would be read as a setext underline and stay text.
+            $rule = $inHtmlBlock ? null : $this->thematicBreakLine($line, $contentCol);
+            if ($rule !== null) {
+                $result[] = $rule;
+                $prevLineType = 'blank';
+                $bulletRunBroken = true;
+
+                continue;
+            }
+
+            if (!$this->convertRawHtml) {
+                $htmlBlock = $this->collectVerbatimHtmlBlock(
+                    $lines,
+                    $i,
+                    $contentCol,
+                    in_array($prevLineType, ['text', 'list', 'blockquote'], true),
+                );
+                if ($htmlBlock !== null) {
+                    $container = $this->containerKey($line, $contentCol);
+                    $previousWasContainerBlank = $i > 0
+                        && $this->containerKey($lines[$i - 1], $contentCol) === $container
+                        && $this->stripContainerPrefix($lines[$i - 1], $contentCol) === '';
+                    $lastResultKey = array_key_last($result);
+                    if ($previousWasContainerBlank && $lastResultKey !== null) {
+                        $result[$lastResultKey] = rtrim($result[$lastResultKey]);
+                    }
+                    if ($container === '0|0' && !$previousWasContainerBlank && $prevLineType !== 'blank' && $result !== []) {
+                        $result[] = '';
+                    }
+                    foreach ($htmlBlock['lines'] as $htmlLine) {
+                        $result[] = $htmlLine;
+                    }
+                    $i = $htmlBlock['end'];
+                    if ($container === '0|0' && $i + 1 < $lineCount && trim($lines[$i + 1]) !== '') {
+                        $result[] = '';
+                    }
+                    $prevLineType = $container === '0|0'
+                        ? 'code_fence'
+                        : (str_ends_with($container, '|0') ? 'list' : 'blockquote');
+                    $bulletRunBroken = true;
+
+                    continue;
+                }
+            }
+
+            if ($this->convertRawHtml) {
+                $htmlBlock = $this->collectPairedHtmlBlock($lines, $i, $contentCol);
+                if ($htmlBlock !== null) {
+                    if ($prevLineType !== 'blank' && $result !== []) {
+                        $result[] = $this->containerSeparator($line, $contentCol);
+                    }
+                    foreach ($htmlBlock['lines'] as $htmlLine) {
+                        $result[] = $htmlLine;
+                    }
+                    $i = $htmlBlock['end'];
+                    if ($i + 1 < $lineCount && trim($lines[$i + 1]) !== '') {
+                        $result[] = $this->containerSeparator($line, $contentCol);
+                    }
+                    $prevLineType = 'text';
+                    $bulletRunBroken = true;
+
+                    continue;
+                }
+            }
 
             // A block-level HTML element is a BLOCK wherever it stands, and
             // CommonMark's start conditions apply inside a container exactly as
@@ -283,17 +438,19 @@ class MarkdownToCarve
                     || ($isBlockquote && $prevLineType !== 'blank' && $prevLineType !== 'blockquote')
                     || ($isList && $prevLineType !== 'list' && $prevLineType !== 'blank')
                 );
-            $separator = $this->rawHtmlBlockSeparator(
-                $line,
-                $contentCol,
-                in_array($prevLineType, ['text', 'list', 'blockquote'], true),
-                $isBlank,
-                $htmlCloser,
-                $htmlBreakOwed,
-                $htmlBlockOpen,
-                $htmlPrevHadContent,
-                $htmlContainer,
-            );
+            $separator = $this->convertRawHtml
+                ? $this->rawHtmlBlockSeparator(
+                    $line,
+                    $contentCol,
+                    in_array($prevLineType, ['text', 'list', 'blockquote'], true),
+                    $isBlank,
+                    $htmlCloser,
+                    $htmlBreakOwed,
+                    $htmlBlockOpen,
+                    $htmlPrevHadContent,
+                    $htmlContainer,
+                )
+                : null;
             if ($separator !== null && !$separatedByCaller) {
                 $result[] = $separator;
             }
@@ -356,12 +513,20 @@ class MarkdownToCarve
                 continue;
             }
 
-            if ($prevLineType === 'list' && $indent >= 1) {
-                $result[] = $this->convertInlineFormatting($line);
+            // An indented line after a list line is that item's own text, EXCEPT
+            // when it opens a nested item on a fence: that is code, and the
+            // fence branch further down owns it.
+            if ($prevLineType === 'list' && $indent >= 1 && $this->opensItemFence($line, $isList) === null) {
+                if ($isList && $ordered === null) {
+                    $line = $this->respellNestedBullet($line, $indent, $nestedBullets);
+                }
+                $result[] = $this->convertInlineFormatting($this->escapeDefinitionContinuation($line, $lines[$i - 1] ?? '', (string)end($result)));
                 $prevLineType = 'list';
 
                 continue;
             }
+
+            $nestedBullets = [];
 
             $underline = $i + 1 < $lineCount ? trim($lines[$i + 1]) : '';
             if (
@@ -408,6 +573,22 @@ class MarkdownToCarve
             }
             if ($isBlockquote) {
                 $body = $this->normalizeBlockquoteMarkers($body);
+                $quoteFence = $this->collectQuotedFence($lines, $i, $body);
+                if ($quoteFence !== null) {
+                    $quotePrefix = rtrim($quoteFence['prefix']);
+                    if ($prevLineType === 'blockquote') {
+                        $result[] = $quotePrefix;
+                    }
+                    array_push($result, ...$quoteFence['lines']);
+                    $i = $quoteFence['end'];
+                    if ($i + 1 < $lineCount && str_starts_with(ltrim($lines[$i + 1]), '>') && trim(ltrim(ltrim($lines[$i + 1]), '> ')) !== '') {
+                        $result[] = $quotePrefix;
+                    }
+                    $prevLineType = 'blockquote';
+                    $bulletRunBroken = true;
+
+                    continue;
+                }
             }
             // Carve has only `-`/`*` bullets (no `+`, which is the
             // continuation marker), and two adjacent bullet lists must use
@@ -430,6 +611,27 @@ class MarkdownToCarve
                 $bulletRunBroken = false;
             }
 
+            // A fence opening a list item's first line: the rest of the item is
+            // its code, read by the fenced-code branch above.
+            $itemFence = $this->opensItemFence($body, $isList);
+            if ($itemFence !== null) {
+                $result[] = $itemFence[1] . $itemFence[2] . $this->fenceLanguage($itemFence[3]);
+                $inCodeBlock = true;
+                $fenceChar = $itemFence[2][0];
+                $fenceLength = strlen($itemFence[2]);
+                $fenceStrip = 0;
+                $fenceItemCol = $listCols === [] ? 0 : (int)end($listCols);
+                $prevLineType = 'code_fence';
+                if ($ordered !== null) {
+                    $bulletRunBroken = true;
+                }
+
+                continue;
+            }
+
+            if (!$isHeading && !$isList && in_array($prevLineType, ['text', 'list', 'blockquote'], true)) {
+                $body = $this->escapeDefinitionContinuation($body, $lines[$i - 1] ?? '', (string)end($result));
+            }
             $converted = $this->convertInlineFormatting($body);
 
             // A Markdown HARD BREAK is two or more spaces at the end of a line;
@@ -498,6 +700,7 @@ class MarkdownToCarve
         }
 
         $carve = preg_replace('/\n{3,}/', "\n\n", implode("\n", $result)) ?? implode("\n", $result);
+        $carve = $this->keepLooseListsLoose($carve);
         $carve = $this->applyHeadingIdPreservation($carve, $markdown);
 
         if ($frontmatter === []) {
@@ -507,6 +710,11 @@ class MarkdownToCarve
         $prefix = implode("\n", $frontmatter);
 
         return $carve === '' ? $prefix : $prefix . "\n" . $carve;
+    }
+
+    public function convertWithFidelityReport(string $markdown): MigrationResult
+    {
+        return $this->unverifiedMigrationResult($this->convert($markdown), 'markdown');
     }
 
     /**
@@ -695,6 +903,30 @@ class MarkdownToCarve
     }
 
     /**
+     * The Carve spelling of a line CommonMark reads as a thematic break, or
+     * null when the line is not one.
+     *
+     * Carve's break is a contiguous run of three or more markers sitting
+     * exactly at its container's content column, so every other CommonMark
+     * spelling has to be respelled or it comes back as a nested list (`* * *`,
+     * `- - -`) or a paragraph (`_ _ _`, an indented `---`). The target is the
+     * bytes CarveRenderer writes for a ThematicBreak node, which are `---`.
+     */
+    protected function thematicBreakLine(string $line, int $contentCol): ?string
+    {
+        $rest = $this->stripContainerPrefix($line, $contentCol);
+        if ($rest === null || preg_match(self::THEMATIC_BREAK, $rest) !== 1) {
+            return null;
+        }
+
+        if (preg_match('/^[ \t]*(?:>[ \t]?)+/', $line, $matches) === 1) {
+            return $this->normalizeBlockquoteMarkers($matches[0] . '---');
+        }
+
+        return str_repeat(' ', $contentCol) . '---';
+    }
+
+    /**
      * Identity of the container a line sits in: its content column and its
      * block quote depth. Two lines share it exactly when they sit in the same
      * container, which is what an HTML block's extent is bounded by.
@@ -729,11 +961,12 @@ class MarkdownToCarve
      */
     protected function htmlBlockCloser(string $rest): ?string
     {
-        if (preg_match('/^<(?:script|pre|style|textarea)(?:[ \t>]|$)/i', $rest) === 1) {
-            // Any one of the four end tags closes any one of the four openers -
-            // the spec says outright that it "need not match the start tag",
-            // and `commonmark` 0.31.2 ends a `<script>` block on `</pre>`.
-            return '/<\/(?:script|pre|style|textarea)>/i';
+        if (preg_match('/^<(script|pre|style|textarea)(?:[ \t>]|$)/i', $rest, $tag) === 1) {
+            // The block ends on its OWN end tag. carve-js closes a `<script>`
+            // block on `</script>` only, not on `</pre>`, so a mismatched end
+            // tag leaves the block open and it runs to the next blank line or
+            // EOF - this engine matches that.
+            return '/<\/' . strtolower($tag[1]) . '>/i';
         }
         if (str_starts_with($rest, '<!--')) {
             return '/-->/';
@@ -752,6 +985,173 @@ class MarkdownToCarve
     }
 
     /**
+     * Collect one CommonMark raw-HTML block and wrap its bytes in a Carve raw block.
+     *
+     * @param array<int, string> $lines
+     * @param int $start
+     * @param int $contentCol
+     * @param bool $paragraphOpen
+     *
+     * @return array{lines: array<int, string>, end: int}|null
+     */
+    protected function collectVerbatimHtmlBlock(
+        array $lines,
+        int $start,
+        int $contentCol,
+        bool $paragraphOpen,
+    ): ?array {
+        $first = $this->stripContainerPrefix($lines[$start], $contentCol);
+        if ($first === null) {
+            return null;
+        }
+
+        $container = $this->containerKey($lines[$start], $contentCol);
+        if ($paragraphOpen && $contentCol > 0 && !str_ends_with($container, '|0')) {
+            return null;
+        }
+
+        $closer = $this->htmlBlockCloser($first);
+        if ($closer === null && !$this->htmlBlockInterrupts($first)) {
+            // Not a condition 1-5 or 6 opener, so only condition 7 can start a
+            // block here: the line must be a SINGLE tag ending at its first `>`
+            // with nothing after it. `[^>]*` (not `.*`) is what draws the line
+            // between `<x foo=>` (one tag alone - opens a block, matching
+            // carve-js even though the attribute is malformed) and
+            // `<span>a b c</span>` (tag, content, tag - stays inline).
+            if ($paragraphOpen || preg_match('/^<[^>]*>[ \t]*$/', $first) !== 1) {
+                return null;
+            }
+        }
+
+        $parts = [$first];
+        $end = $start;
+        $container = $this->containerKey($lines[$start], $contentCol);
+        if ($closer === null || preg_match($closer, $first) !== 1) {
+            for ($i = $start + 1, $count = count($lines); $i < $count; $i++) {
+                if ($this->containerKey($lines[$i], $contentCol) !== $container) {
+                    break;
+                }
+                $rest = $this->stripContainerPrefix($lines[$i], $contentCol);
+                if ($rest === null || ($closer === null && $rest === '')) {
+                    break;
+                }
+                $parts[] = $rest;
+                $end = $i;
+                // CommonMark conditions 1-5 end on the FIRST line that contains
+                // the closer (the whole line is included); content on later
+                // lines starts a new block.
+                if ($closer !== null && preg_match($closer, $rest) === 1) {
+                    break;
+                }
+            }
+        }
+
+        $sourcePrefix = $this->htmlContainerPrefix($lines[$start], $first);
+        if (str_contains($sourcePrefix, '>')) {
+            $prefix = $contentCol === 0 ? ltrim($sourcePrefix, " \t") : $sourcePrefix;
+            $continuation = $prefix;
+        } elseif ($contentCol > 0) {
+            $prefix = $sourcePrefix;
+            $continuation = $sourcePrefix;
+        } else {
+            $prefix = '';
+            $continuation = $sourcePrefix;
+        }
+        $fenceLength = 3;
+        foreach ($parts as $part) {
+            if (preg_match_all('/`+/', $part, $runs) > 0) {
+                foreach ($runs[0] as $run) {
+                    $fenceLength = max($fenceLength, strlen($run) + 1);
+                }
+            }
+        }
+        $fence = str_repeat('`', $fenceLength);
+        $output = [$prefix . $fence . '=html'];
+        foreach ($parts as $part) {
+            $output[] = $continuation . $part;
+        }
+        $output[] = $prefix . $fence;
+
+        return ['lines' => $output, 'end' => $end];
+    }
+
+    /**
+     * Collect a well-balanced multiline HTML element at a block position.
+     *
+     * CommonMark treats the whole run as raw HTML. Feeding it to HtmlToCarve
+     * in one piece is important: converting child tags line by line loses the
+     * outer element and lets markup-looking text inside it escape the audited
+     * importer. Container prefixes are removed before DOM parsing and restored
+     * on every emitted Carve line.
+     *
+     * @param array<int, string> $lines
+     * @param int $contentCol
+     * @param int $start
+     *
+     * @return array{lines: array<int, string>, end: int}|null
+     */
+    protected function collectPairedHtmlBlock(array $lines, int $start, int $contentCol): ?array
+    {
+        $first = $this->stripContainerPrefix($lines[$start], $contentCol);
+        $markerPrefix = null;
+        if (
+            $first === null
+            && preg_match('/^([ \t]*(?:[-*+]|[0-9]+[.)])[ \t]+)(<.*)$/', $lines[$start], $marker) === 1
+        ) {
+            $markerPrefix = $marker[1];
+            $first = $marker[2];
+        }
+        if (
+            $first === null
+            || preg_match('/^<([A-Za-z][A-Za-z0-9-]*)(?:[ \t]+[^<>]*?)?>[ \t]*$/', $first, $open) !== 1
+        ) {
+            return null;
+        }
+        $tag = $open[1];
+        $parts = [$first];
+        $end = null;
+        $container = $this->containerKey($lines[$start], $contentCol);
+        for ($i = $start + 1, $count = count($lines); $i < $count; $i++) {
+            if ($this->containerKey($lines[$i], $contentCol) !== $container) {
+                break;
+            }
+            $rest = $this->stripContainerPrefix($lines[$i], $contentCol);
+            if ($rest === null) {
+                break;
+            }
+            $parts[] = $rest;
+            if (preg_match('/<\/' . preg_quote($tag, '/') . '>[ \t]*$/i', $rest) === 1) {
+                $end = $i;
+
+                break;
+            }
+        }
+        if ($end === null) {
+            return null;
+        }
+
+        $converted = rtrim((new HtmlToCarve())->convert(implode("\n", $parts)), "\n");
+        $prefix = $markerPrefix ?? $this->htmlContainerPrefix($lines[$start], $first);
+        $continuation = $markerPrefix === null ? $prefix : str_repeat(' ', $contentCol);
+        $output = [];
+        foreach (explode("\n", $converted) as $index => $convertedLine) {
+            $linePrefix = $index === 0 ? $prefix : $continuation;
+            $output[] = $convertedLine === '' ? rtrim($linePrefix) : $linePrefix . $convertedLine;
+        }
+
+        return ['lines' => $output, 'end' => $end];
+    }
+
+    protected function htmlContainerPrefix(string $line, string $rest): string
+    {
+        // stripContainerPrefix() always returns a suffix. Use the byte-length
+        // delta rather than searching for its contents: the same text may also
+        // occur inside the prefix, and tabs make byte offsets differ from the
+        // content-column count used to decide ownership.
+        return substr($line, 0, strlen($line) - strlen($rest));
+    }
+
+    /**
      * Width of a line's leading whitespace in columns, tabs advancing to the
      * next four-column stop as CommonMark counts them.
      */
@@ -764,6 +1164,243 @@ class MarkdownToCarve
         }
 
         return $this->columnWidth(substr($line, 0, $i));
+    }
+
+    /**
+     * A nested bullet's Carve marker (#2125). Carve has no `+` bullet, and a
+     * change of Markdown marker at one indent starts a new list, which Carve
+     * only reads where the Carve marker changes too.
+     *
+     * @param string $line
+     * @param int $indent
+     * @param array<int, array{md: string, carve: string}> $nestedBullets
+     */
+    protected function respellNestedBullet(string $line, int $indent, array &$nestedBullets): string
+    {
+        $markdown = $line[$indent];
+        $previous = $nestedBullets[$indent] ?? null;
+        if ($previous !== null && $previous['md'] === $markdown) {
+            $carve = $previous['carve'];
+        } else {
+            $carve = $markdown === '+' ? '-' : $markdown;
+            if ($previous !== null && $previous['carve'] === $carve) {
+                $carve = $carve === '-' ? '*' : '-';
+            }
+        }
+        foreach (array_keys($nestedBullets) as $deeper) {
+            if ($deeper > $indent) {
+                unset($nestedBullets[$deeper]);
+            }
+        }
+        $nestedBullets[$indent] = ['md' => $markdown, 'carve' => $carve];
+
+        return substr($line, 0, $indent) . $carve . substr($line, $indent + 1);
+    }
+
+    /**
+     * The language a Markdown fence info string carries, as the Carve opener
+     * writes it: its first token over Carve's language charset.
+     *
+     * Carve reads only a single token after a fence, so `js title=x` must
+     * reduce to `js` to stay a code block. The charset has no `=`, so untrusted
+     * Markdown cannot mint a Carve `=html` raw block.
+     */
+    protected function fenceLanguage(string $info): string
+    {
+        return preg_match('~[A-Za-z0-9_+#/.-]+~', $info, $token) === 1 ? $token[0] : '';
+    }
+
+    /**
+     * A list line whose own content starts with a code fence, as the match of
+     * marker prefix, fence and info string, or null when it is not one. A
+     * backtick fence carrying a backtick in its info string is an inline code
+     * span, not a fence.
+     *
+     * @return array<int, string>|null
+     */
+    protected function opensItemFence(string $line, bool $isList): ?array
+    {
+        if (!$isList) {
+            return null;
+        }
+        if (preg_match('/^(\s*(?:[-*+]|\d+[.)]) {1,4})(`{3,}|~{3,})(.*)$/', $line, $itemFence) !== 1) {
+            return null;
+        }
+        if ($itemFence[2][0] === '`' && str_contains($itemFence[3], '`')) {
+            return null;
+        }
+
+        return $itemFence;
+    }
+
+    /**
+     * CommonMark loosens a list when a blank line separates an item's block from
+     * its sublist, but Carve reads that blank as no separator (PART 9 §17). Such
+     * a list is respelled as the writer spells a loose list: a blank line
+     * between its items, or a `{loose}` line above a single item.
+     */
+    protected function keepLooseListsLoose(string $carve): string
+    {
+        $lines = explode("\n", $carve);
+        $count = count($lines);
+        $inFence = $this->fencedLineMask($lines);
+        $markers = [];
+        foreach ($lines as $i => $line) {
+            $marker = $inFence[$i] ? null : $this->carveListMarker($line);
+            if ($marker !== null) {
+                $markers[$i] = $marker;
+            }
+        }
+
+        // Line index => the line to insert above it. Respelling one list never
+        // changes how Carve reads another, so every list is decided first.
+        $insertions = [];
+        // Item line => the first item line of its list, once that list is decided.
+        $listStart = [];
+        foreach ($markers as $n => [$markerCol]) {
+            if ($n < 2 || trim($lines[$n - 1]) !== '') {
+                continue;
+            }
+
+            // The nearest line reaching left of the sublist must be its parent item.
+            $parent = null;
+            for ($k = $n - 2; $k >= 0; $k--) {
+                if ($inFence[$k] || trim($lines[$k]) === '') {
+                    continue;
+                }
+                if (!isset($markers[$k])) {
+                    if ($this->indentWidth($lines[$k]) >= $markerCol) {
+                        continue;
+                    }
+
+                    break;
+                }
+                if ($markers[$k][1] <= $markerCol) {
+                    $parent = $k;
+                }
+
+                break;
+            }
+            if ($parent === null) {
+                continue;
+            }
+
+            if (isset($listStart[$parent])) {
+                continue;
+            }
+            [$column, , $kind] = $markers[$parent];
+            $sameList = fn (int $k): bool => isset($markers[$k]) && $markers[$k][0] === $column && $markers[$k][2] === $kind;
+            $start = $parent;
+            for ($k = $parent - 1; $k >= 0; $k--) {
+                if ($sameList($k)) {
+                    $start = $k;
+                } elseif (!$inFence[$k] && trim($lines[$k]) !== '' && $this->indentWidth($lines[$k]) <= $column) {
+                    break;
+                }
+            }
+            $end = $parent;
+            $items = [];
+            for ($k = $start; $k < $count; $k++) {
+                if ($sameList($k)) {
+                    $items[] = $k;
+                    $listStart[$k] = $start;
+                } elseif (!$inFence[$k] && trim($lines[$k]) !== '' && $this->indentWidth($lines[$k]) <= $column) {
+                    break;
+                }
+                if (trim($lines[$k]) !== '') {
+                    $end = $k;
+                }
+            }
+
+            $segment = [];
+            for ($k = $start; $k <= $end; $k++) {
+                $segment[] = $this->indentWidth($lines[$k]) >= $column
+                    ? $this->stripColumns($lines[$k], $column)
+                    : ltrim($lines[$k], " \t");
+            }
+            try {
+                $list = (new CarveConverter())->parse(implode("\n", $segment))->getChildren()[0] ?? null;
+            } catch (Throwable) {
+                $list = null;
+            }
+            if (!$list instanceof ListBlock || !$list->isTight()) {
+                continue;
+            }
+
+            if (count($items) === 1) {
+                $insertions[$start] = str_repeat(' ', $column) . '{loose}';
+
+                continue;
+            }
+            foreach (array_slice($items, 1) as $item) {
+                if (trim($lines[$item - 1]) !== '') {
+                    $insertions[$item] = '';
+                }
+            }
+        }
+
+        krsort($insertions);
+        foreach ($insertions as $index => $insertion) {
+            array_splice($lines, $index, 0, [$insertion]);
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * Which lines of written Carve sit inside a code fence, delimiters included.
+     *
+     * @param array<int, string> $lines
+     *
+     * @return array<int, bool>
+     */
+    protected function fencedLineMask(array $lines): array
+    {
+        $mask = [];
+        $fence = null;
+        foreach ($lines as $i => $line) {
+            $trimmed = ltrim($line, " \t");
+            if ($fence === null) {
+                if (preg_match('/^(`{3,}|~{3,})/', $trimmed, $open) === 1) {
+                    $fence = $open[1];
+                    $mask[$i] = true;
+
+                    continue;
+                }
+                $opener = $this->opensItemFence($line, true);
+                if ($opener !== null) {
+                    $fence = $opener[2];
+                }
+                $mask[$i] = false;
+
+                continue;
+            }
+            $mask[$i] = true;
+            if (preg_match('/^' . preg_quote($fence[0], '/') . '{' . strlen($fence) . ',}[ \t]*$/', $trimmed) === 1) {
+                $fence = null;
+            }
+        }
+
+        return $mask;
+    }
+
+    /**
+     * A written Carve list line as its marker column, content column and marker
+     * kind, or null when the line opens no item.
+     *
+     * @return array{int, int, string}|null
+     */
+    protected function carveListMarker(string $line): ?array
+    {
+        if (preg_match('/^([ \t]*)([-*]|\d{1,9}([.)]))[ \t]+\S/', $line, $match) !== 1) {
+            return null;
+        }
+        if (preg_match('/^[ \t]*([-*])(?:[ \t]*\1){2,}[ \t]*$/', $line) === 1) {
+            return null;
+        }
+        $prefix = substr($line, 0, strlen($match[0]) - 1);
+
+        return [$this->columnWidth($match[1]), $this->columnWidth($prefix), ($match[3] ?? '') !== '' ? $match[3] : $match[2]];
     }
 
     /**
@@ -810,6 +1447,55 @@ class MarkdownToCarve
         }
 
         return substr($line, $i);
+    }
+
+    /**
+     * Collect a fenced code block opened inside a block quote, up to its closer
+     * or the end of its quote, which also ends it (CommonMark).
+     *
+     * @param array<int, string> $lines
+     * @param int $start
+     * @param string $opener The opening line with its markers normalized.
+     *
+     * @return array{lines: array<int, string>, end: int, prefix: string}|null
+     */
+    protected function collectQuotedFence(array $lines, int $start, string $opener): ?array
+    {
+        if (preg_match('/^((?:> )+)( {0,3})(`{3,}|~{3,})(.*)$/', $opener, $open) !== 1) {
+            return null;
+        }
+        [, $prefix, $indent, $fence, $info] = $open;
+        if ($fence[0] === '`' && str_contains($info, '`')) {
+            return null;
+        }
+        $info = $this->fenceLanguage($info);
+        $depth = substr_count($prefix, '>');
+        $output = [$prefix . $fence . $info];
+        $end = $start;
+        $closed = false;
+        for ($i = $start + 1, $count = count($lines); $i < $count; $i++) {
+            $rest = $lines[$i];
+            for ($level = 0; $level < $depth; $level++) {
+                if (preg_match('/^ {0,3}> ?/', $rest, $marker) !== 1) {
+                    break 2;
+                }
+                $rest = substr($rest, strlen($marker[0]));
+            }
+            $end = $i;
+            if (preg_match('/^ {0,3}' . preg_quote($fence[0], '/') . '{' . strlen($fence) . ',}[ \t]*$/', $rest) === 1) {
+                $output[] = $prefix . $fence;
+                $closed = true;
+
+                break;
+            }
+            $content = preg_replace('/^ {0,' . strlen($indent) . '}/', '', $rest) ?? $rest;
+            $output[] = $content === '' ? rtrim($prefix) : $prefix . $content;
+        }
+        if (!$closed) {
+            $output[] = $prefix . $fence;
+        }
+
+        return ['lines' => $output, 'end' => $end, 'prefix' => $prefix];
     }
 
     protected function normalizeBlockquoteMarkers(string $line): string
@@ -1065,6 +1751,31 @@ class MarkdownToCarve
     /**
      * Convert inline Markdown formatting to Carve on one non-code-block line.
      */
+
+    /**
+     * Escape a definition-shaped line that continues a paragraph: CommonMark
+     * reads it as text, Carve as a definition.
+     *
+     * @param string $line
+     * @param string $previous The source line above.
+     * @param string $written The line written for it.
+     */
+    protected function escapeDefinitionContinuation(string $line, string $previous, string $written): string
+    {
+        $prefix = '/^[ \t]*(?:>[ \t]?)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?[ \t]*/';
+        $label = '\[(?:[^\]\\\\\n]|\\\\.)+\]:';
+        $previousContent = preg_replace($prefix, '', $previous) ?? $previous;
+        $writtenContent = preg_replace($prefix, '', $written) ?? $written;
+        $opensNoParagraph = trim($previousContent) === ''
+            || (preg_match('/^' . $label . '[ \t]*(?:(?:<[^<>\n]*>|[^<\s]\S*)(?:[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'|\([^()\n]*\)))?[ \t]*)?$/', $previousContent) === 1
+                && !str_starts_with($writtenContent, '\\['));
+        if ($opensNoParagraph) {
+            return $line;
+        }
+
+        return preg_replace('/^([ \t]*(?:>[ \t]?)*[ \t]*)\[(?=(?:[^\]\\\\\n]|\\\\.)+\]:)/', '$1\\\\[', $line, 1) ?? $line;
+    }
+
     protected function convertInlineFormatting(string $line): string
     {
         $protected = [];
@@ -1076,11 +1787,137 @@ class MarkdownToCarve
 
         $line = $this->protectCodeSpans($line, $protect);
 
+        // Carve has no pointy destination, so `<a b>` is written as `a%20b`
+        // before the angle brackets can read as raw HTML.
+        $line = preg_replace_callback(
+            '/(\]\([ \t]*|^ {0,3}\[(?:[^\]\n\\\\]|\\\\.)+\]:[ \t]*)<((?:[^<>\n\\\\]|\\\\.)+)>/',
+            fn (array $match): string => $match[1] . $this->bareDestination($match[2]),
+            $line,
+        ) ?? $line;
+
         $line = preg_replace_callback('/\\\\[^A-Za-z0-9\s]/', fn (array $match): string => $protect($match[0]), $line) ?? $line;
+        // `<code>x</code>` becomes a Carve code span in BOTH modes - carve-js
+        // does this unconditionally, ahead of any raw-HTML handling, so verbatim
+        // mode must not emit it as `<code>...</code>`{=html}.
         $line = preg_replace_callback('/<code>([^<]+)<\/code>/i', fn (array $match): string => $protect('`' . $match[1] . '`'), $line) ?? $line;
+        // Native inline tags with an exact Carve spelling. They are converted by
+        // `$htmlRules` later in this method in BOTH modes, so neither the
+        // HtmlToCarve import path nor the verbatim raw-HTML path may swallow
+        // them first - carve-js converts `<b>`/`<em>`/`<sup>`/... to Carve even
+        // when other raw HTML passes through verbatim.
+        $nativeInline = 'code|mark|ins|del|s|sup|sub|strong|b|em|i';
+        if ($this->convertRawHtml) {
+            $line = preg_replace_callback(
+                '/(?:<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<![A-Za-z][^>]*>)/',
+                fn (array $match): string => $protect(rtrim((new HtmlToCarve())->convert($match[0]), "\n")),
+                $line,
+            ) ?? $line;
+            $line = preg_replace_callback(
+                '/<(?!' . $nativeInline . '\b)([A-Za-z][A-Za-z0-9-]*)(?:[ \t]+[^<>]*?)?>[\s\S]*?<\/\1[ \t]*>/i',
+                fn (array $match): string => $protect(rtrim((new HtmlToCarve())->convert($match[0]), "\n")),
+                $line,
+            ) ?? $line;
+            $line = preg_replace_callback(
+                '/<br(?:[ \t]+[^<>]*?)?[ \t]*\/?>/i',
+                fn (array $match): string => $protect((new HtmlToCarve())->convert($match[0])),
+                $line,
+            ) ?? $line;
+            $line = preg_replace_callback(
+                '/<(?:area|base|col|embed|hr|img|input|link|meta|param|source|track|wbr)(?:[ \t]+[^<>]*?)?[ \t]*\/?>/i',
+                fn (array $match): string => $protect(rtrim((new HtmlToCarve())->convert($match[0]), "\n")),
+                $line,
+            ) ?? $line;
+        } else {
+            $rawInline = fn (array $match): string => $protect($this->verbatimHtmlInline($match[0]));
+            $line = preg_replace_callback(
+                '/(?:<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<![A-Za-z][^>]*>)/',
+                $rawInline,
+                $line,
+            ) ?? $line;
+            // The `>` (not `\b`) in the native lookahead is what keeps ONLY a
+            // BARE native tag out of the raw wrap: `<b>` is left for `$htmlRules`
+            // to convert, while an attributed `<b class="x">` is wrapped raw so
+            // its attributes survive - matching carve-js, which never converts
+            // an attributed tag.
+            $line = preg_replace_callback(
+                '/<(?!(?:' . $nativeInline . ')>)([A-Za-z][A-Za-z0-9-]*)(?:[ \t]+[^<>]*?)?>[\s\S]*?<\/\1[ \t]*>/i',
+                $rawInline,
+                $line,
+            ) ?? $line;
+            $line = preg_replace_callback(
+                '/<\/?(?!(?:' . $nativeInline . ')>)[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[^<>]*?)?[ \t]*\/?>/i',
+                $rawInline,
+                $line,
+            ) ?? $line;
+        }
+        $line = preg_replace_callback(
+            '/&(?:#[xX][0-9A-Fa-f]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/',
+            function (array $match) use ($protect): string {
+                $decoded = html_entity_decode($match[0], ENT_QUOTES | ENT_HTML5, 'UTF-8');
+                if ($decoded === $match[0]) {
+                    return $match[0];
+                }
+
+                return $protect($this->escapeDecodedCharacterReference($decoded));
+            },
+            $line,
+        ) ?? $line;
+
+        $closers = [];
+        $line = $this->protectClosersOfLinksHoldingALink($line, $protected, $protect, $closers);
+
+        // CommonMark links an empty destination; Carve reads `[t]()` as literal
+        // text, so a link is written as its text and an image as its alt text
+        // (markup-carve/carve#2069).
+        $label = '(?<label>(?:[^[\]\n]|(?<nest>\[(?:[^[\]\n]|(?&nest))*\]))*)';
+        $unwrap = function (array $match, string $title, string $subject) use ($protected, $protect): string {
+            return $this->unwrapEmptyDestination(
+                $match['label'][0],
+                $match[0][0][0] === '!',
+                $title,
+                substr($subject, 0, $match[0][1]),
+                $protected,
+                $protect,
+            );
+        };
+        if ($this->emptyDestinationLabels !== []) {
+            $unwrapReference = function (array $match, string $reference, string $subject) use ($protected, $unwrap): string {
+                $key = $this->normalizeReferenceLabel($this->decodeLinkTitle($reference, $protected));
+                if (!isset($this->emptyDestinationLabels[$key])) {
+                    return $match[0][0];
+                }
+
+                return $unwrap($match, $this->emptyDestinationLabels[$key], $subject);
+            };
+            $subject = $line;
+            $line = preg_replace_callback(
+                '/!?\[' . $label . '\](?:\[\]|\[(?<reference>[^[\]\n]+)\])/',
+                fn (array $match): string => $unwrapReference($match, isset($match['reference']) && $match['reference'][1] >= 0 ? $match['reference'][0] : $match['label'][0], $subject),
+                $line,
+                flags: PREG_OFFSET_CAPTURE,
+            ) ?? $line;
+            $subject = $line;
+            $line = preg_replace_callback(
+                '/!?\[(?<label>[^[\]\n]+)\](?![[(:])/',
+                fn (array $match): string => $unwrapReference($match, $match['label'][0], $subject),
+                $line,
+                flags: PREG_OFFSET_CAPTURE,
+            ) ?? $line;
+        }
+        $subject = $line;
+        $line = preg_replace_callback(
+            '/!?\[' . $label . '\]\([ \t]*(?:<>(?:[ \t]+(?<title>"[^"\n]*"|\'[^\'\n]*\'|\([^()\n]*\)))?[ \t]*)?\)/',
+            fn (array $match): string => $unwrap(
+                $match,
+                isset($match['title']) && $match['title'][1] >= 0 ? $this->decodeLinkTitle(substr($match['title'][0], 1, -1), $protected) : '',
+                $subject,
+            ),
+            $line,
+            flags: PREG_OFFSET_CAPTURE,
+        ) ?? $line;
 
         $encodeDest = static function (string $paren): string {
-            $inner = substr($paren, 1, -1);
+            $inner = trim(substr($paren, 1, -1), " \t");
             if (preg_match('/^(\S+)([\s\S]*)$/', $inner, $matches)) {
                 $url = $matches[1];
                 $rest = $matches[2];
@@ -1108,6 +1945,34 @@ class MarkdownToCarve
         $line = preg_replace_callback('/<[^>\s@]+@[^>\s]+>/', fn (array $match): string => $protect($match[0]), $line) ?? $line;
         $line = preg_replace_callback('/\bhttps?:\/\/[^\s<>`]+/', fn (array $match): string => $protect($match[0]), $line) ?? $line;
         $line = preg_replace_callback('/^\s*\[[^^\]][^\]]*\]:\s*\S.*$/', fn (array $match): string => $protect($match[0]), $line) ?? $line;
+        // Carve has no shortcut reference, so a defined `[r]` is written in the
+        // full form, collapsed only where Carve's exact label match still holds.
+        if ($this->referenceDefinitionLabels !== []) {
+            $subject = $line;
+            // A literal closer written by protectClosersOfLinksHoldingALink() is text, not a reference tail.
+            $line = preg_replace_callback(
+                '/(!?)\[([^[\]\n^][^[\]\n]*)\]/',
+                function (array $match) use ($subject, $protected, $protect, $closers): string {
+                    $label = $match[2][0];
+                    $end = $match[0][1] + strlen($match[0][0]);
+                    if (preg_match('/\G\x00P(\d+)\x00/', $subject, $next, 0, $end) === 1 && !isset($closers[(int)$next[1]])) {
+                        return $match[0][0];
+                    }
+                    if (($subject[$end] ?? '') === ':' && preg_match('/^[ \t>]*$/', substr($subject, 0, $match[0][1])) === 1) {
+                        return $match[0][0];
+                    }
+                    $definition = $this->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($label, $protected))] ?? null;
+                    if ($definition === null) {
+                        return $match[0][0];
+                    }
+
+                    return $match[1][0] . '[' . $label . ']'
+                        . ($definition === $label && preg_match('/^[\p{L}\p{N} .-]*$/u', $label) === 1 ? '[]' : $protect('[' . $definition . ']'));
+                },
+                $line,
+                flags: PREG_OFFSET_CAPTURE,
+            ) ?? $line;
+        }
 
         if ($this->convertMath) {
             $line = preg_replace_callback('/\$\$([^$]+)\$\$/', fn (array $match): string => $protect('$$`' . $match[1] . '`'), $line) ?? $line;
@@ -1161,6 +2026,17 @@ class MarkdownToCarve
         // Highlight/super/subscript use the forced brace forms: an HTML tag can
         // sit intraword (e.g. H<sub>2</sub>O), where a bare ,2, / ^2^ / =2= is
         // literal in Carve; the {,x,} / {^x^} / {=x=} forms render anywhere.
+        // Highlight is the one of these with a bare Carve form (`=x=`, like
+        // emphasis). In verbatim mode carve-js emits it bare, bracing only when a
+        // word character sits directly against either delimiter - where a bare
+        // `=` would be literal (`a=x=b`). The opt-in HtmlToCarve mode keeps the
+        // always-braced form. The others below have no bare form and are always
+        // braced (sup/sub/ins) or always bare (del/s).
+        if (!$this->convertRawHtml) {
+            $line = preg_replace('/(?<=\w)<mark>([^<]+)<\/mark>/i', '{=$1=}', $line) ?? $line;
+            $line = preg_replace('/<mark>([^<]+)<\/mark>(?=\w)/i', '{=$1=}', $line) ?? $line;
+            $line = preg_replace('/<mark>([^<]+)<\/mark>/i', '=$1=', $line) ?? $line;
+        }
         $htmlRules = [
             '/<mark>([^<]+)<\/mark>/i' => '{=$1=}',
             '/<ins>([^<]+)<\/ins>/i' => '{+$1+}',
@@ -1175,6 +2051,18 @@ class MarkdownToCarve
         ];
         foreach ($htmlRules as $pattern => $replacement) {
             $line = preg_replace($pattern, $replacement, $line) ?? $line;
+        }
+
+        if (!$this->convertRawHtml) {
+            // A bare native tag still standing is unpaired - the paired ones
+            // converted above. carve-js keeps an unpaired `<b>` or `</b>` as an
+            // inline raw span rather than letting it fall through to literal
+            // text that renders escaped.
+            $line = preg_replace_callback(
+                '/<\/?(?:' . $nativeInline . ')>/i',
+                fn (array $match): string => $protect($this->verbatimHtmlInline($match[0])),
+                $line,
+            ) ?? $line;
         }
 
         $line = $this->escapeCarveConstructsSpelledLikeText($line, $protected);
@@ -1193,6 +2081,419 @@ class MarkdownToCarve
         } while ($line !== $previous);
 
         return $line;
+    }
+
+    /**
+     * CommonMark lets no link hold a link: once one closes, every `[` opened
+     * before it stays literal. Each such bracket's closer, with an inline
+     * destination after it, is written as the Carve writer writes that text.
+     *
+     * @param string $line
+     * @param array<string> $protected
+     * @param \Closure(string): string $protect
+     * @param array<int, true> $closers Receives the protected index of each closer written.
+     */
+    protected function protectClosersOfLinksHoldingALink(string $line, array $protected, Closure $protect, array &$closers): string
+    {
+        if (!str_contains($line, '](') && !str_contains($line, '][')) {
+            return $line;
+        }
+        $destination = '/\G\([ \t]*(?:<[^<>\n]*>|(?:[^\s()\x00]|\x00P\d+\x00|\((?:[^\s()\x00]|\x00P\d+\x00)*\))*)'
+            . '(?:[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'|\([^()\n]*\)))?[ \t]*\)/';
+        $reference = '/\G\[([^[\]\n]*)\]/';
+        $defined = fn (string $label): bool => isset($this->definedReferenceLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($label, $protected))]);
+
+        /** @var array<array{start: int, image: bool}> $openers */
+        $openers = [];
+        // Every non-image opener pushed before this offset is inactive.
+        $deactivatedBefore = -1;
+        /** @var array<int, string> $literal closer offset => the tail after it */
+        $literal = [];
+        $length = strlen($line);
+        for ($i = 0; $i < $length; $i++) {
+            $char = $line[$i];
+            if ($char === '[') {
+                $image = $i > 0 && $line[$i - 1] === '!';
+                $openers[] = ['start' => $i, 'image' => $image];
+
+                continue;
+            }
+            if ($char !== ']' || $openers === []) {
+                continue;
+            }
+            $opener = array_pop($openers);
+            $inline = preg_match($destination, $line, $tail, 0, $i + 1) === 1 ? $tail[0] : null;
+            $full = $inline === null && preg_match($reference, $line, $ref, 0, $i + 1) === 1 ? $ref : null;
+            if (!$opener['image'] && $opener['start'] < $deactivatedBefore) {
+                if ($inline !== null || $full !== null) {
+                    $literal[$i] = $inline ?? $full[0];
+                }
+
+                continue;
+            }
+            $label = substr($line, $opener['start'] + 1, $i - $opener['start'] - 1);
+            $end = null;
+            if ($inline !== null) {
+                $end = $i + strlen($inline);
+            } elseif ($full !== null) {
+                if ($defined($full[1] === '' ? $label : $full[1])) {
+                    $end = $i + strlen($full[0]);
+                }
+            } elseif ($defined($label)) {
+                $end = $i;
+            }
+            if ($end === null) {
+                continue;
+            }
+            if (!$opener['image']) {
+                $deactivatedBefore = $i;
+            }
+            $i = $end;
+        }
+
+        if ($literal === []) {
+            return $line;
+        }
+        $written = $this->writtenTexts(array_map(static fn (string $tail): string => ']' . $tail, $literal), $protected);
+        $out = '';
+        $from = 0;
+        foreach ($literal as $offset => $tail) {
+            $bytes = $written[']' . $tail];
+            $consumed = 1 + strlen($tail);
+            // A tail that holds inline markup or a reference is still Markdown to convert.
+            if (str_starts_with($tail, '[') || preg_match('/[*_`<&!\\[\x00]/', $tail) === 1) {
+                $bytes = str_starts_with($bytes, '\\]') ? '\\]' : ']';
+                $consumed = 1;
+            }
+            $placeholder = $protect($bytes);
+            $closers[(int)substr($placeholder, 2, -1)] = true;
+            $out .= substr($line, $from, $offset - $from) . $placeholder;
+            $from = $offset + $consumed;
+        }
+
+        return $out . substr($line, $from);
+    }
+
+    /**
+     * The bytes the Carve writer writes for each text when it follows a link
+     * inside an open bracket. Each is rendered as its own document: the writer
+     * reads document-wide context, so a shared one changes the bytes.
+     *
+     * @param array<string> $texts
+     * @param array<string> $protected
+     *
+     * @return array<string, string>
+     */
+    protected function writtenTexts(array $texts, array $protected): array
+    {
+        $codec = new AstCodec();
+        $renderer = new CarveRenderer();
+        $written = [];
+        foreach (array_unique($texts) as $text) {
+            $decoded = preg_replace_callback('/\x00P(\d+)\x00/', fn (array $match): string => $this->decodeLinkTitle($protected[(int)$match[1]], $protected), $text) ?? $text;
+            $document = $codec->decode([
+                'type' => 'document',
+                'srcByteLength' => 0,
+                'children' => [
+                    [
+                        'type' => 'paragraph',
+                        'children' => [
+                            ['type' => 'text', 'value' => '['],
+                            ['type' => 'link', 'href' => 'x', 'children' => [['type' => 'text', 'value' => 'x']]],
+                            ['type' => 'text', 'value' => $decoded],
+                        ],
+                    ],
+                ],
+            ]);
+            $written[$text] = substr(rtrim($renderer->render($document), "\n"), strlen('[[x](x)'));
+        }
+
+        return $written;
+    }
+
+    /**
+     * Drop reference definitions with an empty destination, recording each
+     * label whose FIRST definition is one (CommonMark: the first one wins).
+     *
+     * @param array<string> $lines
+     *
+     * @return array<string>
+     */
+    protected function removeEmptyDestinationDefinitions(array $lines): array
+    {
+        $this->emptyDestinationLabels = [];
+        $title = '("(?:[^"\\\\\n]|\\\\.)*"|\'(?:[^\'\\\\\n]|\\\\.)*\'|\((?:[^()\\\\\n]|\\\\.)*\))';
+        $quote = '/^((?: {0,3}>[ \t]?)*)/';
+        $defined = [];
+        $labels = [];
+        $kept = [];
+        $fence = null;
+        $htmlCloser = null;
+        $blockDepth = 0;
+        $blockList = 0;
+        $canStart = true;
+        $depth = 0;
+        $listIndent = 0;
+        $count = count($lines);
+        for ($i = 0; $i < $count; $i++) {
+            $line = $lines[$i];
+            $prefix = preg_match($quote, $line, $parts) === 1 ? $parts[1] : '';
+            $content = substr($line, strlen($prefix));
+            $quotePrefix = $prefix;
+            $lineDepth = substr_count($prefix, '>');
+            $opensItem = false;
+            // Leaving the container ends a fence or HTML block opened in it.
+            if (
+                ($fence !== null || $htmlCloser !== null)
+                && ($lineDepth < $blockDepth || ($blockList > 0 && $quotePrefix === '' && trim($line) !== '' && strspn($line, ' ') < $blockList))
+            ) {
+                $fence = null;
+                $htmlCloser = null;
+                $canStart = true;
+            }
+            if ($htmlCloser !== null) {
+                if (preg_match($htmlCloser, $line) === 1) {
+                    $htmlCloser = null;
+                    $canStart = true;
+                }
+                $kept[] = $line;
+
+                continue;
+            }
+            if ($fence === null && preg_match('/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/', $content) !== 1 && preg_match('/^ {0,3}(?:[-*+]|[0-9]{1,9}[.)])[ \t]+(?=\S)/', $content, $marker) === 1) {
+                $prefix .= $marker[0];
+                $content = substr($content, strlen($marker[0]));
+                $listIndent = strlen($prefix);
+                $opensItem = true;
+            } elseif ($listIndent > 0 && trim($content) !== '') {
+                if (strspn($line, ' ') >= $listIndent) {
+                    $content = substr($line, $listIndent);
+                } else {
+                    $listIndent = 0;
+                }
+            }
+            if ($fence !== null) {
+                if (preg_match('/^ {0,3}(`{3,}|~{3,})[ \t]*$/', $content, $close) === 1 && $close[1][0] === $fence[0] && strlen($close[1]) >= strlen($fence)) {
+                    $fence = null;
+                    $canStart = true;
+                }
+                $kept[] = $line;
+                $depth = $lineDepth;
+
+                continue;
+            }
+            if (preg_match('/^ {0,3}(`{3,}|~{3,})/', $content, $open) === 1) {
+                $fence = $open[1];
+                $blockDepth = $lineDepth;
+                $blockList = $listIndent;
+                $kept[] = $line;
+                $depth = $lineDepth;
+
+                continue;
+            }
+            $closer = $this->htmlBlockCloser(ltrim($content, ' '));
+            if ($closer !== null && strspn($content, ' ') <= 3) {
+                if (preg_match($closer, substr(ltrim($content, ' '), 2)) !== 1) {
+                    $htmlCloser = $closer;
+                    $blockDepth = $lineDepth;
+                    $blockList = $listIndent;
+                }
+                $kept[] = $line;
+                $depth = $lineDepth;
+                $canStart = true;
+
+                continue;
+            }
+            // A deeper quote opens a block; a shallower line is lazy continuation.
+            if (
+                ($canStart || $opensItem || $lineDepth > $depth)
+                && preg_match('/^ {0,3}\[((?:[^[\]\\\\]|\\\\.)+)\]:(.*)$/', $content, $definition) === 1
+                && preg_match('/^[ \t]*(?:(?:<[^<>\n]*>|[^<\s]\S*)(?:[ \t]+' . $title . ')?[ \t]*)?$/', $definition[2]) === 1
+            ) {
+                $depth = $lineDepth;
+                $key = $this->normalizeReferenceLabel($this->decodeLinkTitle($definition[1]));
+                $continued = [];
+                if (
+                    trim($definition[2]) === ''
+                    && $i + 1 < $count
+                    && str_starts_with($lines[$i + 1], $quotePrefix)
+                    && preg_match('/^[ \t]*(?:<[^<>\n]*>|[^<\s]\S*)(?:[ \t]+' . $title . ')?[ \t]*$/', substr($lines[$i + 1], strlen($quotePrefix))) === 1
+                ) {
+                    $continued[] = $lines[++$i];
+                    $definition[2] = substr($continued[0], strlen($quotePrefix));
+                }
+                if (preg_match('/^[ \t]*<>(?:[ \t]+' . $title . ')?[ \t]*$/', $definition[2], $empty) !== 1) {
+                    if (!isset($defined[$key])) {
+                        $labels[$key] = $definition[1];
+                    }
+                    $defined[$key] = true;
+                    array_push($kept, $line, ...$continued);
+                    $canStart = true;
+
+                    continue;
+                }
+                $raw = $empty[1] ?? '';
+                if (
+                    $raw === ''
+                    && $i + 1 < $count
+                    && str_starts_with($lines[$i + 1], $quotePrefix)
+                    && preg_match('/^[ \t]*' . $title . '[ \t]*$/', substr($lines[$i + 1], strlen($quotePrefix)), $next) === 1
+                ) {
+                    $raw = $next[1];
+                    $i++;
+                }
+                if (!isset($defined[$key])) {
+                    $this->emptyDestinationLabels[$key] = $raw === '' ? '' : $this->decodeLinkTitle(substr($raw, 1, -1));
+                }
+                $defined[$key] = true;
+                $canStart = true;
+                // A quote keeps its line; an emptied list item is dropped, as Carve cannot spell one.
+                if ($quotePrefix !== '') {
+                    $kept[] = $quotePrefix;
+                } elseif (($kept === [] || trim(end($kept)) === '') && $i + 1 < $count && trim($lines[$i + 1]) === '') {
+                    $i++;
+                }
+
+                continue;
+            }
+            $kept[] = $line;
+            $depth = $lineDepth;
+            $canStart = trim($content) === ''
+                || preg_match('/^ {0,3}(?:#{1,6}(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|=+[ \t]*$)/', $content) === 1;
+        }
+
+        $this->definedReferenceLabels = $defined;
+        $this->referenceDefinitionLabels = $labels;
+
+        return $kept;
+    }
+
+    /**
+     * The Carve a link or image with no destination leaves behind: a link's
+     * text, or an image's plain alt text written as the HTML importer writes
+     * `<img src="">`, in a span when a title survives.
+     *
+     * @param string $label
+     * @param bool $image
+     * @param string $title Decoded title, or empty.
+     * @param string $before The line up to the link.
+     * @param array<string> $protected
+     * @param \Closure(string): string $protect
+     */
+    protected function unwrapEmptyDestination(string $label, bool $image, string $title, string $before, array $protected, Closure $protect): string
+    {
+        // Bare at the start of a line or container, the text would open a block.
+        $lineStart = preg_match('/^[ \t]*(?:(?:>|[-*+]|(?:[0-9]{1,9}|[A-Za-z])[.)])[ \t]+|>)*$/', $before) === 1;
+        if ($image) {
+            $html = '<p><img src="" alt="' . htmlspecialchars($this->plainAltText($label, $protected), ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"'
+                . ($title === '' ? '' : ' title="' . htmlspecialchars($title, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"') . '></p>';
+            $text = trim((new HtmlToCarve())->convert($html), "\n");
+
+            return $protect($lineStart ? $this->escapeLineInitialBlockSyntax($text) : $text);
+        }
+        if ($title === '') {
+            return $lineStart ? $this->escapeLineInitialBlockSyntax($label) : $label;
+        }
+
+        return '[' . $label . ']' . $protect('{title=' . $this->quoteAttributeValue($title) . '}');
+    }
+
+    /**
+     * CommonMark's alt text: the description's content with its markup removed.
+     *
+     * @param string $label
+     * @param array<string> $protected
+     */
+    protected function plainAltText(string $label, array $protected): string
+    {
+        do {
+            $previous = $label;
+            $label = preg_replace('/!?\[((?:[^[\]\n]|(\[(?:[^[\]\n]|(?-1))*\]))*)\]\([^()\n]*\)/', '$1', $label) ?? $label;
+            $label = preg_replace_callback(
+                '/!?\[(?<text>(?:[^[\]\n]|(?<nest>\[(?:[^[\]\n]|(?&nest))*\]))*)\](?:\[(?<reference>[^[\]\n]*)\])?(?![[(:])/',
+                fn (array $match): string => isset($this->definedReferenceLabels[$this->normalizeReferenceLabel(
+                    $this->decodeLinkTitle(($match['reference'] ?? '') !== '' ? $match['reference'] : $match['text'], $protected),
+                )]) ? $match['text'] : $match[0],
+                $label,
+            ) ?? $label;
+            $label = preg_replace('/(\*{1,3}|_{1,3}|~~)(?!\s)(.+?)(?<!\s)\1/', '$2', $label) ?? $label;
+        } while ($label !== $previous);
+
+        return preg_replace_callback(
+            '/\x00P(\d+)\x00/',
+            function (array $match) use ($protected): string {
+                $span = $protected[(int)$match[1]];
+                if (preg_match('/^(`+)(.*)\1$/s', $span, $code) === 1) {
+                    return preg_match('/^ (.*\S.*) $/s', $code[2], $padded) === 1 ? $padded[1] : $code[2];
+                }
+
+                return $this->decodeLinkTitle($span, $protected);
+            },
+            $label,
+        ) ?? $label;
+    }
+
+    /**
+     * A pointy destination's content as a bare Carve destination: backslash
+     * escapes decoded, and each character a bare one cannot hold percent-encoded.
+     */
+    protected function bareDestination(string $pointy): string
+    {
+        $url = preg_replace('/\\\\([!-\/:-@\[-`{-~])/', '$1', $pointy) ?? $pointy;
+
+        return preg_replace_callback('/[\s()<>\\\\]/', static fn (array $match): string => rawurlencode($match[0]), $url) ?? $url;
+    }
+
+    protected function normalizeReferenceLabel(string $label): string
+    {
+        return mb_convert_case(preg_replace('/\s+/u', ' ', trim($label)) ?? $label, MB_CASE_FOLD, 'UTF-8');
+    }
+
+    /**
+     * A title's text: backslash escapes and character references decoded,
+     * protected spans decoded one at a time so their output is not read again.
+     *
+     * @param string $title
+     * @param array<string> $protected
+     */
+    protected function decodeLinkTitle(string $title, array $protected = []): string
+    {
+        return preg_replace_callback(
+            '/\x00P(\d+)\x00|\\\\([!-\/:-@\[-`{-~])|&(?:#[xX][0-9A-Fa-f]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/',
+            fn (array $match): string => match (true) {
+                $match[1] !== null => $this->decodeLinkTitle($protected[(int)$match[1]], $protected),
+                $match[2] !== null => $match[2],
+                default => html_entity_decode($match[0], ENT_QUOTES | ENT_HTML5, 'UTF-8'),
+            },
+            $title,
+            flags: PREG_UNMATCHED_AS_NULL,
+        ) ?? $title;
+    }
+
+    protected function verbatimHtmlInline(string $html): string
+    {
+        $delimiterLength = 1;
+        if (preg_match_all('/`+/', $html, $runs) > 0) {
+            foreach ($runs[0] as $run) {
+                $delimiterLength = max($delimiterLength, strlen($run) + 1);
+            }
+        }
+        $delimiter = str_repeat('`', $delimiterLength);
+
+        return $delimiter . $html . $delimiter . '{=html}';
+    }
+
+    /**
+     * Make decoded HTML-reference text inert in Carve source.
+     *
+     * A reference is text even when it decodes to punctuation that could open
+     * Carve markup. Escaping those ASCII punctuation characters before the
+     * protected span is restored keeps `&ast;x&ast;` as literal `*x*` while
+     * leaving ordinary Unicode references such as `&copy;` untouched.
+     */
+    protected function escapeDecodedCharacterReference(string $text): string
+    {
+        return preg_replace('/([\\\\`*_{}\[\]()#+.!~\/=^,:@\$%|\-])/', '\\\\$1', $text) ?? $text;
     }
 
     /**

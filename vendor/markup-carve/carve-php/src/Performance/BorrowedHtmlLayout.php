@@ -449,7 +449,9 @@ final class BorrowedHtmlLayout
                 if (
                     $close === false || $close <= $i + 1 || ctype_space($text[$i + 1])
                     || ctype_space($text[$close - 1])
-                    || ($i > 0 && ctype_alnum($text[$i - 1]))
+                    // `bare_opener` (CARVE-P3-013) refuses a marker preceded by
+                    // the same marker, so the second run of `/x//y/` is text.
+                    || ($i > 0 && (ctype_alnum($text[$i - 1]) || $text[$i - 1] === $delimiter))
                     || (isset($text[$close + 1]) && ctype_alnum($text[$close + 1]))
                 ) {
                     return null;
@@ -607,7 +609,8 @@ final class BorrowedHtmlLayout
         $i = $start;
         $expected = $first['number'];
         while (isset($lines[$i]) && ($item = $this->decimalListItem($lines[$i])) !== null) {
-            if ($item['number'] !== $expected || $this->blockish($item['text'])) {
+            // A lone `+` opens a first-block item, as in the bullet list above.
+            if ($item['number'] !== $expected || $item['text'] === '+' || $this->blockish($item['text'])) {
                 return null;
             }
             $inline = $this->renderInline($item['text'], $definitions);

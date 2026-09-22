@@ -175,6 +175,8 @@ export const carveStylingTransformer = {
     },
 }
 
+export { diffCodeTransformer } from './diff.js'
+
 /**
  * Everything a VitePress `markdown` config needs, in one spreadable
  * object: the Carve grammar, the extended dual themes and the styling

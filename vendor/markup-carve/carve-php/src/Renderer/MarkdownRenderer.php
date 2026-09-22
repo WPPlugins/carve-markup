@@ -95,8 +95,13 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
     }
 
     /**
-     * The characters PART 11 §8a M1b decides on the LINE, in the order the
-     * sentinel run is assigned to them.
+     * The characters PART 11 §8a M1b decides by ADJACENCY on the LINE, in the
+     * order the sentinel run is assigned to them.
+     *
+     * THE HASH IS NOT HERE, and that is M1f rather than an omission. A `#` does
+     * not collide with a delimiter of its own character; it opens an ATX
+     * heading at a line's content position and is inert everywhere else, which
+     * is the test §8b M2b already applies on the authored side.
      *
      * THE ASTERISK IS NOT HERE, and that is M1a rather than an omission. This
      * writer spells emphasis with `*`, so a literal asterisk is not a character
@@ -106,7 +111,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      *
      * @var list<string>
      */
-    private const NARROWED_CHARACTERS = ['_', '#', '['];
+    private const NARROWED_CHARACTERS = ['_', '['];
 
     /**
      * PART 11 §8b M2a: characters this target's readers never read as markup,
@@ -127,10 +132,13 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
     private const AUTHORED_INERT = ['{', '}', '^', ',', '%', ':', '/', '@'];
 
     /**
-     * PART 11 §8b M2b: read as markup only at a line's CONTENT POSITION.
+     * PART 11 §8a M1f and §8b M2b: read as markup only at a line's CONTENT
+     * POSITION.
      *
      * `#` opens an ATX heading there and is inert everywhere else, so the
-     * decision is a property of the line and takes a sentinel like M1b's.
+     * decision is a property of the line and takes a sentinel like M1b's. One
+     * family serves both clauses: they ask the same positional question, so a
+     * `#` from text and one from an `escaped_text` node are decided alike.
      *
      * @var list<string>
      */
@@ -159,8 +167,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      */
     protected array $narrowedSentinels = [
         '_' => "\u{E004}",
-        '#' => "\u{E005}",
-        '[' => "\u{E006}",
+        '[' => "\u{E005}",
     ];
 
     /**
@@ -175,7 +182,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      * @var array<string, string>
      */
     protected array $authoredSentinels = [
-        '#' => "\u{E007}",
+        '#' => "\u{E006}",
     ];
 
     /**
@@ -185,7 +192,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      * @var array<string, string>
      */
     protected array $authoredKeptSentinels = [
-        '#' => "\u{E008}",
+        '#' => "\u{E007}",
     ];
 
     /**
@@ -197,14 +204,14 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      *
      * @var string
      */
-    protected string $narrowedSentinelClass = '[\x{E004}-\x{E008}]';
+    protected string $narrowedSentinelClass = '[\x{E004}-\x{E007}]';
 
     protected int $listDepth = 0;
 
     /**
-     * Authored hashes emitted since the enclosing container started, so a
-     * container that emitted none skips the M2b pass instead of re-scanning its
-     * subtree once per enclosing level - the shape carve-php#1142 fixed.
+     * Hashes emitted since the enclosing container started, so a container that
+     * emitted none skips the position pass instead of re-scanning its subtree
+     * once per enclosing level - the shape carve-php#1142 fixed.
      */
     protected int $authoredHashes = 0;
 
@@ -244,9 +251,20 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      */
     private ?HtmlRenderer $attributeSerializer = null;
 
-    public function __construct()
+    /**
+     * @param array<string, string> $symbols The same map HtmlRenderer takes. Markdown keeps the `:name:` spelling, so the map changes no output here.
+     */
+    public function __construct(protected array $symbols = [])
     {
         $this->headingIdTracker = new HeadingIdTracker();
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    public function getSymbols(): array
+    {
+        return $this->symbols;
     }
 
     /**
@@ -422,12 +440,20 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         }
 
         if (isset($this->authoredSentinels[$content])) {
-            $this->authoredHashes++;
-
-            return $this->authoredSentinels[$content];
+            return $this->positionalHash($content);
         }
 
         return '\\' . $content;
+    }
+
+    /**
+     * Emit a `#` as the undecided carrier, counted (PART 11 §8a M1f, §8b M2b).
+     */
+    protected function positionalHash(string $character): string
+    {
+        $this->authoredHashes++;
+
+        return $this->authoredSentinels[$character];
     }
 
     /**
@@ -501,6 +527,8 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         // candidate shifts its position in `$line` two bytes left. carve-js can
         // reuse the offset directly because its sentinel is one UTF-16 unit
         // exactly like the character it replaces; here it cannot.
+        $pairs = str_contains($line, '_') ? $this->pairableUnderscoresPerBlock($line) : [];
+
         $out = '';
         $read = 0;
         foreach ($matches[0] as $index => [$sentinel, $offset]) {
@@ -520,7 +548,8 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
             $keep = isset($kept[$sentinel])
                 || (isset($authored[$sentinel])
                     ? $this->opensAnAtxHeading($line, $at)
-                    : $this->adjacentToLiveDelimiter($line, $at, $char));
+                    : $this->adjacentToLiveDelimiter($line, $at, $char)
+                        || ($char === '_' && isset($pairs[$at])));
 
             $out .= substr($markdown, $read, $offset - $read);
             $out .= $keep ? '\\' . $char : $char;
@@ -725,6 +754,346 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         return $backslashes % 2 === 0;
     }
 
+    /**
+     * M1b's pair condition is asked over the inline content the underscore is
+     * emitted in -- a paragraph, heading or table cell -- so the scan is taken
+     * per block (markup-carve/carve#2046, markup-carve/carve-php#2009).
+     *
+     * @return array<int, bool>
+     */
+    protected function pairableUnderscoresPerBlock(string $line): array
+    {
+        $pairs = [];
+        foreach ($this->inlineBlocks($line) as $block) {
+            // The ranges are joined by one space, which is what a line or cell
+            // boundary is to the reader, and the offsets are mapped back.
+            $joined = '';
+            $origin = [];
+            foreach ($block as [$start, $end]) {
+                if ($joined !== '') {
+                    $joined .= ' ';
+                    $origin[] = -1;
+                }
+                for ($i = $start; $i < $end; $i++) {
+                    $joined .= $line[$i];
+                    $origin[] = $i;
+                }
+            }
+            foreach ($this->pairableUnderscores($joined) as $offset => $_) {
+                if ($origin[$offset] >= 0) {
+                    $pairs[$origin[$offset]] = true;
+                }
+            }
+        }
+
+        return $pairs;
+    }
+
+    /**
+     * The emitted document cut into the blocks M1b reads, each as the content
+     * ranges of its lines: a blank line ends a block, a new list item starts
+     * one, and every table cell is one of its own.
+     *
+     * A HEADING NEEDS NO CASE OF ITS OWN HERE, which carve-rs's port of this
+     * does carry. This writer separates a heading from the block below it with
+     * a blank line in every container except a tight list item, where the item
+     * marker is the separator -- so both rules above already cut there, and a
+     * heading case would be a branch that cannot fire. Measured over the
+     * 1707-document corpus and four inline matrices: removing it moves no byte.
+     *
+     * @return array<int, array<int, array{int, int}>>
+     */
+    protected function inlineBlocks(string $line): array
+    {
+        $blocks = [];
+        $current = [];
+        $length = strlen($line);
+        $lineStart = 0;
+        while ($lineStart <= $length) {
+            $newline = strpos($line, "\n", $lineStart);
+            $lineEnd = $newline === false ? $length : $newline;
+            $content = min($this->contentPosition($line, $lineStart), $lineEnd);
+            $body = substr($line, $content, $lineEnd - $content);
+            if (trim($body, ' ') === '') {
+                if ($current !== []) {
+                    $blocks[] = $current;
+                    $current = [];
+                }
+            } elseif ($body[0] === '|') {
+                if ($current !== []) {
+                    $blocks[] = $current;
+                    $current = [];
+                }
+                $cell = $content + 1;
+                for ($i = $cell; $i < $lineEnd; $i++) {
+                    if ($line[$i] === '\\') {
+                        $i++;
+
+                        continue;
+                    }
+                    if ($line[$i] === '|') {
+                        $blocks[] = [[$cell, $i]];
+                        $cell = $i + 1;
+                    }
+                }
+                if ($cell < $lineEnd) {
+                    $blocks[] = [[$cell, $lineEnd]];
+                }
+            } elseif ($this->startsAListItem($line, $lineStart)) {
+                if ($current !== []) {
+                    $blocks[] = $current;
+                }
+                $current = [[$content, $lineEnd]];
+            } else {
+                $current[] = [$content, $lineEnd];
+            }
+            $lineStart = $lineEnd + 1;
+        }
+        if ($current !== []) {
+            $blocks[] = $current;
+        }
+
+        return $blocks;
+    }
+
+    /**
+     * Where a line's own content begins, past every container prefix in front.
+     */
+    protected function contentPosition(string $line, int $lineStart): int
+    {
+        $at = $lineStart;
+        while (true) {
+            while (($line[$at] ?? '') === ' ') {
+                $at++;
+            }
+            $end = $this->containerPrefixEnd($line, $at);
+            if ($end === null) {
+                return $at;
+            }
+            $at = $end;
+        }
+    }
+
+    /**
+     * One container prefix at $at, and where it ends.
+     *
+     * @see self::contentPosition()
+     */
+    protected function containerPrefixEnd(string $line, int $at): ?int
+    {
+        $ch = $line[$at] ?? '';
+        if ($ch === '') {
+            return null;
+        }
+
+        // A quote marker takes ONE following space, the separator this writer
+        // emits. A blank quote line is written bare (`>`), so it is optional.
+        if ($ch === '>') {
+            return ($line[$at + 1] ?? '') === ' ' ? $at + 2 : $at + 1;
+        }
+
+        // A bullet. The task box after it -- `- [ ] ` -- needs no case of its
+        // own: it is bracketed by spaces, so no candidate can stand beside it,
+        // and whether it counts as prefix or as content changes no answer.
+        if (($ch === '-' || $ch === '*' || $ch === '+') && ($line[$at + 1] ?? '') === ' ') {
+            return $at + 2;
+        }
+
+        // An ordered marker: digits, then the authored delimiter, then the
+        // separator. A number no writer emits is not a marker, so the digit run
+        // is bounded.
+        if ($ch >= '0' && $ch <= '9') {
+            $end = $at;
+            while ($end - $at < 9 && ctype_digit($line[$end] ?? '')) {
+                $end++;
+            }
+            $delimiter = $line[$end] ?? '';
+            if (($delimiter === '.' || $delimiter === ')') && ($line[$end + 1] ?? '') === ' ') {
+                return $end + 2;
+            }
+
+            return null;
+        }
+
+        // A footnote definition's label, which this writer emits as `[^id]: `.
+        // An abbreviation definition (`*[X]: `) is NOT one: its body is not a
+        // container.
+        if ($ch === '[' && ($line[$at + 1] ?? '') === '^') {
+            $end = $at + 2;
+            $length = strlen($line);
+            while ($end < $length && $line[$end] !== "\n" && $line[$end] !== ']') {
+                $end++;
+            }
+            if (
+                ($line[$end] ?? '') === ']'
+                && ($line[$end + 1] ?? '') === ':'
+                && ($line[$end + 2] ?? '') === ' '
+            ) {
+                return $end + 3;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether the line opens a list item, past any quote markers in front.
+     */
+    protected function startsAListItem(string $line, int $lineStart): bool
+    {
+        $at = $lineStart;
+        while (true) {
+            while (($line[$at] ?? '') === ' ') {
+                $at++;
+            }
+            $ch = $line[$at] ?? '';
+            if ($ch === '') {
+                return false;
+            }
+            if ($ch === '>') {
+                $end = $this->containerPrefixEnd($line, $at);
+                if ($end === null) {
+                    return false;
+                }
+                $at = $end;
+
+                continue;
+            }
+
+            return $this->containerPrefixEnd($line, $at) !== null;
+        }
+    }
+
+    /**
+     * Every live `_` on the line a reader could pair into emphasis, by
+     * CommonMark 6.2 read for the underscore: a run that flanks on both sides
+     * can neither open nor close, which is what leaves `company_id` alone.
+     *
+     * ONE SCAN FOR THE WHOLE LINE, taken by the caller before it walks the
+     * candidates. Asking per candidate costs a walk of the line each time, and a
+     * memo keyed on the line only moves that cost into the comparison.
+     *
+     * @param string $line
+     *
+     * @return array<int, bool>
+     */
+    protected function pairableUnderscores(string $line): array
+    {
+        $open = [];
+        $close = [];
+        $length = strlen($line);
+        for ($i = 0; $i < $length; $i++) {
+            if ($line[$i] !== '_' || !$this->isLiveAt($line, $i)) {
+                continue;
+            }
+            $before = $this->characterBefore($line, $i);
+            $after = $this->characterAfter($line, $i);
+            $beforeSpace = $before === '' || $this->isFlankingWhitespace($before);
+            $afterSpace = $after === '' || $this->isFlankingWhitespace($after);
+            $beforePunctuation = $this->isFlankingPunctuation($before);
+            $afterPunctuation = $this->isFlankingPunctuation($after);
+            $left = !$afterSpace && (!$afterPunctuation || $beforeSpace || $beforePunctuation);
+            $right = !$beforeSpace && (!$beforePunctuation || $afterSpace || $afterPunctuation);
+            if ($left && (!$right || $beforePunctuation)) {
+                $open[] = $i;
+            }
+            if ($right && (!$left || $afterPunctuation)) {
+                $close[] = $i;
+            }
+        }
+
+        // A pair needs an opener BEFORE a closer, so `x_ _y` has none: its closer
+        // stands first. The two bounds are what decides it.
+        $pairs = [];
+        $firstOpen = $open !== [] ? $open[0] : PHP_INT_MAX;
+        $lastClose = $close !== [] ? $close[count($close) - 1] : PHP_INT_MIN;
+        foreach ($open as $i) {
+            if ($i < $lastClose) {
+                $pairs[$i] = true;
+            }
+        }
+        foreach ($close as $i) {
+            if ($i > $firstOpen) {
+                $pairs[$i] = true;
+            }
+        }
+
+        return $pairs;
+    }
+
+    /**
+     * Whether the character at $offset is not covered by an odd run of
+     * backslashes.
+     *
+     * @param string $line
+     * @param int $offset
+     *
+     * @return bool
+     */
+    protected function isLiveAt(string $line, int $offset): bool
+    {
+        $backslashes = 0;
+        for ($i = $offset - 1; $i >= 0 && $line[$i] === '\\'; $i--) {
+            $backslashes++;
+        }
+
+        return $backslashes % 2 === 0;
+    }
+
+    /**
+     * The whole UTF-8 character ending immediately before $offset.
+     *
+     * @param string $line
+     * @param int $offset
+     *
+     * @return string
+     */
+    protected function characterBefore(string $line, int $offset): string
+    {
+        if ($offset <= 0) {
+            return '';
+        }
+        $start = $offset - 1;
+        while ($start > 0 && (ord($line[$start]) & 0xC0) === 0x80) {
+            $start--;
+        }
+
+        return substr($line, $start, $offset - $start);
+    }
+
+    /**
+     * The whole UTF-8 character beginning immediately after $offset.
+     *
+     * @param string $line
+     * @param int $offset
+     *
+     * @return string
+     */
+    protected function characterAfter(string $line, int $offset): string
+    {
+        $length = strlen($line);
+        $start = $offset + 1;
+        if ($start >= $length) {
+            return '';
+        }
+        $end = $start + 1;
+        while ($end < $length && (ord($line[$end]) & 0xC0) === 0x80) {
+            $end++;
+        }
+
+        return substr($line, $start, $end - $start);
+    }
+
+    /**
+     * @param string $character
+     *
+     * @return bool
+     */
+    protected function isFlankingWhitespace(string $character): bool
+    {
+        return preg_match('/^' . static::FLANKING_WHITESPACE . '$/u', $character) === 1;
+    }
+
     protected function renderNode(Node $node): string
     {
         if ($this->renderDepth >= self::MAX_RENDER_DEPTH) {
@@ -926,12 +1295,558 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
     protected function renderChildren(Node $node): string
     {
-        $output = '';
-        foreach ($node->getChildren() as $child) {
-            $output .= $this->renderNode($child);
+        $children = array_values($node->getChildren());
+        $parts = [];
+        foreach ($children as $child) {
+            $parts[] = $this->renderNode($child);
         }
 
-        return $output;
+        return $this->reflankRuns($children, $parts);
+    }
+
+    /**
+     * Whether a delimiter run can flank is a property of the SEAM, not of the
+     * emphasis node, so it cannot be answered where the run is built: the
+     * character that settles it belongs to the sibling on the other side. Here
+     * is the one place both neighbours are known, so a run that can neither
+     * open nor close where it stands is re-spelled as inline HTML - the same
+     * fallback every inline this renderer cannot spell with delimiters already
+     * takes (carve-php#1971).
+     *
+     * The neighbour is read off the parts as they stand, so a part already
+     * re-spelled on this pass contributes its `>` or `<`. That only ever makes
+     * a later run MORE able to flank, so the pass needs no second round.
+     *
+     * @param list<\MarkupCarve\Carve\Node\Node> $children
+     * @param list<string> $parts
+     */
+    protected function reflankRuns(array $children, array $parts): string
+    {
+        // Three passes, because each one wants to see the parts the one before
+        // it settled. A part re-spelled as inline HTML contributes a `<` or a
+        // `>` where it used to contribute a delimiter, which can only make a
+        // later run MORE able to flank and can only REMOVE a merge - so no pass
+        // has to run twice, and a later pass never undoes an earlier one.
+        foreach (array_keys($parts) as $index) {
+            $piece = $this->delimiterPiece($children, $parts, $index);
+            if ($piece !== null && $this->contentGrowsRun($piece, $children[$index])) {
+                $parts[$index] = $this->spellAsHtml($piece);
+            }
+        }
+        foreach (array_keys($parts) as $index) {
+            $piece = $this->delimiterPiece($children, $parts, $index);
+            if ($piece === null) {
+                continue;
+            }
+            $character = $piece['delimiter'][0];
+            $before = $piece['lead'] !== ''
+                ? $this->lastCharacter($piece['lead'])
+                : $this->neighbourBefore($parts, $index);
+            $after = $piece['trail'] !== ''
+                ? $this->firstCharacter($piece['trail'])
+                : $this->neighbourAfter($parts, $index);
+            // The INSIDE character is the one past everything the merged run
+            // swallowed. A child's delimiter at the edge of the core is part of
+            // the run the reader lexes, not content beside it, so reading it as
+            // the inside character calls `a***x***b` unable to flank when it
+            // flanks perfectly well.
+            if (
+                $this->flanks($this->afterRunInCore($piece['core'], $character), $before)
+                && $this->flanks($this->beforeRunInCore($piece['core'], $character), $after)
+            ) {
+                continue;
+            }
+
+            $parts[$index] = $this->spellAsHtml($piece);
+        }
+        foreach (array_keys($parts) as $index) {
+            $piece = $this->delimiterPiece($children, $parts, $index);
+            if ($piece === null || !$this->seamMergesRun($children, $parts, $index, $piece)) {
+                continue;
+            }
+            // ONE SEAM, ONE FALLBACK, AND IT IS THE RUN ON THE RIGHT that takes
+            // it (markup-carve/carve#2045). A tilde seam is decided from both
+            // sides and already reports against the right-hand strike, so only
+            // the asterisk seam, which looks right only, moves its fallback
+            // across.
+            $next = $piece['delimiter'][0] === '~' ? -1 : $this->nextRendered($parts, $index);
+            $right = $next < 0 ? null : $this->delimiterPiece($children, $parts, $next);
+            if ($right !== null && $right['delimiter'][0] === $piece['delimiter'][0]) {
+                array_splice($parts, $next, 1, [$this->spellAsHtml($right)]);
+            } else {
+                $parts[$index] = $this->spellAsHtml($piece);
+            }
+        }
+
+        return implode('', $parts);
+    }
+
+    /**
+     * The rendered part at $index taken back apart, or null when that node is
+     * not one this renderer spells with a delimiter run.
+     *
+     * @param list<\MarkupCarve\Carve\Node\Node> $children
+     * @param list<string> $parts
+     * @param int $index
+     *
+     * @return array{delimiter: string, open: string, close: string, lead: string, core: string, trail: string}|null
+     */
+    protected function delimiterPiece(array $children, array $parts, int $index): ?array
+    {
+        $child = $children[$index];
+        if (!$child instanceof Emphasis && !$child instanceof Strong && !$child instanceof Strike) {
+            return null;
+        }
+        [$delimiter, $openTag, $closeTag] = $this->delimiterRun($child);
+        $piece = $this->splitDelimitedRun($parts[$index], $delimiter);
+        if ($piece === null) {
+            return null;
+        }
+        [$lead, $core, $trail] = $piece;
+
+        return [
+            'delimiter' => $delimiter,
+            'open' => $openTag,
+            'close' => $closeTag,
+            'lead' => $lead,
+            'core' => $core,
+            'trail' => $trail,
+        ];
+    }
+
+    /**
+     * @param array{delimiter: string, open: string, close: string, lead: string, core: string, trail: string} $piece
+     */
+    protected function spellAsHtml(array $piece): string
+    {
+        return $piece['lead'] . $piece['open'] . $piece['core'] . $piece['close'] . $piece['trail'];
+    }
+
+    protected function runAtStart(string $text, string $character): int
+    {
+        $length = strlen($text);
+        $n = 0;
+        while ($n < $length && $text[$n] === $character) {
+            $n++;
+        }
+
+        return $n;
+    }
+
+    /**
+     * A backslash escape makes the character it covers a literal, and a literal
+     * breaks a delimiter run rather than lengthening it. The renderer escapes
+     * every asterisk it means literally, so counting raw characters would read
+     * the `*` of `x\*` as part of a run and get the summed length wrong by one.
+     */
+    protected function runAtEnd(string $text, string $character): int
+    {
+        $length = strlen($text);
+        $n = 0;
+        while ($n < $length && $text[$length - 1 - $n] === $character) {
+            $n++;
+        }
+        if ($n === 0) {
+            return 0;
+        }
+        $slashes = 0;
+        while ($n + $slashes < $length && $text[$length - 1 - $n - $slashes] === '\\') {
+            $slashes++;
+        }
+
+        return $slashes % 2 === 1 ? $n - 1 : $n;
+    }
+
+    /**
+     * CommonMark 6.2's rule of 3, as a permission rather than a prohibition:
+     * when a delimiter can both open and close, an opening run of $open and a
+     * closing run of $close may not match if their lengths sum to a multiple of
+     * three, unless both lengths are themselves multiples of three. A run this
+     * renderer joins at a seam has content on both sides of it, so it can always
+     * both open and close and the clause always applies.
+     */
+    protected function ruleOfThreeAllows(int $open, int $close): bool
+    {
+        if (($open + $close) % 3 !== 0) {
+            return true;
+        }
+
+        return $open % 3 === 0 && $close % 3 === 0;
+    }
+
+    /**
+     * Whether the run the renderer emitted is the run the READER lexes. Runs of
+     * the same character that TOUCH are one run to the reader, of their summed
+     * length, and the length is what decides what that run can do - so adjacency
+     * is not the question, and no flanking test can answer it (carve-php#1974).
+     *
+     * This half is what the CONTENT contributes: a child's own delimiter, or a
+     * literal the renderer did not escape. The reader re-pairs the merged run by
+     * its own rule rather than by the nesting the document had - `***x***` comes
+     * back emphasis outside strong whichever way it was written - so the parent
+     * takes the inline-HTML spelling and the child keeps its delimiters. An
+     * ESCAPED character at the edge reaches nothing, because a backslash breaks
+     * a run rather than lengthening it.
+     *
+     * @param array{delimiter: string, open: string, close: string, lead: string, core: string, trail: string} $piece
+     * @param \MarkupCarve\Carve\Node\Node $node
+     */
+    protected function contentGrowsRun(array $piece, Node $node): bool
+    {
+        $character = $piece['delimiter'][0];
+        if (
+            $this->runAtStart($piece['core'], $character) === 0
+            && $this->runAtEnd($piece['core'], $character) === 0
+        ) {
+            return false;
+        }
+
+        return !$this->edgeChildNests($piece, $node);
+    }
+
+    /**
+     * Whether every run the CONTENT adds at an edge belongs to a nested child of
+     * a different strength, which the reader re-pairs as the nesting the
+     * document has: `*italic **bold***` comes back as an emphasis holding a
+     * strong.
+     *
+     * EQUAL strengths do not nest - the runs collapse into one element of the
+     * wrong kind - and a run that is not a child's delimiter at all, a literal
+     * the renderer did not escape, reaches the reader as part of the renderer's
+     * own run. Both take the inline-HTML spelling instead.
+     *
+     * `***x***`, where the child spans the whole parent, is the case PART 11
+     * section 10k's round-trip normalization list already allowed: the emphasis
+     * comes back outside either way, and the two nestings are the same document.
+     *
+     * @param array{delimiter: string, open: string, close: string, lead: string, core: string, trail: string} $piece
+     * @param \MarkupCarve\Carve\Node\Node $node
+     */
+    protected function edgeChildNests(array $piece, Node $node): bool
+    {
+        if ($piece['delimiter'][0] !== '*') {
+            return false;
+        }
+        // The padding text nodes are not content: the renderer has already moved
+        // them outside the delimiters, so a child at an edge of the core is
+        // still the node whose delimiter stands there.
+        $kids = [];
+        foreach ($node->getChildren() as $kid) {
+            if ($kid instanceof Text && trim($kid->getContent()) === '') {
+                continue;
+            }
+            $kids[] = $kid;
+        }
+        if ($this->runAtStart($piece['core'], '*') > 0 && !$this->nestsInside($piece, $kids[0] ?? null)) {
+            return false;
+        }
+
+        return $this->runAtEnd($piece['core'], '*') === 0
+            || $this->nestsInside($piece, $kids !== [] ? $kids[count($kids) - 1] : null);
+    }
+
+    /**
+     * @param array{delimiter: string, open: string, close: string, lead: string, core: string, trail: string} $piece
+     * @param \MarkupCarve\Carve\Node\Node|null $kid
+     */
+    protected function nestsInside(array $piece, ?Node $kid): bool
+    {
+        if (!$kid instanceof Emphasis && !$kid instanceof Strong) {
+            return false;
+        }
+
+        return strlen($this->delimiterRun($kid)[0]) !== strlen($piece['delimiter']);
+    }
+
+    /**
+     * And this half is what the SIBLING across the seam contributes.
+     *
+     * For an asterisk the only thing that can reach the run from outside is
+     * another run's delimiter, because a literal asterisk is escaped. Two
+     * delimiters that touch are one run of their summed length, and three
+     * questions decide whether the reader still resolves it the way the renderer
+     * meant: the merged run has to be able to close for the left node and open
+     * for the right one, which is CommonMark 6.2 read against the neighbours the
+     * MERGED run has rather than the ones either half was built with; and the
+     * rule of 3 has to allow both matches. `*x*` against `*y*` sums to two and
+     * the rule of 3 refuses it; `**x**` against `*y*` sums to three and it is
+     * allowed; `*x~*` against `**y**` also sums to three and still fails,
+     * because a run whose inner character is `~` needs an outer character that
+     * is not alphanumeric.
+     *
+     * A tilde run is not governed by the rule of 3 at all, and the readers do
+     * not agree on it either: markdown-it pairs `~~` and splits a run of four,
+     * while pulldown-cmark matches the run and does not. So no merged length
+     * survives - any LIVE tilde reaching the run re-spells the strike as
+     * inline HTML.
+     *
+     * @param list<\MarkupCarve\Carve\Node\Node> $children
+     * @param list<string> $parts
+     * @param int $index
+     * @param array{delimiter: string, open: string, close: string, lead: string, core: string, trail: string} $piece
+     */
+    protected function seamMergesRun(array $children, array $parts, int $index, array $piece): bool
+    {
+        $character = $piece['delimiter'][0];
+        if ($character === '~') {
+            return $this->tildeSeamMerges($children, $parts, $index, $piece, -1)
+                || $this->tildeSeamMerges($children, $parts, $index, $piece, 1);
+        }
+        if ($piece['trail'] !== '') {
+            return false;
+        }
+        $next = $this->nextRendered($parts, $index);
+        if ($next < 0 || $this->firstCharacter($parts[$next]) !== $character) {
+            return false;
+        }
+        $other = $this->delimiterPiece($children, $parts, $next);
+        if ($other === null || $other['delimiter'][0] !== $character || $other['lead'] !== '') {
+            return true;
+        }
+        $inner = $this->beforeRunInCore($piece['core'], $character);
+        $outer = $this->afterRunInCore($other['core'], $character);
+        if ($inner === '' || $outer === '' || !$this->mergedRunFlanks($inner, $outer)) {
+            return true;
+        }
+        $closing = $this->runAtEnd($piece['core'], $character) + strlen($piece['delimiter']);
+        $opening = strlen($other['delimiter']) + $this->runAtStart($other['core'], $character);
+        $merged = $closing + $opening;
+
+        return !($this->ruleOfThreeAllows($closing, $merged) && $this->ruleOfThreeAllows($merged, $opening));
+    }
+
+    /**
+     * @param list<\MarkupCarve\Carve\Node\Node> $children
+     * @param list<string> $parts
+     * @param int $index
+     * @param array{delimiter: string, open: string, close: string, lead: string, core: string, trail: string} $piece
+     * @param int $direction
+     */
+    protected function tildeSeamMerges(array $children, array $parts, int $index, array $piece, int $direction): bool
+    {
+        if (($direction < 0 ? $piece['lead'] : $piece['trail']) !== '') {
+            return false;
+        }
+        $other = $direction < 0 ? $this->previousRendered($parts, $index) : $this->nextRendered($parts, $index);
+        if ($other < 0) {
+            return false;
+        }
+        // A backslash in front of the neighbour's last tilde makes it a literal,
+        // which breaks the run rather than lengthening it; a tilde the neighbour
+        // PRESENTS first is never escaped, because the backslash stands there.
+        if ($direction < 0) {
+            return $this->runAtEnd($parts[$other], '~') > 0;
+        }
+        if ($this->firstCharacter($parts[$other]) !== '~') {
+            return false;
+        }
+        // One seam needs one fallback, and the strike on the right takes it: it
+        // reaches the same seam from its own side, so leaving it there keeps the
+        // left node in delimiters.
+        $piece2 = $this->delimiterPiece($children, $parts, $other);
+
+        return !($piece2 !== null && $piece2['delimiter'] === '~~' && $piece2['lead'] === '');
+    }
+
+    /**
+     * The character on the far side of everything the merged run swallowed. The
+     * delimiter's own neighbour is no use here: for `***x***` against `*y*` it
+     * is another asterisk, which is INSIDE the merged run, and reading it as the
+     * outer neighbour would call a run unable to flank that flanks perfectly
+     * well.
+     */
+    protected function beforeRunInCore(string $core, string $character): string
+    {
+        return $this->lastCharacter(substr($core, 0, strlen($core) - $this->runAtEnd($core, $character)));
+    }
+
+    protected function afterRunInCore(string $core, string $character): string
+    {
+        return $this->firstCharacter(substr($core, $this->runAtStart($core, $character)));
+    }
+
+    /**
+     * CommonMark 6.2 read against the neighbours the MERGED run has. Each half
+     * was built against a neighbour that is no longer there: the character
+     * outside the merged run is the content of the sibling across the seam. The
+     * run has to be able to close for the node on its left and open for the node
+     * on its right, which is the same test in both directions.
+     */
+    protected function mergedRunFlanks(string $inner, string $outer): bool
+    {
+        return $this->flanks($inner, $outer) && $this->flanks($outer, $inner);
+    }
+
+    /**
+     * @param list<string> $parts
+     * @param int $index
+     */
+    protected function nextRendered(array $parts, int $index): int
+    {
+        for ($i = $index + 1, $count = count($parts); $i < $count; $i++) {
+            if ($parts[$i] !== '') {
+                return $i;
+            }
+        }
+
+        return -1;
+    }
+
+    /**
+     * @param list<string> $parts
+     * @param int $index
+     */
+    protected function previousRendered(array $parts, int $index): int
+    {
+        for ($i = $index - 1; $i >= 0; $i--) {
+            if ($parts[$i] !== '') {
+                return $i;
+            }
+        }
+
+        return -1;
+    }
+
+    /**
+     * The delimiter and the inline-HTML fallback for the three inlines this
+     * renderer spells with a run. The three render arms read the same table, so
+     * the seam pass can always recognise its own output.
+     *
+     * @return array{string, string, string}
+     */
+    protected function delimiterRun(Emphasis|Strong|Strike $node): array
+    {
+        return match (true) {
+            $node instanceof Emphasis => ['*', '<em>', '</em>'],
+            $node instanceof Strong => ['**', '<strong>', '</strong>'],
+            default => ['~~', '<del>', '</del>'],
+        };
+    }
+
+    /**
+     * Take a rendered part back apart into the pieces padOutside() built it
+     * from, or null when it is not a delimiter run at all - an empty render, the
+     * inline-HTML form padOutside() falls back to for whitespace-only content,
+     * or a run whose content ends in the backslash of a hard break, which
+     * padOutside() moved out with the newline it belongs to.
+     *
+     * @return array{string, string, string}|null
+     */
+    protected function splitDelimitedRun(string $part, string $delimiter): ?array
+    {
+        $lead = $this->flankingRunAtStart($part);
+        $rest = substr($part, strlen($lead));
+        $trail = $this->flankingRunAtEnd($rest);
+        $body = substr($rest, 0, strlen($rest) - strlen($trail));
+        $width = strlen($delimiter);
+        if (strlen($body) <= $width * 2) {
+            return null;
+        }
+        if (!str_starts_with($body, $delimiter) || !str_ends_with($body, $delimiter)) {
+            return null;
+        }
+
+        return [$lead, substr($body, $width, -$width), $trail];
+    }
+
+    /**
+     * One side of CommonMark 6.2, and it really is ONE side: left-flanking and
+     * right-flanking are the same test read in opposite directions. A run is
+     * left-flanking when the character INSIDE it is not whitespace and, if that
+     * character is punctuation, the character OUTSIDE is whitespace or
+     * punctuation; right-flanking swaps which end is inside. padOutside() has
+     * already moved every space out of the run, so the inside character is never
+     * whitespace and only the punctuation clause is left to decide.
+     *
+     * No neighbour at all counts as whitespace: the enclosing text either starts
+     * or ends the line, or it is a delimiter, a bracket or a tag belonging to
+     * whatever encloses the run - punctuation in every case this renderer can
+     * produce.
+     */
+    protected function flanks(string $inside, string $outside): bool
+    {
+        if (!$this->isFlankingPunctuation($this->flankCharacter($inside))) {
+            return true;
+        }
+
+        $outer = $this->flankCharacter($outside);
+        if ($outer === '') {
+            return true;
+        }
+
+        return preg_match('/^' . static::FLANKING_WHITESPACE . '$/u', $outer) === 1
+            || $this->isFlankingPunctuation($outer);
+    }
+
+    /**
+     * CommonMark 0.31 punctuation: ASCII punctuation plus the Unicode P* and S*
+     * categories. The S* half is the reason to spell it out - 0.30 left the
+     * symbol categories out, so a reader on either version agrees about `!` and
+     * disagrees about `(c)`, and taking the WIDER class is the answer that is
+     * right under both: it can only move a construct to inline HTML, which every
+     * reader reads the same way.
+     */
+    protected function isFlankingPunctuation(string $character): bool
+    {
+        return $character !== '' && preg_match('/^[\p{P}\p{S}]$/u', $character) === 1;
+    }
+
+    /**
+     * A sentinel stands for `_`, `#` or `[`, all three of them punctuation, and
+     * it is a private-use code point that no punctuation property matches. The
+     * flanking test therefore has to ask about the character the reader will
+     * see, not the carrier standing in for it until the escapes resolve.
+     */
+    protected function flankCharacter(string $character): string
+    {
+        foreach ([$this->narrowedSentinels, $this->authoredSentinels, $this->authoredKeptSentinels] as $map) {
+            $found = array_search($character, $map, true);
+            if ($found !== false) {
+                return (string)$found;
+            }
+        }
+
+        return $character;
+    }
+
+    /**
+     * @param list<string> $parts
+     * @param int $index
+     */
+    protected function neighbourBefore(array $parts, int $index): string
+    {
+        for ($i = $index - 1; $i >= 0; $i--) {
+            if ($parts[$i] !== '') {
+                return $this->lastCharacter($parts[$i]);
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * @param list<string> $parts
+     * @param int $index
+     */
+    protected function neighbourAfter(array $parts, int $index): string
+    {
+        for ($i = $index + 1, $count = count($parts); $i < $count; $i++) {
+            if ($parts[$i] !== '') {
+                return $this->firstCharacter($parts[$i]);
+            }
+        }
+
+        return '';
+    }
+
+    protected function firstCharacter(string $text): string
+    {
+        return preg_match('/^./us', $text, $matches) === 1 ? $matches[0] : '';
+    }
+
+    protected function lastCharacter(string $text): string
+    {
+        return preg_match('/.$/usD', $text, $matches) === 1 ? $matches[0] : '';
     }
 
     protected function renderParagraph(Paragraph $node): string
@@ -1038,7 +1953,43 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         // the `[label](#id)` link pointing at it resolves to a real anchor.
         $suffix = isset($this->referencedHeadingIds[$id]) ? ' {#' . $id . '}' : '';
 
-        return $prefix . $text . $suffix . "\n\n";
+        return $prefix . ($suffix === '' ? $this->keepTrailingHashRun($text) : $text) . $suffix . "\n\n";
+    }
+
+    /**
+     * Keep the escape on a heading line's trailing run of hashes (PART 11 §8a
+     * M1f). Every CommonMark reader takes such a run as the ATX closing
+     * sequence and drops it, so `# a ##` reaches the reader as `a`. The escape
+     * goes on the run's FIRST hash: the rest no longer follow a space.
+     *
+     * Only a run a space or tab opens is a closing sequence, and only at the
+     * line's end - so a heading carrying a `{#id}` suffix has none, and neither
+     * has `# a##`.
+     */
+    protected function keepTrailingHashRun(string $text): string
+    {
+        $undecided = $this->authoredSentinels['#'];
+        $width = strlen($undecided);
+
+        $end = strlen($text);
+        $at = $end;
+        while ($at >= $width && substr($text, $at - $width, $width) === $undecided) {
+            $at -= $width;
+        }
+
+        if ($at === $end) {
+            return $text;
+        }
+
+        // The `# ` the writer puts in front is the space a whole-text run opens
+        // against. Bytes throughout: no UTF-8 continuation byte is a space or a
+        // tab, so the byte before the run answers it.
+        $opener = $at === 0 ? ' ' : $text[$at - 1];
+        if ($opener !== ' ' && $opener !== "\t") {
+            return $text;
+        }
+
+        return substr($text, 0, $at) . $this->authoredKeptSentinels['#'] . substr($text, $at + $width);
     }
 
     protected function renderCodeBlock(CodeBlock $node): string
@@ -1106,7 +2057,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
             if ($child instanceof ListItem) {
                 if ($node->getListType() === ListBlock::TYPE_ORDERED) {
                     // Normalize to standard Markdown: numeric with . or )
-                    // Roman/alpha styles and (n) format are Djot-specific
+                    // Roman/alpha styles and (n) format are Carve-specific
                     $marker = $node->getMarker();
                     if ($marker === '()' || $marker === null) {
                         $marker = '.';
@@ -1173,7 +2124,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
     protected function renderDefinitionTerm(DefinitionTerm $node): string
     {
-        return '**' . $this->renderChildren($node) . "**\n";
+        return $this->padOutsideOnItsOwnLine($this->renderChildren($node), '**', '<strong>', '</strong>') . "\n";
     }
 
     protected function renderDefinitionDescription(DefinitionDescription $node): string
@@ -1192,7 +2143,12 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         $prefix = '';
         $title = $node->getHeader();
         if (is_string($title)) {
-            $prefix .= '**' . $this->renderTitleInlineNodes($node->getHeaderNodes()) . "**\n\n";
+            $prefix .= $this->padOutsideOnItsOwnLine(
+                $this->renderTitleInlineNodes($node->getHeaderNodes()),
+                '**',
+                '<strong>',
+                '</strong>',
+            ) . "\n\n";
         }
         // PROPOSAL (graceful degradation): a grouping `[label]` (grammar PART 9
         // §12) is normally consumed by a group extension (e.g. tabs). When no
@@ -1201,7 +2157,12 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         // label. Diverges from the current spec corpus pending adoption.
         $label = $node->getLabel();
         if ($label !== null && $label !== '') {
-            $prefix .= '**' . $this->escapeText($this->stripControls($label)) . "**\n\n";
+            $prefix .= $this->padOutsideOnItsOwnLine(
+                $this->escapeText($this->stripControls($label)),
+                '**',
+                '<strong>',
+                '</strong>',
+            ) . "\n\n";
         }
 
         if ($this->attributeFallback === AttributeFallback::Html) {
@@ -1226,21 +2187,43 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      */
     protected function renderTitleInlineNodes(array $nodes): string
     {
-        $output = '';
-        foreach ($nodes as $node) {
-            $output .= $this->renderTitleInlineNode($node);
+        $flat = $this->unwrapTitleStrong($nodes);
+        $parts = [];
+        foreach ($flat as $node) {
+            $parts[] = $this->renderNode($node);
         }
 
-        return $output;
+        return $this->reflankRuns($flat, $parts);
     }
 
-    protected function renderTitleInlineNode(Node $node): string
+    /**
+     * The title's own siblings, with the strong wrappers taken off.
+     *
+     * Unwrapping the NODES rather than concatenating their rendered strings is
+     * what lets the title share the seam pass in reflankRuns(): the pass needs a
+     * node and its rendered part side by side, and a strong rendered through
+     * renderTitleInlineNodes() is not a delimiter run at all.
+     *
+     * @param array<\MarkupCarve\Carve\Node\Node> $nodes
+     *
+     * @return list<\MarkupCarve\Carve\Node\Node>
+     */
+    protected function unwrapTitleStrong(array $nodes): array
     {
-        if ($node instanceof Strong) {
-            return $this->renderTitleInlineNodes($node->getChildren());
+        $flat = [];
+        foreach ($nodes as $node) {
+            if ($node instanceof Strong) {
+                foreach ($this->unwrapTitleStrong(array_values($node->getChildren())) as $inner) {
+                    $flat[] = $inner;
+                }
+
+                continue;
+            }
+
+            $flat[] = $node;
         }
 
-        return $this->renderNode($node);
+        return $flat;
     }
 
     protected function renderTable(Table $node): string
@@ -1366,12 +2349,122 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
     protected function renderEmphasis(Emphasis $node): string
     {
-        return '*' . $this->renderChildren($node) . '*';
+        [$delimiter, $openTag, $closeTag] = $this->delimiterRun($node);
+
+        return $this->padOutside($this->renderChildren($node), $delimiter, $openTag, $closeTag);
     }
 
     protected function renderStrong(Strong $node): string
     {
-        return '**' . $this->renderChildren($node) . '**';
+        [$delimiter, $openTag, $closeTag] = $this->delimiterRun($node);
+
+        return $this->padOutside($this->renderChildren($node), $delimiter, $openTag, $closeTag);
+    }
+
+    /**
+     * The whitespace a CommonMark READER counts when it decides flanking:
+     * general category Zs plus tab, line feed, form feed and carriage return
+     * (CommonMark 2.1), plus this renderer's own nbsp sentinel.
+     *
+     * NOT `StringUtil::TRIMMABLE_WHITESPACE`, which is the four ASCII bytes
+     * `trim()` can take as a charlist. That class misses every Zs above the
+     * ASCII range - a NO-BREAK SPACE most of all - so a run padded with one
+     * was written adjacent to its delimiters and read back as literal text.
+     *
+     * U+E000 is in the class because it IS a no-break space at this point: it
+     * is what an authored `\ ` carries until resolveEscapes swaps it for
+     * U+00A0 at the very end of render(), long after this test has run.
+     *
+     * The class is the Unicode White_Space property rather than CommonMark
+     * 2.1's narrower one, because the READER decides whether a run flanks:
+     * pulldown-cmark counts U+000B, U+2028 and U+2029 as whitespace, so a run
+     * left beside one never opens (markup-carve/carve#2023).
+     *
+     * @var string
+     */
+    protected const FLANKING_WHITESPACE =
+        '(?:[ \t\n\x{000B}\f\r]|\x{0085}|\x{00A0}|\x{1680}|[\x{2000}-\x{200A}]|\x{2028}|\x{2029}|\x{202F}|\x{205F}|\x{3000}|\x{E000})';
+
+    /**
+     * A delimiter run only opens emphasis while it is left-flanking, which a
+     * run followed by whitespace never is (CommonMark 6.2), so `** x**` reads
+     * back as literal text. The padding is content, so it moves outside the
+     * delimiters rather than being trimmed away. Content that is only padding
+     * has no delimiter form at all and falls back to inline HTML, the way this
+     * renderer already spells underline, sub, super and highlight.
+     */
+    protected function padOutside(string $inner, string $delimiter, string $openTag, string $closeTag): string
+    {
+        $lead = $this->flankingRunAtStart($inner);
+        $rest = substr($inner, strlen($lead));
+        $trail = $this->flankingRunAtEnd($rest);
+        $core = substr($rest, 0, strlen($rest) - strlen($trail));
+
+        // A hard break is a BACKSLASH then a newline. Moving the newline alone
+        // would leave the backslash against the closing delimiter, escaping it
+        // (`**a\**` reads back as a literal asterisk and a stray `<em>`), so
+        // the backslash travels with the newline it belongs to.
+        if ($trail !== '' && $trail[0] === "\n" && $this->endsInAnEscapingBackslash($core)) {
+            $trail = '\\' . $trail;
+            $core = substr($core, 0, -1);
+        }
+
+        if ($core === '') {
+            return $inner === '' ? '' : $openTag . $inner . $closeTag;
+        }
+
+        return $lead . $delimiter . $core . $delimiter . $trail;
+    }
+
+    /**
+     * The same repair for the wrapper lines that spell a delimiter run
+     * themselves. Those sit on a line of their own, where outer ASCII padding
+     * is not content - and a line that ends in a space either means nothing or
+     * means a hard break nobody asked for.
+     */
+    protected function padOutsideOnItsOwnLine(string $inner, string $delimiter, string $openTag, string $closeTag): string
+    {
+        return trim($this->padOutside($inner, $delimiter, $openTag, $closeTag), StringUtil::TRIMMABLE_WHITESPACE);
+    }
+
+    protected function flankingRunAtStart(string $text): string
+    {
+        $matched = preg_match('/^' . static::FLANKING_WHITESPACE . '+/u', $text, $matches);
+        if ($matched === 1) {
+            return $matches[0];
+        }
+        if ($matched === false) {
+            // Malformed UTF-8 defeats a `/u` pattern outright. The ASCII half
+            // of the class still holds, and losing the padding repair is a far
+            // smaller failure than losing the run.
+            return substr($text, 0, strlen($text) - strlen(ltrim($text, StringUtil::TRIMMABLE_WHITESPACE)));
+        }
+
+        return '';
+    }
+
+    protected function flankingRunAtEnd(string $text): string
+    {
+        $matched = preg_match('/' . static::FLANKING_WHITESPACE . '+$/u', $text, $matches);
+        if ($matched === 1) {
+            return $matches[0];
+        }
+        if ($matched === false) {
+            return substr($text, strlen(rtrim($text, StringUtil::TRIMMABLE_WHITESPACE)));
+        }
+
+        return '';
+    }
+
+    /**
+     * True when the final backslash is an ESCAPE rather than an escaped
+     * backslash - i.e. the trailing run of backslashes has odd length.
+     */
+    protected function endsInAnEscapingBackslash(string $text): bool
+    {
+        $run = strlen($text) - strlen(rtrim($text, '\\'));
+
+        return $run % 2 === 1;
     }
 
     protected function renderCode(Code $node): string
@@ -1523,8 +2616,8 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
     protected function renderSubstitution(Substitution $node): string
     {
-        return '<del>' . $this->escapeHtml($this->stripControls($node->getOldText())) . '</del>'
-            . '<ins>' . $this->escapeHtml($this->stripControls($node->getNewText())) . '</ins>';
+        return '<del>' . $this->renderChildren($node->getOld()) . '</del>'
+            . '<ins>' . $this->renderChildren($node->getNew()) . '</ins>';
     }
 
     protected function renderUnderline(Underline $node): string
@@ -1535,7 +2628,9 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
     protected function renderStrike(Strike $node): string
     {
-        return '~~' . $this->renderChildren($node) . '~~';
+        [$delimiter, $openTag, $closeTag] = $this->delimiterRun($node);
+
+        return $this->padOutside($this->renderChildren($node), $delimiter, $openTag, $closeTag);
     }
 
     /**
@@ -1674,7 +2769,12 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
                 }
                 $output .= rtrim($host, StringUtil::TRIMMABLE_WHITESPACE) . "\n\n";
                 if ($panelCaption !== null) {
-                    $output .= '*' . trim($this->renderChildren($panelCaption), StringUtil::TRIMMABLE_WHITESPACE) . "*\n\n";
+                    $output .= $this->padOutsideOnItsOwnLine(
+                        $this->renderChildren($panelCaption),
+                        '*',
+                        '<em>',
+                        '</em>',
+                    ) . "\n\n";
                 }
             } else {
                 // A table panel keeps its caption inside its own degradation,
@@ -1685,7 +2785,12 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
         $caption = $node->getCaption();
         if ($caption !== null) {
-            $output .= '**' . trim($this->renderChildren($caption), StringUtil::TRIMMABLE_WHITESPACE) . "**\n\n";
+            $output .= $this->padOutsideOnItsOwnLine(
+                $this->renderChildren($caption),
+                '**',
+                '<strong>',
+                '</strong>',
+            ) . "\n\n";
         }
 
         return $output;
@@ -1777,12 +2882,25 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         // brackets handled after it.
         //
         // `_`, `#` and `[` are emitted as SENTINELS rather than as backslashes:
-        // PART 11 §8a M1b decides those three on the EMITTED LINE, which only
+        // PART 11 §8a decides those three on the EMITTED LINE, which only
         // resolveNarrowedEscapes() can see. `*` keeps M1 unconditionally (M1a),
         // and every other metacharacter keeps M1 as written (M1c).
+        //
+        // THE HASH TAKES M1f's CARRIER, not M1b's. Its test is positional
+        // rather than adjacency, and a container settles it at the prefix site.
+        //
+        // `~` IS ONE OF THEM. GFM's strikethrough extension pairs a run of ONE
+        // OR TWO tildes, so a literal tilde in text is a Markdown
+        // metacharacter, and §8a narrows only `_`, `#`, `[` and `<` - M1d
+        // leaves every other one on M1. Unescaped, two literal tildes anywhere
+        // in one paragraph pair across whatever markup stands between them and
+        // the tags interleave (carve-php#1976); a single one pairs the same way
+        // for a reader that takes the one-tilde form, which pulldown-cmark does.
         $escaped = preg_replace_callback(
-            '/([\\\\`*_\[\]#])/',
-            fn (array $m): string => $this->narrowedSentinels[$m[1]] ?? '\\' . $m[1],
+            '/([\\\\`*_~\[\]#])/',
+            fn (array $m): string => $m[1] === '#'
+                ? $this->positionalHash('#')
+                : ($this->narrowedSentinels[$m[1]] ?? '\\' . $m[1]),
             $text,
         ) ?? $text;
 

@@ -33,8 +33,13 @@ use MarkupCarve\Carve\Renderer\PlainTextRenderer;
 use MarkupCarve\Carve\Renderer\RenderMode;
 use MarkupCarve\Carve\Renderer\SoftBreakMode;
 use MarkupCarve\Carve\SafeMode;
+use MarkupCarve\Carve\Transform\FilesystemIncludeResolver;
+use MarkupCarve\Carve\Transform\IncludeExpander;
 use MarkupCarve\MediaEmbed\MediaEmbedExtension;
+use Throwable;
 use WpCarve\Extension\TorchlightExtension;
+use WpCarve\Includes\IncludeReport;
+use WpCarve\Includes\RecordingResolver;
 
 /**
  * WordPress-facing wrapper around the carve-php CarveConverter.
@@ -45,6 +50,11 @@ use WpCarve\Extension\TorchlightExtension;
  */
 class Converter
 {
+    /**
+     * @var int
+     */
+    private const INCLUDE_BYTE_BUDGET = 4194304;
+
     /**
      * @var array<string, \MarkupCarve\Carve\CarveConverter>
      */
@@ -78,6 +88,9 @@ class Converter
      * @param bool|null $safe
      * @param array<int, mixed>|null $bibliography
      * @param string $citationMode
+     * @param \WpCarve\Includes\IncludeReport|null $includes Expands include directives
+     *   against the configured root and records the outcome. Pass one only once
+     *   IncludePolicy has allowed it.
      */
     public function toHtml(
         string $carve,
@@ -86,6 +99,7 @@ class Converter
         ?bool $safe = null,
         ?array $bibliography = null,
         string $citationMode = 'numbered',
+        ?IncludeReport $includes = null,
     ): string {
         if (trim($carve) === '') {
             return '';
@@ -104,7 +118,10 @@ class Converter
         // back into per-post source (freezing a global setting into the post). So
         // the editor context renders the source alone.
         $abbrevDefs = $context === 'editor' ? '' : $this->abbreviationDefs();
-        $html = $this->converterFor($context, $profileOverride, $safe, $bibliography, $citationMode)->convert($abbrevDefs . $carve);
+        $converter = $this->converterFor($context, $profileOverride, $safe, $bibliography, $citationMode);
+        $html = $includes !== null && $context !== 'editor' && $context !== 'comment'
+            ? $this->convertWithIncludes($converter, $abbrevDefs . $carve, $includes)
+            : $converter->convert($abbrevDefs . $carve);
 
         // JSON diagram configs (chart, vega-lite) ship in a script tag the
         // engine emits - but wp_kses strips every script tag, and wptexturize
@@ -131,6 +148,11 @@ class Converter
             $html,
         );
 
+        // A {.diff} language fence keeps its language while its leading +/-/space
+        // become diff markers. The engine leaves them as text; present them here,
+        // before sanitizing (the added spans are allowlisted).
+        $html = self::presentLanguageDiff($html);
+
         // Rendering is always sanitized: the engine escapes raw HTML and strips
         // event handlers, and the generated markup additionally passes through
         // wp_kses so only allowlisted tags/attributes ever reach output. There is
@@ -145,6 +167,68 @@ class Converter
          * @param string $context 'post', 'comment', or 'editor'.
          */
         return (string)apply_filters('wpcarve_rendered_html', $html, $carve, $context);
+    }
+
+    private function convertWithIncludes(CarveConverter $converter, string $source, IncludeReport $report): string
+    {
+        if (!str_contains($source, '{{')) {
+            return $converter->convert($source);
+        }
+
+        try {
+            $resolver = new RecordingResolver(new FilesystemIncludeResolver($report->root()));
+        } catch (Throwable) {
+            $report->refuseRoot();
+
+            return $converter->convert($source);
+        }
+
+        $expander = new IncludeExpander(
+            resolver: $resolver,
+            byteBudget: self::INCLUDE_BYTE_BUDGET,
+            source: $source,
+            extensions: $converter->getExtensions(),
+        );
+        $html = $converter->render($converter->transform($converter->parse($source), $expander));
+        $report->record($expander->getDependencies(), $resolver->lookups(), $expander->getWarnings(), $expander->getSuppressedWarnings());
+
+        return $html;
+    }
+
+    /**
+     * Present a `{.diff}` language fence: `<pre class="diff"><code class="language-x">`
+     * with the leading `+`/`-`/space left as text. Each line is wrapped as
+     * `<span class="line diff add|remove">` with a `<span class="diff-marker">`,
+     * matching the carve-grammars class contract. A block whose code was already
+     * highlighted into spans (Torchlight) is left untouched.
+     */
+    private static function presentLanguageDiff(string $html): string
+    {
+        return (string)preg_replace_callback(
+            '/<pre class="([^"]*)"><code class="(language-[^"]*)">(.*?)<\/code><\/pre>/s',
+            static function (array $m): string {
+                // Present only a fence carrying the exact `diff` class token (not
+                // `diff-example` etc.) whose code is not already highlighted into
+                // spans (Torchlight, which is left as-is - see the method docblock).
+                if (!in_array('diff', explode(' ', $m[1]), true) || str_contains($m[3], '<span')) {
+                    return $m[0];
+                }
+                // Drop only the renderer's single structural terminal newline, so
+                // intentional trailing blank lines survive like an ordinary fence.
+                $code = substr($m[3], -1) === "\n" ? substr($m[3], 0, -1) : $m[3];
+                $out = '';
+                foreach (explode("\n", $code) as $line) {
+                    $marker = $line !== '' && in_array($line[0], ['+', '-', ' '], true) ? $line[0] : '';
+                    $body = $marker !== '' ? substr($line, 1) : $line;
+                    $lineClass = $marker === '+' ? 'line diff add' : ($marker === '-' ? 'line diff remove' : 'line');
+                    $markerSpan = $marker !== '' ? '<span class="diff-marker">' . esc_html($marker) . '</span>' : '';
+                    $out .= '<span class="' . $lineClass . '">' . $markerSpan . $body . '</span>' . "\n";
+                }
+
+                return '<pre class="' . $m[1] . ' has-diff"><code class="' . $m[2] . '">' . rtrim($out, "\n") . '</code></pre>';
+            },
+            $html,
+        ) ?? $html;
     }
 
     /**

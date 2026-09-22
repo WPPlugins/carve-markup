@@ -1,5 +1,7 @@
 import { Extension } from '@tiptap/core';
+import { Plugin } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
+import Code from '@tiptap/extension-code';
 import CodeBlock from '@tiptap/extension-code-block';
 import Highlight from '@tiptap/extension-highlight';
 import Subscript from '@tiptap/extension-subscript';
@@ -17,7 +19,7 @@ import BulletList from '@tiptap/extension-bullet-list';
 import OrderedList from '@tiptap/extension-ordered-list';
 import ListItem from '@tiptap/extension-list-item';
 import HardBreak from '@tiptap/extension-hard-break';
-import { attributeOrderSlot, attributeSlots } from './extensions/carve-attribute-slots.js';
+import { attributeSlots } from './extensions/carve-attribute-slots.js';
 import { CarveHeading } from './extensions/carve-heading.js';
 
 import { CarveInsert } from './extensions/carve-insert.js';
@@ -59,7 +61,7 @@ import { CarveLineBlock } from './extensions/carve-line-block.js';
 // exports Table (plus TableRow/TableCell/TableHeader/TableKit) by name. Tiptap 2
 // only had the default. This reads whichever the installed major provides; the
 // row/cell/header packages kept their defaults in both, so they import plainly.
-const Table = TableModule.default ?? TableModule.Table;
+const Table = TableModule.Table ?? Reflect.get(TableModule, 'default');
 import { CarveKeymap } from './extensions/carve-keymap.js';
 import { CarveMention, CarveTag } from './extensions/carve-mention.js';
 
@@ -67,6 +69,7 @@ import { CarveMention, CarveTag } from './extensions/carve-mention.js';
 // shown even if it is not in this list.
 const CODE_LANGS = [
     { value: '', label: 'Plain text' },
+    { value: 'carve', label: 'Carve' },
     { value: 'php', label: 'PHP' },
     { value: 'javascript', label: 'JavaScript' },
     { value: 'typescript', label: 'TypeScript' },
@@ -147,11 +150,67 @@ function authoredClasses(element) {
     return kept.length ? kept.join(' ') : null;
 }
 
+const LEGACY_INLINE_CONTENT_NODES = new Set([
+    'carveCommentInline',
+    'carveLiteral',
+    'carveRawInline',
+]);
+
+// These nodes used to store their editable payload in attrs.content. Keep old
+// persisted ProseMirror JSON usable by promoting that attribute to child text
+// as soon as it enters an editor. Applying replacements from right to left
+// keeps every collected position valid as leaf nodes grow children.
+function legacyInlineContentTransaction(state) {
+    const replacements = [];
+    state.doc.descendants((node, pos) => {
+        const legacyContent = node.attrs?.content;
+        if (LEGACY_INLINE_CONTENT_NODES.has(node.type.name)
+            && node.childCount === 0
+            && typeof legacyContent === 'string'
+            && legacyContent.length > 0) {
+            replacements.push({ node, pos, legacyContent });
+        }
+    });
+    if (replacements.length === 0) return null;
+
+    const transaction = state.tr;
+    for (const { node, pos, legacyContent } of replacements.reverse()) {
+        transaction.replaceWith(
+            pos,
+            pos + node.nodeSize,
+            node.type.create(
+                { ...node.attrs, content: null },
+                state.schema.text(legacyContent),
+                node.marks,
+            ),
+        );
+    }
+    transaction.setMeta('addToHistory', false);
+    transaction.setMeta('carveLegacyInlineContentMigration', true);
+    return transaction;
+}
+
 export const CarveKit = Extension.create({
     name: 'carveKit',
 
     addExtensions() {
         const extensions = [];
+
+        extensions.push(Extension.create({
+            name: 'carveLegacyInlineContentMigration',
+            onCreate() {
+                const transaction = legacyInlineContentTransaction(this.editor.state);
+                if (transaction) this.editor.view.dispatch(transaction);
+            },
+            addProseMirrorPlugins() {
+                return [new Plugin({
+                    appendTransaction(transactions, _oldState, newState) {
+                        if (transactions.some(transaction => transaction.getMeta('carveLegacyInlineContentMigration'))) return null;
+                        return legacyInlineContentTransaction(newState);
+                    },
+                })];
+            },
+        }));
 
         // Attributes on ordinary block nodes are part of the Carve document,
         // but the stock Tiptap schema does not declare them. ProseMirror drops
@@ -161,13 +220,23 @@ export const CarveKit = Extension.create({
             name: 'carveBlockAttributes',
             addGlobalAttributes() {
                 return [{
-                    types: ['paragraph', 'blockquote', 'bulletList', 'orderedList', 'taskList', 'horizontalRule'],
-                    attributes: {
-                        id: { default: null },
-                        class: { default: null },
-                        carveKeyValues: { default: null },
-                        ...attributeOrderSlot(),
-                    },
+                    types: ['paragraph', 'blockquote', 'horizontalRule'],
+                    // `style` is reserved although no block here renders one:
+                    // carve-php and carve-js write an authored `{align=right}`
+                    // out as `style="text-align: right;"`, and reading that
+                    // back as a key/value respells the author's run.
+                    attributes: attributeSlots(['style']),
+                }, {
+                    types: ['bulletList'],
+                    attributes: attributeSlots(['carveTight']),
+                }, {
+                    types: ['orderedList'],
+                    attributes: attributeSlots([
+                        'carveTight', 'carveOlType', 'carveDelim', 'carveBareMarker', 'type', 'start',
+                    ]),
+                }, {
+                    types: ['taskList'],
+                    attributes: attributeSlots(['carveTight', 'data-type']),
                 }, {
                     // `` `code`{.cls} `` is an attribute run on INLINE CODE. The
                     // stock Code mark declares no attributes at all, so the run
@@ -214,7 +283,14 @@ export const CarveKit = Extension.create({
                 underline: false,
                 link: false,
                 ...this.options.starterKit,
+                code: false,
             }));
+            // Carve lets any inline mark wrap a code span. The stock mark
+            // excludes all others, so `*`x`*` lost its strong on the way back
+            // in from HTML (#529).
+            if (this.options.starterKit?.code !== false) {
+                extensions.push(Code.extend({ excludes: '' }).configure(this.options.starterKit?.code ?? {}));
+            }
         }
 
         if (this.options.heading !== false) {
@@ -255,16 +331,19 @@ export const CarveKit = Extension.create({
                         },
                         carveHeader: { default: null },
                         carveLabel: { default: null },
-                        id: { default: null },
-                        class: { default: null },
-                        carveKeyValues: { default: null },
-                        ...attributeOrderSlot(),
+                        ...attributeSlots([
+                            'spellcheck', 'data-language-raw', 'carveHeader', 'carveLabel',
+                            // Both engines render a fence title as `title`.
+                            'title',
+                        ]),
                     };
                 },
 
-                // Floating language picker: a <select> in the corner of every
-                // code block that shows the current language and edits it in
-                // place (the toolbar can't show a per-block value). Disable with
+                // Language toolbar below every code block. Keeping the control
+                // outside <pre>/<code> means it never consumes the first line's
+                // horizontal space or becomes part of the editable content,
+                // while placing it after the source keeps metadata secondary.
+                // Disable with
                 // CarveKit.configure({ codeBlock: { languagePicker: false } }).
                 addNodeView() {
                     if (this.options.languagePicker === false) {
@@ -272,6 +351,8 @@ export const CarveKit = Extension.create({
                     }
                     return ({ node, editor, getPos }) => {
                         let current = node;
+                        const dom = document.createElement('div');
+                        dom.className = 'carve-code-block';
                         const pre = document.createElement('pre');
                         if (node.attrs.carveLanguageRaw) {
                             pre.setAttribute('data-language-raw', node.attrs.carveLanguageRaw);
@@ -281,6 +362,11 @@ export const CarveKit = Extension.create({
                         select.className = 'carve-code-lang';
                         select.contentEditable = 'false';
                         select.setAttribute('aria-label', 'Code language');
+                        const chrome = document.createElement('div');
+                        chrome.className = 'carve-code-block-chrome';
+                        chrome.contentEditable = 'false';
+                        const label = document.createElement('span');
+                        label.textContent = 'Language';
                         const fill = (lang) => {
                             select.innerHTML = '';
                             const opts = CODE_LANGS.slice();
@@ -318,11 +404,12 @@ export const CarveKit = Extension.create({
                             code.className = lang ? `language-${lang}` : '';
                         };
                         applyLangClass(node.attrs.language || '');
-                        pre.appendChild(select);
                         pre.appendChild(code);
+                        chrome.append(label, select);
+                        dom.append(pre, chrome);
 
                         return {
-                            dom: pre,
+                            dom,
                             contentDOM: code,
                             update: (updated) => {
                                 if (updated.type !== current.type) {
@@ -336,8 +423,8 @@ export const CarveKit = Extension.create({
                                 return true;
                             },
                             // The <select> is chrome, not editable content.
-                            ignoreMutation: (m) => select.contains(m.target),
-                            stopEvent: (e) => select.contains(e.target),
+                            ignoreMutation: (m) => chrome.contains(m.target),
+                            stopEvent: (e) => chrome.contains(e.target),
                         };
                     };
                 },
@@ -396,6 +483,25 @@ export const CarveKit = Extension.create({
                         carveBareMarker: { default: null },
                     };
                 },
+                addCommands() {
+                    return {
+                        ...this.parent?.(),
+                        // A list CREATED in Tiptap has no authored marker to
+                        // preserve. Prefer Carve's constant-width automatic
+                        // marker without changing the schema default: keeping
+                        // that nullable preserves older persisted PM JSON.
+                        toggleOrderedList: () => ({ chain, editor }) => {
+                            const wasActive = editor.isActive(this.name);
+                            const command = chain().toggleList(
+                                this.name, this.options.itemTypeName, this.options.keepMarks,
+                            );
+                            if (wasActive) return command.run();
+                            return command.updateAttributes(this.name, {
+                                carveBareMarker: true, carveDelim: '.',
+                            }).run();
+                        },
+                    };
+                },
             });
             extensions.push(CustomOrderedList.configure(this.options.orderedList ?? {}));
         }
@@ -403,15 +509,17 @@ export const CarveKit = Extension.create({
         // Custom ListItem that excludes task items (those with checkboxes)
         if (this.options.listItem !== false) {
             const CustomListItem = ListItem.extend({
+                // An item may open with any block or be empty, as Carve allows;
+                // the stock `paragraph block*` moved such content out on HTML
+                // parsing (#537).
+                content: 'block*',
                 // A marker attribute (`-{.c} item`) belongs to the ITEM, and
                 // ProseMirror drops any attribute a node does not declare.
                 addAttributes() {
                     return {
                         ...this.parent?.(),
-                        id: { default: null },
+                        ...attributeSlots(),
                         class: { default: null, parseHTML: authoredClasses },
-                        carveKeyValues: { default: null },
-                        ...attributeOrderSlot(),
                     };
                 },
                 parseHTML() {
@@ -483,11 +591,20 @@ export const CarveKit = Extension.create({
                             // An ATTRIBUTE RUN on the link (`[t](/u){#id .c}`).
                             // Without these the run was dropped in silence: an
                             // id and classes the author wrote simply vanished.
-                            id: { default: null },
-                            class: { default: null },
-                            carveKeyValues: { default: null },
-                            ...attributeOrderSlot(),
+                            ...attributeSlots([
+                                'href', 'target', 'rel', 'title', 'carveRef', 'carveRawRef',
+                                'carveReferenceDefinition', 'carveAutolink',
+                            ]),
                         };
+                    },
+                    // A reference with no target renders `href=""`, which the
+                    // stock `a[href]` rule rejects, so the whole link came back
+                    // as bare text (#522). The reference carries it instead.
+                    parseHTML() {
+                        return [
+                            ...(this.parent?.() ?? []),
+                            { tag: 'a[carveref]', getAttrs: (dom) => (dom.getAttribute('href') ? false : null) },
+                        ];
                     },
                     addKeyboardShortcuts() {
                         return {
@@ -517,10 +634,9 @@ export const CarveKit = Extension.create({
                         ...this.parent?.(),
                         carveRef: { default: null },
                         carveRawRef: { default: null },
-                        id: { default: null },
-                        class: { default: null },
-                        carveKeyValues: { default: null },
-                        ...attributeOrderSlot(),
+                        ...attributeSlots([
+                            'src', 'alt', 'title', 'width', 'height', 'carveRef', 'carveRawRef',
+                        ]),
                     };
                 },
             }).configure({ inline: true, ...(this.options.image ?? {}) }));
@@ -532,13 +648,42 @@ export const CarveKit = Extension.create({
                 resizable: true,
                 ...this.options.table,
             }));
-            const tableAttrs = {
-                id: { default: null }, class: { default: null }, carveKeyValues: { default: null },
-                ...attributeOrderSlot(), textAlign: { default: null },
+            const tableAlign = {
+                default: null,
+                parseHTML: element => !element.hasAttribute('data-carve-inherited-align')
+                    && ['left', 'center', 'right'].includes(element.style.textAlign)
+                    ? element.style.textAlign : null,
+                renderHTML: attrs => ['left', 'center', 'right'].includes(attrs.textAlign)
+                    ? { style: `text-align: ${attrs.textAlign}` } : {},
             };
-            const CustomTableRow = TableRow.extend({ addAttributes() { return { ...this.parent?.(), ...tableAttrs }; } });
-            const CustomTableCell = TableCell.extend({ addAttributes() { return { ...this.parent?.(), ...tableAttrs }; } });
-            const CustomTableHeader = TableHeader.extend({ addAttributes() { return { ...this.parent?.(), ...tableAttrs }; } });
+            const inheritedTableAlign = {
+                default: null,
+                parseHTML: () => null,
+                renderHTML: attrs => !attrs.textAlign && ['left', 'center', 'right'].includes(attrs.carveInheritedTextAlign)
+                    ? {
+                        style: `text-align: ${attrs.carveInheritedTextAlign}`,
+                        'data-carve-inherited-align': attrs.carveInheritedTextAlign,
+                    } : {},
+            };
+            // `scope` is header-only: both engines write it on a `<th>` and on
+            // nothing else, so reserving it on a row or a body cell would drop
+            // an authored `|{scope=row} x |` instead.
+            const tableAttrs = (own = []) => ({
+                ...attributeSlots([
+                    'colspan', 'rowspan', 'colwidth', 'data-colwidth', 'style',
+                    'data-carve-inherited-align', ...own,
+                ]),
+                textAlign: tableAlign, carveInheritedTextAlign: inheritedTableAlign,
+            });
+            // Tiptap 3 cells declare an `align` of their own, read from the
+            // same `text-align` the kit writes for `textAlign`, and the
+            // serializer wrote it back as an authored `{align=...}` (#532).
+            const withoutStockAlign = (parent) => (parent?.align
+                ? { ...parent, align: { ...parent.align, parseHTML: () => null } }
+                : parent);
+            const CustomTableRow = TableRow.extend({ addAttributes() { return { ...this.parent?.(), ...tableAttrs() }; } });
+            const CustomTableCell = TableCell.extend({ addAttributes() { return { ...withoutStockAlign(this.parent?.()), ...tableAttrs() }; } });
+            const CustomTableHeader = TableHeader.extend({ addAttributes() { return { ...withoutStockAlign(this.parent?.()), ...tableAttrs(['scope']) }; } });
             extensions.push(CustomTableRow.configure(this.options.tableRow ?? {}));
             extensions.push(CustomTableCell.configure(this.options.tableCell ?? {}));
             extensions.push(CustomTableHeader.configure(this.options.tableHeader ?? {}));
@@ -567,6 +712,7 @@ export const CarveKit = Extension.create({
 
             // Extend TaskItem to also match li with checkbox input with high priority
             const CustomTaskItem = TaskItem.extend({
+                content: 'block*',
                 addAttributes() {
                     return {
                         ...this.parent?.(),
@@ -587,12 +733,23 @@ export const CarveKit = Extension.create({
                                 'data-checked': attributes.checked,
                             }),
                         },
+                        // The four non-space task states (`-` `_` `>` `?`)
+                        // the engine emits as `data-task-state`. Null for a
+                        // plain `[ ]`/`[x]` item, whose state `checked` holds.
+                        // Without this, a load/save cycle collapsed every such
+                        // item back to `[ ]` (markup-carve/carve-grammars#371).
+                        carveTaskState: {
+                            default: null,
+                            keepOnSplit: false,
+                            parseHTML: element => element.getAttribute('data-task-state') || null,
+                            renderHTML: attributes => (
+                                attributes.carveTaskState ? { 'data-task-state': attributes.carveTaskState } : {}
+                            ),
+                        },
                         // A task item takes a marker attribute the same way a
                         // plain item does: `-{.c} [ ] text`.
-                        id: { default: null },
+                        ...attributeSlots(['data-checked', 'data-task-state', 'data-type']),
                         class: { default: null, parseHTML: authoredClasses },
-                        carveKeyValues: { default: null },
-                        ...attributeOrderSlot(),
                     };
                 },
                 parseHTML() {

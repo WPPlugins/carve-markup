@@ -26,11 +26,13 @@ final class Reflection
 	}
 
 
-	#[\Deprecated('use Nette\Utils\Validators::isClassKeyword()')]
-	public static function isClassKeyword(string $name): bool
-	{
-		return Validators::isClassKeyword($name);
-	}
+	/**
+     * @deprecated use Nette\Utils\Validators::isClassKeyword()
+     */
+    public static function isClassKeyword(string $name): bool
+    {
+        return Validators::isClassKeyword($name);
+    }
 
 
 	/**

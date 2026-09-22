@@ -44,6 +44,8 @@ use SplFileInfo;
  */
 class AstCodec
 {
+    private bool $decodeImporterHints = false;
+
     /**
      * Encoding version.
      *
@@ -58,7 +60,7 @@ class AstCodec
      *
      * @var int
      */
-    public const VERSION = 4;
+    public const VERSION = 5;
 
     /**
      * Node types this engine has and the wire does not, and what each publishes.
@@ -67,6 +69,7 @@ class AstCodec
      */
     public const NOT_ON_THE_WIRE = [
         'caption' => 'paragraph',
+        'substitution_half' => 'span',
         'raw_text' => 'text',
         'section' => 'div',
     ];
@@ -111,6 +114,8 @@ class AstCodec
         'list' => ['ordered', 'delim'],
         'list_item' => ['checked', 'taskState'],
         'mention' => ['user'],
+        // The halves are FIELDS holding inline content, not child containers.
+        'substitution' => ['old', 'new'],
         'table_cell' => ['header'],
         'tag' => ['name'],
     ];
@@ -168,7 +173,7 @@ class AstCodec
         'raw_inline.content', 'raw_inline.format', 'smart_punctuation.kind',
         'smart_punctuation.value', 'span.attrs', 'span.children',
         'strike.children', 'strong.children', 'subscript.children',
-        'substitution.newText', 'substitution.oldText', 'superscript.children',
+        'substitution.new', 'substitution.old', 'superscript.children',
         'symbol.name', 'table.rows', 'table_cell.children',
         'table_cell.header', 'table_row.cells', 'tag.name',
         'text.value', 'underline.children',
@@ -618,7 +623,7 @@ class AstCodec
         // BEFORE `verifyNothingWasLost()`, which compares the payload against
         // the decoded node: normalizing after that comparison would report the
         // engine's own replacement as a lost value.
-        $data = self::replaceNulValues($data);
+        $data = self::replaceNulValues($data, $this->decodeImporterHints);
 
         // Read BEFORE the walk: the definitions drive expansion, which is
         // engine state on the document rather than anything the block nodes
@@ -655,7 +660,10 @@ class AstCodec
             $node->setAbbreviationsBeforeBody($beforeBody);
         }
 
-        $this->verifyNothingWasLost($data, $node);
+        $this->verifyNothingWasLost(
+            $this->decodeImporterHints ? self::withoutImporterHints($data) : $data,
+            $node,
+        );
         self::resolveFootnoteRefs($node);
         // PART 12 section 23 on ingest: TRUST `blockImage`, and promote only
         // where it is ABSENT (markup-carve/carve-php#1800). Unlike the two
@@ -670,6 +678,73 @@ class AstCodec
         BlockImagePromotion::promoteWhereAbsent($node);
 
         return $node;
+    }
+
+    /**
+     * Decode a tree produced by the HTML importer, retaining its private
+     * source-rendering hints outside the public attribute map.
+     *
+     * @internal
+     *
+     * @param array<string, mixed> $data
+     */
+    public function decodeImporterTree(array $data): Document
+    {
+        $this->decodeImporterHints = true;
+        try {
+            return $this->decode($data);
+        } finally {
+            $this->decodeImporterHints = false;
+        }
+    }
+
+    /**
+     * @param array<mixed> $data
+     *
+     * @return array<mixed>
+     */
+    private static function withoutImporterHints(array $data): array
+    {
+        foreach ($data as $key => $value) {
+            if ($key === 'keyValues' && is_array($value)) {
+                $value = array_filter(
+                    $value,
+                    static fn (mixed $_value, int|string $name): bool => !is_string($name) || !str_starts_with($name, "\0carve-"),
+                    ARRAY_FILTER_USE_BOTH,
+                );
+                if ($value === []) {
+                    unset($data[$key]);
+                } else {
+                    $data[$key] = $value;
+                }
+
+                continue;
+            }
+            if ($key === 'order' && is_array($value)) {
+                $value = array_values(array_filter(
+                    $value,
+                    static fn (mixed $name): bool => !is_string($name) || !str_starts_with($name, "\0carve-"),
+                ));
+                if ($value === []) {
+                    unset($data[$key]);
+                } else {
+                    $data[$key] = $value;
+                }
+
+                continue;
+            }
+            if (is_array($value)) {
+                $value = self::withoutImporterHints($value);
+                if ($key === 'attrs' && $value === []) {
+                    unset($data[$key]);
+
+                    continue;
+                }
+                $data[$key] = $value;
+            }
+        }
+
+        return $data;
     }
 
     /**
@@ -935,7 +1010,7 @@ class AstCodec
      */
     private const SCHEMA_NAMED_SLOTS = [
         'attrs' => ['id', 'classes', 'keyValues', 'order'],
-        'pos' => ['startLine', 'endLine', 'startColumn', 'endColumn', 'startOffset', 'endOffset'],
+        'pos' => ['startLine', 'endLine', 'startColumn', 'endColumn', 'startOffset', 'endOffset', 'file'],
     ];
 
     /**
@@ -987,10 +1062,9 @@ class AstCodec
     }
 
     /**
-     * Replace every U+0000 with U+FFFD in every string value of a payload.
+     * Replace every U+0000 with U+FFFD in every string key and value.
      *
-     * PART 12 §21. Values only: a NUL in a KEY is a slot the format does not
-     * name, and `verifyNoUnnamedSlots()` has already refused the payload for it.
+     * PART 12 §21 applies before a value is used as either content or a key.
      *
      * WHAT IT MAKES SAFE HERE. `ConsumedAbbreviationDefinitions` joins a term
      * and an expansion on a NUL, on the premise that "both come from source
@@ -1003,26 +1077,45 @@ class AstCodec
      * once the character cannot arrive.
      *
      * @param array<mixed> $data
+     * @param bool $preserveImporterHintKeys
+     * @param bool $inAttributeOrder
      *
      * @return array<mixed>
      */
-    private static function replaceNulValues(array $data): array
-    {
+    private static function replaceNulValues(
+        array $data,
+        bool $preserveImporterHintKeys = false,
+        bool $inAttributeOrder = false,
+    ): array {
+        $normalized = [];
         foreach ($data as $key => $value) {
+            if (is_string($key) && (!$preserveImporterHintKeys || !str_starts_with($key, "\0carve-"))) {
+                $key = str_replace("\0", "\u{FFFD}", $key);
+            }
             if (is_string($value)) {
-                if (str_contains($value, "\0")) {
-                    $data[$key] = str_replace("\0", "\u{FFFD}", $value);
-                }
+                $normalized[$key] = $preserveImporterHintKeys
+                    && $inAttributeOrder
+                    && str_starts_with($value, "\0carve-")
+                        ? $value
+                        : str_replace("\0", "\u{FFFD}", $value);
 
                 continue;
             }
 
             if (is_array($value)) {
-                $data[$key] = self::replaceNulValues($value);
+                $normalized[$key] = self::replaceNulValues(
+                    $value,
+                    $preserveImporterHintKeys,
+                    $key === 'order',
+                );
+
+                continue;
             }
+
+            $normalized[$key] = $value;
         }
 
-        return $data;
+        return $normalized;
     }
 
     /**
@@ -1122,6 +1215,13 @@ class AstCodec
                 continue;
             }
 
+            // The encoder writes two adjacent text nodes as one, so the input
+            // is merged the same way before the two lists are walked in step.
+            // Without it the lists slide apart at the first pair, and the next
+            // node of another type is compared against a text node and reported
+            // as lost - which threw on a payload that decoded correctly.
+            $value = self::mergeAdjacentText($value);
+
             foreach ($value as $index => $child) {
                 $mirror = $mirrors[$index] ?? null;
                 if (!is_array($child) || !is_array($mirror)) {
@@ -1135,6 +1235,53 @@ class AstCodec
                 $this->compareNode($childNode, $mirrorNode, $here . '.' . $key, $lost);
             }
         }
+    }
+
+    /**
+     * Join neighboring text nodes, the way the encoder does.
+     *
+     * @param array<mixed> $children
+     *
+     * @return array<mixed>
+     */
+    private static function mergeAdjacentText(array $children): array
+    {
+        $merged = [];
+        foreach ($children as $child) {
+            $previous = $merged !== [] ? array_key_last($merged) : null;
+            $left = $previous !== null ? self::plainTextValue($merged[$previous]) : null;
+            $right = self::plainTextValue($child);
+            if ($previous !== null && $left !== null && $right !== null) {
+                $merged[$previous] = ['type' => 'text', 'value' => $left . $right];
+
+                continue;
+            }
+
+            $merged[] = $child;
+        }
+
+        return $merged;
+    }
+
+    /**
+     * The value of a text node carrying nothing the join would drop.
+     *
+     * `code`, `escaped_text` and `smart_punctuation` hold a `value` too, and
+     * the encoder does not join those, so the type is part of the question.
+     *
+     * @param mixed $node
+     */
+    private static function plainTextValue(mixed $node): ?string
+    {
+        if (!is_array($node) || ($node['type'] ?? null) !== 'text') {
+            return null;
+        }
+        if (array_diff(array_keys($node), ['type', 'value', 'pos']) !== []) {
+            return null;
+        }
+        $value = $node['value'] ?? null;
+
+        return is_string($value) ? $value : null;
     }
 
     /**
@@ -1692,14 +1839,13 @@ class AstCodec
         }
 
         // PART 12 §4. Emitted when the parser recorded one, omitted when it
-        // could not place the node honestly - §4 forbids inventing a position,
-        // and forbids omitting one SILENTLY, which is why `--json` prints a
-        // note saying the output is not yet conformant. Publishing what exists
-        // makes the remaining gaps visible as "missing pos on X" rather than
-        // hiding the whole feature behind an encoder that drops it.
+        // could not place the node accurately - §4 forbids inventing a position.
+        // Publishing what exists makes the remaining gaps visible as "missing
+        // pos on X" rather than hiding the whole feature behind an encoder that
+        // drops it.
         $span = $node->getPos();
         if ($span !== null && !$node instanceof Document) {
-            $encoded['pos'] = $span->toArray();
+            $encoded['pos'] = $span->toWireArray();
         }
 
         $children = $node->getChildren();
@@ -1737,7 +1883,7 @@ class AstCodec
             ));
         }
 
-        return self::citationShape(self::captionShape(self::spanShape(self::figureShape(self::listMarkerShape($encoded)))));
+        return self::citationShape(self::captionShape(self::spanShape(self::substitutionShape(self::figureShape(self::listMarkerShape($encoded))))));
     }
 
     /**
@@ -2062,7 +2208,11 @@ class AstCodec
                 // because that slot arrives in the wire's `order` and is
                 // restored below.
                 $order = $node->getAttributeOrder();
-                $node->setAttribute('class', $kind);
+                $classes = preg_split('/\s+/', trim((string)($node->getAttribute('class') ?? '')), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+                if (!in_array($kind, $classes, true)) {
+                    array_unshift($classes, $kind);
+                }
+                $node->setAttribute('class', implode(' ', $classes));
                 $node->setAttributeOrder($order);
             }
             // Falls through to the Div branch below, which recomputes the raw
@@ -2386,6 +2536,62 @@ class AstCodec
     }
 
     /**
+     * Publish a substitution as the reference does: `old` and `new`, each an
+     * array of inline nodes (markup-carve/carve#2095).
+     *
+     * This engine models the halves as two `substitution_half` children, a type
+     * the reference has none of, so the wire gets the fields and the tree keeps
+     * the containers (PART 12 §1).
+     *
+     * @param array<string, mixed> $encoded
+     *
+     * @return array<string, mixed>
+     */
+    private static function substitutionShape(array $encoded): array
+    {
+        if (($encoded['type'] ?? null) !== 'substitution') {
+            return $encoded;
+        }
+
+        $halves = [];
+        $children = $encoded['children'] ?? [];
+        foreach (is_array($children) ? $children : [] as $child) {
+            if (is_array($child)) {
+                $halves[] = $child['children'] ?? [];
+            }
+        }
+
+        unset($encoded['children']);
+        $encoded['old'] = $halves[0] ?? [];
+        $encoded['new'] = $halves[1] ?? [];
+
+        return $encoded;
+    }
+
+    /**
+     * `old` and `new` back to the two halves this engine models a substitution
+     * with.
+     *
+     * @param array<string, mixed> $data
+     *
+     * @return array<string, mixed>
+     */
+    private static function substitutionFromWire(array $data): array
+    {
+        if (($data['type'] ?? null) !== 'substitution') {
+            return $data;
+        }
+
+        $data['children'] = [
+            ['type' => 'substitution_half', 'children' => is_array($data['old'] ?? null) ? $data['old'] : []],
+            ['type' => 'substitution_half', 'children' => is_array($data['new'] ?? null) ? $data['new'] : []],
+        ];
+        unset($data['old'], $data['new']);
+
+        return $data;
+    }
+
+    /**
      * `target` and `caption` back to the children this engine models a figure
      * with: the thing being captioned, then a `caption` block wrapping the
      * caption's inline content.
@@ -2426,7 +2632,7 @@ class AstCodec
         // back to the tree it came from - which is what PART 12 §6's round trip
         // asks for, and what the loss check verifies. Both were caught by that
         // check rather than by review.
-        $data = self::citationFromWire(self::captionFromWire(self::spanFromWire(self::figureFromWire(self::listMarkerFromWire($data)))));
+        $data = self::citationFromWire(self::captionFromWire(self::substitutionFromWire(self::spanFromWire(self::figureFromWire(self::listMarkerFromWire($data))))));
 
         $class = self::classMap()[ReferenceShape::classTypeFor($type)] ?? null;
         if ($class === null) {
@@ -2471,6 +2677,16 @@ class AstCodec
             $wire['classes'] = $classes;
         }
         [$attrs, $order] = self::attrsFromWire($wire);
+        if ($this->decodeImporterHints) {
+            foreach ($attrs as $name => $value) {
+                if (!str_starts_with($name, "\0carve-")) {
+                    continue;
+                }
+                $node->setRenderHint($name, $value);
+                unset($attrs[$name]);
+                $order = array_values(array_filter($order, static fn (string $slot): bool => $slot !== $name));
+            }
+        }
         if ($attrs !== []) {
             $node->setAttributesWithOrder($attrs, $order);
         }
@@ -2613,6 +2829,9 @@ class AstCodec
     {
         $properties = [];
         foreach ($reflection->getProperties() as $property) {
+            if (PHP_VERSION_ID < 80100) {
+                $property->setAccessible(true);
+            }
             if ($property->isStatic() || in_array($property->getName(), self::BASE_PROPERTIES, true)) {
                 continue;
             }

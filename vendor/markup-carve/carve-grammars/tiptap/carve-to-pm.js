@@ -282,7 +282,7 @@ function unsupported(type, node, ctx) {
     if (ctx?.unsupported === 'preserve') {
         const carveSource = sourceFor(node, ctx);
         if (carveSource) {
-            record(ctx, 'preserved', type, 'kept as exact source in a carveUnsupported atom; not editable');
+            record(ctx, 'preserved', type, 'kept as exact source in an editable carveUnsupported atom');
 
             // The TYPE the atom stands in for, not only its source. Without it
             // a caller can see that something was preserved and never learn
@@ -452,7 +452,14 @@ function convertBlock(node, ctx) {
                     ...(typeof node.tight === 'boolean' ? { attrs: { carveTight: node.tight } } : {}),
                     content: (node.items || []).map((it) => ({
                         type: 'taskItem',
-                        attrs: { checked: !!it.checked, ...(convertAttrs(it.attrs) || {}) },
+                        attrs: {
+                            checked: !!it.checked,
+                            // The engine carries the four non-space task states
+                            // (`-` `_` `>` `?`) in `taskState`; absent for the
+                            // plain `[ ]`/`[x]`, whose state `checked` already holds.
+                            ...(it.taskState != null ? { carveTaskState: it.taskState } : {}),
+                            ...(convertAttrs(it.attrs) || {}),
+                        },
                         content: convertBlocks(it.children || [], ctx),
                     })),
                 };
@@ -486,14 +493,21 @@ function convertBlock(node, ctx) {
                 // Dropping it rewrote every alpha and roman list as `1.`.
                 if (node.olType) listNode.attrs.carveOlType = node.olType;
                 if (node.delim) listNode.attrs.carveDelim = node.delim;
-                if (node.bareMarker) listNode.attrs.carveBareMarker = true;
+                // Spell this out in both directions. The schema default is
+                // `true` for newly authored Tiptap lists, while an imported
+                // explicit `1.` list must override that default with `false`.
+                listNode.attrs.carveBareMarker = node.bareMarker === true;
             }
             return listNode;
         }
 
         case 'blockquote':
-        case 'block_quote':
-            return { type: 'blockquote', content: convertBlocks(node.children || [], ctx) };
+        case 'block_quote': {
+            // `block+`: an empty quote holds an empty paragraph, as HTML
+            // parsing already gives it (#537).
+            const content = convertBlocks(node.children || [], ctx);
+            return { type: 'blockquote', content: content.length ? content : [{ type: 'paragraph' }] };
+        }
 
         case 'code-block':
         case 'code_block': {
@@ -689,7 +703,9 @@ function convertAdmonition(node, ctx) {
             type: 'carveTab',
             attrs: {
                 label: node.label ?? inlinePlainText(node.title || []),
-                selected: !!node.attrs?.keyValues?.selected,
+                // Bare attributes are represented with an empty-string value,
+                // so truthiness would turn `{selected}` back off.
+                selected: Object.hasOwn(node.attrs?.keyValues ?? {}, 'selected'),
             },
             content: convertBlocks(node.children || [], ctx),
         };
@@ -765,6 +781,11 @@ function convertTable(node, ctx) {
 
 function convertTableCore(node, ctx) {
     let previousGrid = [];
+    const inheritedColumnAligns = (node.columns || []).map(column => column?.align || null);
+    const headingRow = (node.rows || []).find(row => (row.cells || []).some(cell => cell.header));
+    (headingRow?.cells || []).forEach((cell, col) => {
+        if (cell.header && cell.align) inheritedColumnAligns[col] = cell.align;
+    });
     const rows = (node.rows || []).map((row) => {
         const cells = [];
         const grid = [];
@@ -796,6 +817,7 @@ function convertTableCore(node, ctx) {
             }
             const attrs = { ...(convertAttrs(cell.attrs) || {}) };
             if (cell.align) attrs.textAlign = cell.align;
+            else if (inheritedColumnAligns[col]) attrs.carveInheritedTextAlign = inheritedColumnAligns[col];
             const converted = {
                 type: cell.header ? 'tableHeader' : 'tableCell',
                 attrs,
@@ -831,7 +853,7 @@ function convertInline(nodes, ctx) {
                 const carveSource = sourceFor(node, ctx);
                 if (carveSource) {
                     record(ctx, 'preserved', error.nodeType || node.type,
-                        'kept as exact source in a carveUnsupportedInline atom; not editable');
+                        'kept as exact source in an editable carveUnsupportedInline atom');
                     out.push(unsupportedInlineSource(carveSource, error.nodeType || node.type));
                     continue;
                 }
@@ -973,13 +995,11 @@ function convertInlineNode(node, marks, ctx) {
             // caller was told the document round-tripped
             // (markup-carve/carve-grammars#240).
             const codeAttrs = convertAttrs(node.attrs);
+            const codeMark = { type: 'code', ...(codeAttrs ? { attrs: codeAttrs } : {}) };
+            // An empty span has no text for the mark, so it rides on the carrier.
             return node.value
-                ? [{
-                    type: 'text',
-                    text: node.value,
-                    marks: [...marks, { type: 'code', ...(codeAttrs ? { attrs: codeAttrs } : {}) }],
-                }]
-                : [];
+                ? [{ type: 'text', text: node.value, marks: [...marks, codeMark] }]
+                : descend({ children: [] }, [...marks, codeMark], ctx);
         }
 
         case 'image': {
@@ -1041,6 +1061,9 @@ function convertInlineNode(node, marks, ctx) {
             }];
 
         case 'link': {
+            // Links never nest: an inner link renders as its text, and a second
+            // link mark on the same text writes an `<a>` inside an `<a>`.
+            if (marks.some((mark) => mark.type === 'link')) return descend(node, marks, ctx);
             const attrs = { href: node.href || '' };
             if (node.title) attrs.title = node.title;
             // A REFERENCE link is not an inline link, and PART 12 section 3a is
@@ -1070,6 +1093,7 @@ function convertInlineNode(node, marks, ctx) {
             const text = node.text ?? node.href ?? '';
             // An autolink takes an attribute run of its own
             // (`<https://e.com>{#id .c}` renders the id and class on the `<a>`).
+            if (marks.some((mark) => mark.type === 'link')) return [{ type: 'text', text, marks }];
             const attrs = { href: node.href || text, carveAutolink: true, ...(convertAttrs(node.attrs) || {}) };
             return [{ type: 'text', text, marks: [...marks, { type: 'link', attrs }] }];
         }
@@ -1088,16 +1112,20 @@ function convertInlineNode(node, marks, ctx) {
         case 'literal_inline':
             return [{
                 type: 'carveLiteral',
-                attrs: { content: node.content || '', ...(convertAttrs(node.attrs) || {}) },
+                ...(convertAttrs(node.attrs) ? { attrs: convertAttrs(node.attrs) } : {}),
+                content: node.content ? [{ type: 'text', text: node.content }] : [],
                 ...(marks.length ? { marks } : {}),
             }];
 
+        // Both halves are inline content (markup-carve/carve#2095), so they are
+        // converted like any other inline array and stay arrays here - the way
+        // a citation item's `prefix` and `suffix` do. An absent half is `[]`.
         case 'substitution':
             return [{
                 type: 'carveSubstitution',
                 attrs: {
-                    oldText: node.oldText || '',
-                    newText: node.newText || '',
+                    old: convertInline(node.old || [], ctx),
+                    new: convertInline(node.new || [], ctx),
                     ...(convertAttrs(node.attrs) || {}),
                 },
                 ...(marks.length ? { marks } : {}),
@@ -1108,9 +1136,9 @@ function convertInlineNode(node, marks, ctx) {
                 type: 'carveRawInline',
                 attrs: {
                     format: node.format || '',
-                    content: node.content || '',
                     ...(convertAttrs(node.attrs) || {}),
                 },
+                content: node.content ? [{ type: 'text', text: node.content }] : [],
                 ...(marks.length ? { marks } : {}),
             }];
 
@@ -1156,7 +1184,8 @@ function convertInlineNode(node, marks, ctx) {
         case 'comment':
             return [{
                 type: 'carveCommentInline',
-                attrs: { content: node.content || '', delimited: Boolean(node.delimited) },
+                attrs: { delimited: Boolean(node.delimited) },
+                content: node.content ? [{ type: 'text', text: node.content }] : [],
             }];
 
         case 'abbreviation':
@@ -1180,6 +1209,9 @@ function convertInlineNode(node, marks, ctx) {
         default: {
             const markType = INLINE_MARKS[node.type];
             if (markType) {
+                // A mark cannot hold itself; `{*a {*b*}*}` renders the same
+                // without the inner run (#537).
+                if (marks.some((mark) => mark.type === markType)) return descend(node, marks, ctx);
                 return descend(node, [...marks, { type: markType }], ctx);
             }
             throw new UnsupportedNodeError(node.type, node);

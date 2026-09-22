@@ -116,7 +116,12 @@ export function createPanelBarView(spec) {
 
         const setActive = index => {
             const max = Math.max(0, current.childCount - 1);
-            dom.setAttribute('data-active', String(Math.min(Math.max(index, 0), max)));
+            const active = Math.min(Math.max(index, 0), max);
+            dom.setAttribute('data-active', String(active));
+            [...bar.querySelectorAll('[role="tab"]')].forEach((tab, tabIndex) => {
+                tab.setAttribute('aria-selected', String(tabIndex === active));
+                tab.tabIndex = tabIndex === active ? 0 : -1;
+            });
         };
 
         /** Absolute document position of the child at `index`. */
@@ -200,7 +205,20 @@ export function createPanelBarView(spec) {
                 const label = labelOf(child, index) || fallbackLabel(index);
                 const button = makeButton(label, `${className}-tab`, null);
                 button.setAttribute('role', 'tab');
-                button.addEventListener('mousedown', () => setActive(index));
+                // `click` is the semantic activation event: it covers mouse,
+                // touch, keyboard Enter/Space and assistive technology. The
+                // mousedown handler above only protects the editor selection.
+                button.addEventListener('click', () => setActive(index));
+                button.addEventListener('keydown', event => {
+                    const last = current.childCount - 1;
+                    const next = event.key === 'ArrowRight' ? Math.min(index + 1, last)
+                        : event.key === 'ArrowLeft' ? Math.max(index - 1, 0)
+                            : event.key === 'Home' ? 0 : event.key === 'End' ? last : null;
+                    if (next == null) return;
+                    event.preventDefault();
+                    setActive(next);
+                    bar.querySelectorAll('[role="tab"]')[next]?.focus();
+                });
                 if (setLabel && positioned()) {
                     button.title = `Double-click to rename this ${noun}`;
                     button.addEventListener('dblclick', event => {
@@ -278,7 +296,10 @@ export function createPanelBarView(spec) {
             contentDOM: panels,
             // The bar is regenerated from the node, so a click inside it must
             // not be treated as an edit of the document.
-            ignoreMutation: mutation => bar.contains(mutation.target),
+            ignoreMutation: mutation => bar.contains(mutation.target)
+                || (mutation.type === 'attributes'
+                    && mutation.target === dom
+                    && mutation.attributeName === 'data-active'),
             stopEvent: event => bar.contains(event.target),
             update: updated => {
                 if (updated.type.name !== current.type.name) return false;
