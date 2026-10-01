@@ -6,7 +6,10 @@ namespace MarkupCarve\Carve\ProseMirror;
 
 use MarkupCarve\Carve\Extension\Frontmatter;
 use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
+use MarkupCarve\Carve\Node\Block\BlockExtension;
+use MarkupCarve\Carve\Node\Block\BlockNode;
 use MarkupCarve\Carve\Node\Block\BlockQuote;
+use MarkupCarve\Carve\Node\Block\CitationDefinition;
 use MarkupCarve\Carve\Node\Block\CodeBlock;
 use MarkupCarve\Carve\Node\Block\Comment;
 use MarkupCarve\Carve\Node\Block\DefinitionList;
@@ -38,8 +41,11 @@ use MarkupCarve\Carve\Node\Inline\Link;
 use MarkupCarve\Carve\Node\Inline\LiteralInline;
 use MarkupCarve\Carve\Node\Inline\Math;
 use MarkupCarve\Carve\Node\Inline\Mention;
+use MarkupCarve\Carve\Node\Inline\NonBreakingSpace;
 use MarkupCarve\Carve\Node\Inline\RawInline;
 use MarkupCarve\Carve\Node\Inline\RawText;
+use MarkupCarve\Carve\Node\Inline\Ruby;
+use MarkupCarve\Carve\Node\Inline\SmallCaps;
 use MarkupCarve\Carve\Node\Inline\SmartPunctuation;
 use MarkupCarve\Carve\Node\Inline\SoftBreak;
 use MarkupCarve\Carve\Node\Inline\Span;
@@ -77,7 +83,7 @@ class ProseMirrorRenderer
      *
      * @var list<string>
      */
-    private const EMPTY_MARK_TYPES = ['link', 'carveSpan', 'carveAbbreviation', 'carveInsert', 'carveDelete'];
+    private const EMPTY_MARK_TYPES = ['link', 'carveSpan', 'carveAbbreviation', 'carveInsert', 'carveDelete', 'carveSmallCaps'];
 
     /**
      * @var array<string, string>
@@ -119,21 +125,24 @@ class ProseMirrorRenderer
             }
         }
 
-        $doc = [
-            'type' => 'doc',
-            'content' => $this->renderBlocks($document->getChildren()),
-        ];
-
-        $abbreviations = $document->getAbbreviations();
-        if ($abbreviations !== []) {
-            $doc['attrs'] = [
-                'carveAbbreviations' => $abbreviations,
-                'carveAbbreviationDefinitions' => $document->getAbbreviationDefinitions(),
-                'carveAbbreviationsBeforeBody' => $document->hasAbbreviationsBeforeBody(),
-            ];
+        $children = $document->getChildren();
+        $content = $this->renderBlocks($children);
+        // Programmatic documents may carry definitions only in the document
+        // map. Emit those as nodes too, without repeating authored lines.
+        $residual = [];
+        foreach ($document->getAbbreviationDefinitionsNotInTree() as $definition) {
+            $rendered = $this->renderBlock(new AbbreviationDefinition($definition['abbr'], $definition['expansion']));
+            if ($rendered !== null) {
+                $residual[] = $rendered;
+            }
+        }
+        if ($residual !== []) {
+            $content = $document->hasAbbreviationsBeforeBody()
+                ? array_merge($residual, $content)
+                : array_merge($content, $residual);
         }
 
-        return $doc;
+        return ['type' => 'doc', 'content' => $content];
     }
 
     public function renderJson(Document $document, int $flags = 0): string
@@ -184,17 +193,18 @@ class ProseMirrorRenderer
         // children so the heading and body land at document level.
         if ($type === 'section') {
             $children = $this->renderBlocks($node->getChildren());
+            if ($children === []) {
+                return null;
+            }
+            $section = ['type' => 'carveSection', 'content' => $children];
+            if ($node->getPos() !== null) {
+                $section['attrs'] = ['carvePos' => $node->getPos()->toWireArray()];
+            }
+            if ($node->getAttributes() !== []) {
+                $this->degraded['section'] = 'CarveKit cannot keep attributes on a section wrapper';
+            }
 
-            return $children === [] ? null : ['type' => 'carveSection', 'content' => $children];
-        }
-
-        // The definition child renders nothing here because it is already
-        // carried in full: render() puts the definitions, the authored list and
-        // the ordering flag on the doc node's attrs, and the converter rebuilds
-        // the nodes from them at the position the flag names. Reporting it
-        // dropped as well would tell a caller they lost something they did not.
-        if ($node instanceof AbbreviationDefinition) {
-            return null;
+            return $section;
         }
 
         $name = $this->proseMirrorName($node);
@@ -322,7 +332,11 @@ class ProseMirrorRenderer
                 if ($entry['skip']) {
                     continue;
                 }
-                $cells[] = $this->renderResolvedTableCell($entry['cell'], $entry['rowspan'], $entry['colspan']);
+                $cells[] = $this->renderResolvedTableCell(
+                    $entry['cell'],
+                    $entry['rowspan'],
+                    $entry['colspan'],
+                );
             }
             if ($cells !== []) {
                 $rowOut['content'] = $cells;
@@ -353,6 +367,8 @@ class ProseMirrorRenderer
         }
         if ($cell->hasExplicitAlignment() && $cell->getAlignment() !== TableCell::ALIGN_DEFAULT) {
             $attrs['textAlign'] = $cell->getAlignment();
+        } elseif (in_array($cell->getAlignment(), [TableCell::ALIGN_LEFT, TableCell::ALIGN_CENTER, TableCell::ALIGN_RIGHT], true)) {
+            $attrs['carveInheritedTextAlign'] = $cell->getAlignment();
         }
         if ($cell->hasExplicitVerticalAlignment() && $cell->getVerticalAlignment() !== TableCell::VALIGN_DEFAULT) {
             $attrs['verticalAlign'] = $cell->getVerticalAlignment();
@@ -443,20 +459,11 @@ class ProseMirrorRenderer
             }
 
             if ($node instanceof Comment) {
-                // A comment after paragraph text consumes the line tail. In
-                // inline position it is CarveKit's `carveCommentInline` atom,
-                // whose text rides in a `content` attr - the block spelling
-                // holds its text as a child, which an inline atom cannot.
-                //
-                // `delimited` is the PART 9 section 21a `{% x %}` form, and it
-                // is the one attribute here that cannot be inferred back: a
-                // `%%` comment runs to end of line, so dropping the flag does
-                // not re-spell the comment, it DELETES the rest of the
-                // paragraph. It is the same field PART 12 publishes as
-                // `comment.delimited`.
+                // Inline comment text is editable child content in CarveKit.
                 $inlineComment = [
                     'type' => 'carveCommentInline',
-                    'attrs' => ['content' => $node->getContent(), 'delimited' => $node->isDelimited()],
+                    'attrs' => ['delimited' => $node->isDelimited()],
+                    'content' => $node->getContent() === '' ? [] : [['type' => 'text', 'text' => $node->getContent()]],
                 ];
                 if ($marks !== []) {
                     $inlineComment['marks'] = $marks;
@@ -490,6 +497,30 @@ class ProseMirrorRenderer
                 continue;
             }
 
+            if ($node instanceof SmallCaps) {
+                $nestedMarks = $marks;
+                $attrs = $this->attributesFor($node);
+                if ($attrs !== []) {
+                    $this->degraded['small_caps'] = 'its authored attributes move to an enclosing span';
+                    $nestedMarks[] = ['type' => 'carveSpan', 'attrs' => $attrs];
+                }
+                $mark = ['type' => 'carveSmallCaps'];
+                $carrier = $this->emptyMarkCarrier($node, $mark);
+                if ($carrier !== null) {
+                    if ($nestedMarks !== []) {
+                        $carrier['marks'] = $nestedMarks;
+                    }
+                    $out[] = $carrier;
+
+                    continue;
+                }
+                foreach ($this->renderInlines($node->getChildren(), array_merge($nestedMarks, [$mark])) as $child) {
+                    $out[] = $child;
+                }
+
+                continue;
+            }
+
             if (SchemaMap::isMark($type)) {
                 // An abbreviation is authored as `[text]{abbr="..."}` - a span
                 // carrying one key - and the map gives it a mark of its own.
@@ -519,6 +550,24 @@ class ProseMirrorRenderer
 
             $name = $this->proseMirrorName($node);
             if ($name === null) {
+                // An unmapped inline still holds inline CONTENT, and the slot it
+                // sat in already accepts inline content, so its children stand
+                // in for it without inventing a shape. Reported as degraded and
+                // not dropped: the words survive where the node type does not.
+                // This is what the Carve, plain and ANSI renderers already do
+                // with these two types, so the bridge now agrees with them about
+                // what a ruby degrades to instead of losing the words outright.
+                $standIn = $this->renderInlines($this->degradeToInlines($node), $marks);
+                if ($standIn !== []) {
+                    $this->degraded[$type] = SchemaMap::unmappedReason($type)
+                        ?? 'kept as its own children, without the node';
+                    foreach ($standIn as $child) {
+                        $out[] = $child;
+                    }
+
+                    continue;
+                }
+
                 $this->dropped[$type] = SchemaMap::unmappedReason($type) ?? 'no ProseMirror name for this type';
 
                 continue;
@@ -532,9 +581,19 @@ class ProseMirrorRenderer
             if ($marks !== []) {
                 $inline['marks'] = $marks;
             }
-            // A substitution is an editor atom: both halves ride on its attrs,
-            // so its `substitution_half` children are not editor content.
-            $children = $node instanceof Substitution ? [] : $this->renderInlines($node->getChildren(), []);
+            if ($node instanceof RawInline || $node instanceof LiteralInline) {
+                $content = $node->getContent();
+                if ($content !== '') {
+                    $inline['content'] = [['type' => 'text', 'text' => $content]];
+                }
+                $out[] = $inline;
+
+                continue;
+            }
+            // These editor atoms carry their nested content in attributes.
+            $children = $node instanceof Substitution || $node instanceof Ruby
+                ? []
+                : $this->renderInlines($node->getChildren(), []);
             if ($children !== []) {
                 $inline['content'] = $children;
             }
@@ -583,12 +642,23 @@ class ProseMirrorRenderer
     protected function degradeToText(Node $node): ?string
     {
         return match (true) {
-            $node instanceof SoftBreak => "\n",
+            $node instanceof NonBreakingSpace => "\u{00A0}",
+                $node instanceof SoftBreak => "\n",
             $node instanceof EscapedText => $node->getContent(),
             $node instanceof RawText => $node->getContent(),
             $node instanceof SmartPunctuation => $node->getGlyph(),
             default => null,
         };
+    }
+
+    /**
+     * The inlines an unmodeled inline stands for once its own node is gone.
+     *
+     * @return array<\MarkupCarve\Carve\Node\Node>
+     */
+    protected function degradeToInlines(Node $node): array
+    {
+        return $node->getChildren();
     }
 
     /**
@@ -625,6 +695,9 @@ class ProseMirrorRenderer
         }
 
         if ($node instanceof Div) {
+            if ($node->directiveKind() !== null) {
+                return (string)SchemaMap::nameFor('directive');
+            }
             $class = (string)($node->getAttribute('class') ?? '');
 
             return match (true) {
@@ -634,10 +707,7 @@ class ProseMirrorRenderer
             };
         }
 
-        // A Mention answers `mention` for both flavors, so the type alone cannot
-        // pick between the two names the map lists for it. Without this a `#tag`
-        // arrived in the editor as a carveMention and rendered with the mention
-        // extension - and carve-grammars, reading the same map, emits carveTag.
+        // A Mention answers `mention` for both flavors; the AST names the `#tag` one `tag`.
         if ($node instanceof Mention && $node->getCssClass() === 'tag') {
             $type = 'tag';
         }
@@ -666,6 +736,10 @@ class ProseMirrorRenderer
     protected function attributesFor(Node $node): array
     {
         $attrs = [];
+
+        if ($node instanceof BlockNode && $node->getPos() !== null) {
+            $attrs['carvePos'] = $node->getPos()->toWireArray();
+        }
 
         if ($node instanceof Heading) {
             $attrs['level'] = $node->getLevel();
@@ -700,9 +774,7 @@ class ProseMirrorRenderer
             // gains no key that means nothing to it.
             if ($node->getListType() === 'ordered') {
                 $attrs['start'] = $node->getStart();
-                if ($node->hasBareMarker()) {
-                    $attrs['carveBareMarker'] = true;
-                }
+                $attrs['carveBareMarker'] = $node->hasBareMarker();
                 // Alphabetic and roman numbering are not a re-spelling: without
                 // this, `a. apple` comes back `1. apple` and the visible label
                 // changes.
@@ -833,11 +905,6 @@ class ProseMirrorRenderer
             $attrs['name'] = $node->getExtensionType();
         } elseif ($node instanceof RawBlock || $node instanceof RawInline) {
             $attrs['format'] = $node->getFormat();
-            if ($node instanceof RawInline) {
-                // Inline raw content is an atom: nothing in the editor shows
-                // it, so the text rides as an attr rather than a child.
-                $attrs['content'] = $node->getContent();
-            }
         } elseif ($node instanceof Comment) {
             // CarveKit's shape: the text is the single text child (the
             // codeBlock asymmetry, handled in renderBlock), and `block` is what
@@ -861,22 +928,16 @@ class ProseMirrorRenderer
             if ($node->getTitle() !== null) {
                 $attrs['title'] = $node->getTitle();
             }
-        } elseif ($node instanceof LiteralInline) {
-            $attrs['content'] = $node->getContent();
+        } elseif ($node instanceof AbbreviationDefinition) {
+            $attrs['abbr'] = $node->getAbbr();
+            $attrs['expansion'] = $node->getExpansion();
+        } elseif ($node instanceof CitationDefinition) {
+            $attrs['key'] = $node->getKey();
         } elseif ($node instanceof Symbol) {
             $attrs['name'] = $node->getName();
         } elseif ($node instanceof Substitution) {
-            $attrs['oldText'] = $node->getOldText();
-            $attrs['newText'] = $node->getNewText();
-            // The editor keeps each half as plain text, so markup inside one is
-            // flattened (markup-carve/carve-grammars#466).
-            foreach ([$node->getOld(), $node->getNew()] as $half) {
-                foreach ($half->getChildren() as $child) {
-                    if (!$child instanceof Text) {
-                        $this->degraded['substitution'] = 'the editor keeps each half as plain text, so inline markup inside it is flattened';
-                    }
-                }
-            }
+            $attrs['old'] = $this->renderInlines($node->getOld()->getChildren(), []);
+            $attrs['new'] = $this->renderInlines($node->getNew()->getChildren(), []);
         } elseif ($node instanceof HeadingRef) {
             // The resolved href is a resolution artifact; the target is the
             // authored identity, so only it is carried.
@@ -916,9 +977,32 @@ class ProseMirrorRenderer
                 $items[] = $encoded;
             }
             $attrs['items'] = $items;
+            // CarveKit's citation atom has one whole-group `integral` and no
+            // per-item mode, so a group whose items disagree (PART 12 §31) has
+            // nothing to ride in. The flag above is its summary and would claim
+            // every item is integral, so it says false and the marking on the
+            // items that carry it is reported rather than dropped in silence.
+            if (!$node->isIntegral()) {
+                foreach ($node->getItems() as $item) {
+                    if (($item['mode'] ?? null) === 'integral') {
+                        $this->degraded['citation_group'] = 'the editor carries one integral flag for the '
+                            . 'whole group, so a group whose items disagree loses the per-item mode';
+
+                        break;
+                    }
+                }
+            }
         } elseif ($node instanceof Div) {
+            $directiveKind = $node->directiveKind();
+            if ($directiveKind !== null) {
+                $attrs['kind'] = $directiveKind;
+            }
+            // An empty label is a spelled slot, like the empty title below: the
+            // writer puts `::: note []` on a label whose whole content was a
+            // comment, so dropping it on `=== ''` brought the document back as
+            // `::: note` (corpus 518-…-10).
             $label = $node->getLabel();
-            if ($label !== null && $label !== '') {
+            if ($label !== null) {
                 $attrs['label'] = $label;
             }
             // An empty title is meaningful - `::: note ""` suppresses the
@@ -934,7 +1018,26 @@ class ProseMirrorRenderer
             // both `div` and `admonition`, so without this the two cannot be
             // told apart and an attributed div comes back as a typed one
             // (markup-carve/carve-grammars#239).
-            $attrs['carveTyped'] = $node->isTyped();
+            if ($directiveKind === null) {
+                $attrs['carveTyped'] = $node->isTyped();
+            }
+        } elseif ($node instanceof BlockExtension) {
+            $attrs['name'] = $node->getName();
+            if ($node->getVersion() !== null) {
+                $attrs['version'] = $node->getVersion();
+            }
+            if ($node->getPayload() !== null) {
+                $attrs['payload'] = $node->getPayload();
+            }
+        } elseif ($node instanceof Ruby) {
+            $pairs = [];
+            foreach ($node->getPairs() as $pair) {
+                $pairs[] = [
+                    'base' => $this->renderInlines($pair['base'], []),
+                    'annotation' => $this->renderInlines($pair['annotation'], []),
+                ];
+            }
+            $attrs['pairs'] = $pairs;
         }
 
         // Author attributes fill in around the structural ones; they never
@@ -943,7 +1046,31 @@ class ProseMirrorRenderer
         // refuses to promote - so letting it win here would hand the editor a
         // destination the document does not have, and writing that model back
         // out would make it the real one.
-        return $attrs + $this->authoredAttributesFor($node);
+        $authored = $this->authoredAttributesFor($node);
+        if ($node instanceof Div && $node->directiveKind() !== null) {
+            $classes = $node->getClassList();
+            array_shift($classes);
+            if ($classes === []) {
+                unset($authored['class']);
+                if (is_array($authored['carveAttrOrder'] ?? null)) {
+                    $order = [];
+                    foreach ($authored['carveAttrOrder'] as $slot) {
+                        if (is_string($slot) && $slot !== '.class') {
+                            $order[] = $slot;
+                        }
+                    }
+                    if ($order === []) {
+                        unset($authored['carveAttrOrder']);
+                    } else {
+                        $authored['carveAttrOrder'] = $order;
+                    }
+                }
+            } else {
+                $authored['class'] = $classes;
+            }
+        }
+
+        return $attrs + $authored;
     }
 
     /**
@@ -966,7 +1093,7 @@ class ProseMirrorRenderer
             if ($node instanceof Span && $key === 'abbr') {
                 $attrs['title'] = $value;
             } elseif ($key === 'id' || $key === 'class') {
-                $attrs[$key] = $value;
+                $attrs[$key] = $key === 'class' ? $node->getClassList() : $value;
             } else {
                 $keyValues[$key] = $value;
             }
@@ -1065,8 +1192,10 @@ class ProseMirrorRenderer
             if ($key === 'id') {
                 $parts[] = '#' . $value;
             } elseif ($key === 'class') {
-                foreach (preg_split('/\s+/', trim($value)) ?: [] as $class) {
-                    $parts[] = '.' . $class;
+                foreach ($node->getClassList() as $class) {
+                    $parts[] = preg_match('/^[A-Za-z0-9_][\w-]*$/D', $class) === 1
+                        ? '.' . $class
+                        : 'class="' . str_replace(['\\', '"'], ['\\\\', '\"'], $class) . '"';
                 }
             } else {
                 $parts[] = preg_match('/^[A-Za-z0-9_-]+$/', (string)$value) === 1
@@ -1149,6 +1278,7 @@ class ProseMirrorRenderer
             'table_cell',
             'definition_term',
             'caption',
+            'citation_definition',
         ], true);
     }
 }

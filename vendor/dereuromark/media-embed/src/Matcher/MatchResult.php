@@ -15,9 +15,18 @@ final class MatchResult {
 	 * @param array<string, mixed> $providerStub The matched provider configuration.
 	 */
 	public function __construct(
-		public readonly string $providerSlug,
-		public readonly array $matches,
-		public readonly array $providerStub,
+		/**
+         * @readonly
+         */
+        public string $providerSlug,
+		/**
+         * @readonly
+         */
+        public array $matches,
+		/**
+         * @readonly
+         */
+        public array $providerStub,
 	) {
 	}
 

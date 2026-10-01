@@ -28,7 +28,7 @@ class AttributeParser
      *
      * @param string $attrStr The attribute string (contents inside {})
      *
-     * @return array<string, string> Parsed attributes
+     * @return array<string, string|list<string>> Parsed attributes
      */
     public static function parse(string $attrStr): array
     {
@@ -40,7 +40,7 @@ class AttributeParser
      *
      * @param string $attrStr The attribute string to parse
      *
-     * @return array<string, string> Parsed attributes in source order
+     * @return array<string, string|list<string>> Parsed attributes in source order
      */
     public static function parseOrdered(string $attrStr): array
     {
@@ -50,13 +50,10 @@ class AttributeParser
     /**
      * Parse attribute string preserving source slot order.
      *
-     * @return array{attributes: array<string, string>, order: list<string>}
+     * @return array{attributes: array<string, string|list<string>>, order: list<string>}
      */
     public static function parseOrderedWithSlots(string $attrStr): array
     {
-        // Remove comments before parsing
-        $attrStr = self::removeComments($attrStr);
-
         $attributes = [];
         $order = [];
 
@@ -71,8 +68,8 @@ class AttributeParser
             // Group 3,4: key='single quoted value'
             . '(?:(?<=[ \t\r\n])|^)([a-zA-Z_][a-zA-Z0-9_-]*)=\'([^\'\\\\]*(?:\\\\.[^\'\\\\]*)*)\'|'
             // Group 5,6: key=unquoted (must end at whitespace/}/end, not invalid chars)
-            . '(?:(?<=[ \t\r\n])|^)([a-zA-Z_][a-zA-Z0-9_-]*)=([^ \t\r\n"\'{}]+)(?=[ \t\r\n]|}|$)|'
-            // Skip invalid unquoted values (e.g. key=foo/bar, 1=v) - consume but don't capture
+            . '(?:(?<=[ \t\r\n])|^)([a-zA-Z_][a-zA-Z0-9_-]*)=([^ \t\r\n"\'}|\\\\]+)(?=[ \t\r\n]|}|$)|'
+            // Skip invalid unquoted values (e.g. key=a|b, 1=v) - consume but don't capture
             . '(?:(?<=[ \t\r\n])|^)[a-zA-Z0-9_:-]+=[^ \t\r\n}]+|'
             // Group 7: .class shorthand
             . '\.([a-zA-Z0-9_][a-zA-Z0-9_-]*+)(?!:)|'
@@ -90,29 +87,23 @@ class AttributeParser
         foreach ($matches as $match) {
             if (($match[1] ?? '') !== '') {
                 // key="double quoted value"
-                $attributes[$match[1]] = self::processEscapes($match[2] ?? '');
-                $order[] = self::canonicalSlot($match[1]);
+                self::assignKeyValue($attributes, $order, $match[1], self::processEscapes($match[2] ?? ''));
             } elseif (($match[3] ?? '') !== '') {
                 // key='single quoted value'
-                $attributes[$match[3]] = self::processEscapes($match[4] ?? '');
-                $order[] = self::canonicalSlot($match[3]);
+                self::assignKeyValue($attributes, $order, $match[3], self::processEscapes($match[4] ?? ''));
             } elseif (($match[5] ?? '') !== '') {
                 // key=unquoted
-                $attributes[$match[5]] = $match[6] ?? '';
-                $order[] = self::canonicalSlot($match[5]);
+                self::assignKeyValue($attributes, $order, $match[5], $match[6] ?? '');
             } elseif (($match[7] ?? '') !== '') {
                 // .class shorthand - accumulate classes
-                $existing = $attributes['class'] ?? '';
-                $attributes['class'] = $existing !== '' ? $existing . ' ' . $match[7] : $match[7];
-                $order[] = '.class';
+                self::appendClassValue($attributes, $order, $match[7]);
             } elseif (($match[8] ?? '') !== '') {
                 // #id shorthand
                 $attributes['id'] = $match[8];
                 $order[] = '#id';
             } elseif (($match[9] ?? '') !== '') {
                 // boolean attribute
-                $attributes[$match[9]] = '';
-                $order[] = self::canonicalSlot($match[9]);
+                self::assignKeyValue($attributes, $order, $match[9], '');
             } elseif (($match['lang_sigil'] ?? '') === ':') {
                 $attributes['lang'] = $match['lang_tag'] ?? '';
                 $order[] = 'lang';
@@ -124,16 +115,65 @@ class AttributeParser
 
     private static function canonicalSlot(string $name): string
     {
-        return $name === 'id' ? '#id' : $name;
+        if ($name === 'id') {
+            return '#id';
+        }
+
+        return $name === 'class' ? '.class' : $name;
+    }
+
+    /**
+     * A `class` KEY-VALUE IS A SPELLING OF THE CLASS SLOT (`CARVE-P4-007`).
+     *
+     * `class=VALUE` and `.VALUE` are the same attribute, so the value joins the
+     * class slot in source order instead of replacing it: `{.b class=a}` is
+     * `class="b a"`, not `class="a"`. The two spellings stay distinct in SOURCE,
+     * because `.` reads the `explicit_identifier` a fence word does while a
+     * value reaches past it (markup-carve/carve#2435).
+     *
+     * @param array<string, string|list<string>> $attributes
+     * @param list<string> $order
+     * @param string $key
+     * @param string $value
+     */
+    private static function assignKeyValue(array &$attributes, array &$order, string $key, string $value): void
+    {
+        if ($key === 'class') {
+            self::appendClassValue($attributes, $order, $value);
+
+            return;
+        }
+
+        $attributes[$key] = $value;
+        $order[] = self::canonicalSlot($key);
+    }
+
+    /**
+     * Append to the class slot without de-duplicating (grammar PART 15).
+     *
+     * Each value stays one entry, including its whitespace and an empty value.
+     *
+     * @param array<string, string|list<string>> $attributes
+     * @param list<string> $order
+     * @param string $value
+     */
+    private static function appendClassValue(array &$attributes, array &$order, string $value): void
+    {
+        $order[] = '.class';
+        $attributes['class'] ??= [];
+        if (is_string($attributes['class'])) {
+            $attributes['class'] = [$attributes['class']];
+        }
+        $attributes['class'][] = $value;
     }
 
     /**
      * Parse attribute string and merge with existing attributes
      *
-     * @param array<string, string> $existing Existing attributes to merge with
+     * @param array<string, string|list<string>> $existing Existing attributes to merge with
      * @param string $attrStr The attribute string to parse
      *
-     * @return array<string, string> Merged attributes
+     * @return array<string, string|list<string>> Merged attributes
      */
     public static function parseAndMerge(array $existing, string $attrStr): array
     {
@@ -141,7 +181,7 @@ class AttributeParser
 
         // Special handling for class: merge rather than replace
         if (isset($parsed['class']) && isset($existing['class'])) {
-            $parsed['class'] = trim($existing['class'] . ' ' . $parsed['class']);
+            $parsed['class'] = array_merge((array)$existing['class'], (array)$parsed['class']);
         }
 
         return array_merge($existing, $parsed);
@@ -158,14 +198,11 @@ class AttributeParser
      */
     public static function applyToNode(Node $node, string $attrStr): void
     {
-        // Remove comments before parsing
-        $attrStr = self::removeComments($attrStr);
-
+        $attrStr = str_replace("\0", "\u{00A0}", $attrStr);
         // Single-pass regex that matches all token types in source order.
         // Order matters: quoted values and invalid unquoted values must be matched/skipped
         // first to prevent dots/hashes inside them from being matched as .class or #id.
-            // Unquoted values may contain any non-whitespace byte except
-            // quotes and braces.
+        // Unquoted values exclude quotes, closing braces, pipes and backslashes.
         // Explicit ids/classes admit an ASCII digit first. Keys do not; the
         // invalid-value skip also prevents numeric keys becoming PHP ints.
         $pattern = '/'
@@ -174,8 +211,8 @@ class AttributeParser
             // Group 3,4: key='single quoted value'
             . '(?:(?<=[ \t\r\n])|^)([a-zA-Z_][a-zA-Z0-9_-]*)=\'([^\'\\\\]*(?:\\\\.[^\'\\\\]*)*)\'|'
             // Group 5,6: key=unquoted (must end at whitespace/}/end, not invalid chars)
-            . '(?:(?<=[ \t\r\n])|^)([a-zA-Z_][a-zA-Z0-9_-]*)=([^ \t\r\n"\'{}]+)(?=[ \t\r\n]|}|$)|'
-            // Skip invalid unquoted values (e.g. key=foo/bar, 1=v) - consume but don't capture
+            . '(?:(?<=[ \t\r\n])|^)([a-zA-Z_][a-zA-Z0-9_-]*)=([^ \t\r\n"\'}|\\\\]+)(?=[ \t\r\n]|}|$)|'
+            // Skip invalid unquoted values (e.g. key=a|b, 1=v) - consume but don't capture
             // This prevents .bar from being matched as a class
             . '(?:(?<=[ \t\r\n])|^)[a-zA-Z0-9_:-]+=[^ \t\r\n}]+|'
             // Group 7: .class shorthand
@@ -193,13 +230,13 @@ class AttributeParser
         foreach ($matches as $match) {
             if (($match[1] ?? '') !== '') {
                 // key="double quoted value"
-                $node->setAttribute($match[1], self::processEscapes($match[2] ?? ''));
+                self::setOnNode($node, $match[1], self::processEscapes($match[2] ?? ''));
             } elseif (($match[3] ?? '') !== '') {
                 // key='single quoted value'
-                $node->setAttribute($match[3], self::processEscapes($match[4] ?? ''));
+                self::setOnNode($node, $match[3], self::processEscapes($match[4] ?? ''));
             } elseif (($match[5] ?? '') !== '') {
                 // key=unquoted
-                $node->setAttribute($match[5], $match[6] ?? '');
+                self::setOnNode($node, $match[5], $match[6] ?? '');
             } elseif (($match[7] ?? '') !== '') {
                 // .class shorthand -- source-order, no de-dup (§15).
                 $node->appendClass($match[7]);
@@ -208,7 +245,7 @@ class AttributeParser
                 $node->setAttribute('id', $match[8]);
             } elseif (($match[9] ?? '') !== '') {
                 // boolean attribute
-                $node->setAttribute($match[9], '');
+                self::setOnNode($node, $match[9], '');
             } elseif (($match['lang_sigil'] ?? '') === ':') {
                 $node->setAttribute('lang', $match['lang_tag'] ?? '');
             }
@@ -216,21 +253,28 @@ class AttributeParser
     }
 
     /**
-     * Whether the WHOLE payload between `{...}` is valid attribute syntax.
-     *
-     * Strips every recognized token (quoted key=value, comments, unquoted
-     * key=value, .class, #id, boolean); if anything non-whitespace remains the
-     * block is invalid and must stay literal (§14). Explicit id/class names may
-     * start with an ASCII digit; keys may not. A hyphen-first or COLON-bearing
-     * name invalidates the whole block even mixed with valid tokens. A colon is still legal inside an
-     * unquoted VALUE (`{k=a:b}`), which `unquoted_value` admits.
+     * The node half of assignKeyValue(): a `class` key-value joins the class
+     * slot rather than replacing it (`CARVE-P4-007`).
      */
+    private static function setOnNode(Node $node, string $key, string $value): void
+    {
+        if ($key !== 'class') {
+            $node->setAttribute($key, $value);
+
+            return;
+        }
+
+        $node->appendClass($value);
+    }
 
     /**
      * PART 4: THE INLINE INTERIOR IS SPACE-ONLY (markup-carve/carve#906).
      */
     public static function inlineInteriorIsSpaceOnly(string $attrStr): bool
     {
+        if (strpbrk($attrStr, "\t\r\n") === false) {
+            return true;
+        }
         $length = strlen($attrStr);
         $quote = null;
         for ($i = 0; $i < $length; $i++) {
@@ -294,7 +338,6 @@ class AttributeParser
             ' ',
             $attrStr,
         ) ?? $attrStr;
-        $rest = self::removeComments($rest);
         // See isValidAttrPayload(): PART 7's four characters, not PHP's default
         // trim charlist (markup-carve/carve#963).
         if (trim($rest, StringUtil::WHITESPACE_CHARS) === '') {
@@ -302,7 +345,7 @@ class AttributeParser
         }
         $patterns = [
             '/(?:(?<=[ \t\r\n])|^):(?:[a-zA-Z0-9]{1,8}(?:-[a-zA-Z0-9]{1,8})*)?(?=[ \t\r\n]|$)/',
-            '/(?:(?<=[ \t\r\n])|^)[a-zA-Z_][a-zA-Z0-9_-]*=[^ \t\r\n"\'{}]+/',
+            '/(?:(?<=[ \t\r\n])|^)[a-zA-Z_][a-zA-Z0-9_-]*=[^ \t\r\n"\'}|\\\\]+/',
             '/\.[a-zA-Z0-9_][a-zA-Z0-9_-]*+(?!:)/',
             '/#[a-zA-Z0-9_][a-zA-Z0-9_-]*+(?!:)/',
             '/(?:(?<=[ \t\r\n])|^)[a-zA-Z][a-zA-Z0-9_-]*(?=[ \t\r\n]|$)/',
@@ -403,91 +446,6 @@ class AttributeParser
             }
 
             $result .= $char;
-            $i++;
-        }
-
-        return $result;
-    }
-
-    /**
-     * Remove comments from attribute string
-     *
-     * Supports two comment styles:
-     * - Inline: % comment % (removed entirely)
-     * - Trailing: % to end of string (removed)
-     *
-     * Comments are only recognized outside of quoted strings.
-     * For example, title="100% done" keeps the % as part of the value.
-     */
-    protected static function removeComments(string $attrStr): string
-    {
-        $result = '';
-        $length = strlen($attrStr);
-        $i = 0;
-        $inComment = false;
-
-        while ($i < $length) {
-            $char = $attrStr[$i];
-
-            // Handle quoted strings - copy them verbatim (including any % inside)
-            if ($char === '"' || $char === "'") {
-                $quote = $char;
-                $result .= $char;
-                $i++;
-
-                // Copy until closing quote, handling escapes
-                while ($i < $length) {
-                    $c = $attrStr[$i];
-                    if ($c === '\\' && $i + 1 < $length) {
-                        // Escape sequence - copy both characters
-                        $result .= $c . $attrStr[$i + 1];
-                        $i += 2;
-                    } elseif ($c === $quote) {
-                        // Closing quote
-                        $result .= $c;
-                        $i++;
-
-                        break;
-                    } else {
-                        $result .= $c;
-                        $i++;
-                    }
-                }
-
-                continue;
-            }
-
-            // Handle comments (only outside quotes)
-            if ($char === '%') {
-                if ($inComment) {
-                    // End of inline comment
-                    $inComment = false;
-                    $i++;
-
-                    continue;
-                }
-
-                // Check if this is start of inline comment (has closing %)
-                $closePos = strpos($attrStr, '%', $i + 1);
-                if ($closePos !== false) {
-                    // Check if there's a quote before the closing % (would mean % is in a value)
-                    $inlineContent = substr($attrStr, $i + 1, $closePos - $i - 1);
-                    if (strpos($inlineContent, '"') === false && strpos($inlineContent, "'") === false) {
-                        // Inline comment - skip to closing %
-                        $inComment = true;
-                        $i++;
-
-                        continue;
-                    }
-                }
-
-                // Trailing comment - skip rest of string
-                break;
-            }
-
-            if (!$inComment) {
-                $result .= $char;
-            }
             $i++;
         }
 

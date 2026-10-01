@@ -17,6 +17,7 @@ use MarkupCarve\Carve\Parser\Block\TableParser;
 use MarkupCarve\Carve\Renderer\CarveRenderer;
 use MarkupCarve\Carve\Renderer\HtmlRenderer;
 use RuntimeException;
+use SplObjectStorage;
 use Throwable;
 
 /**
@@ -136,6 +137,37 @@ class HtmlToCarve
     protected const ACTIVE_ELEMENTS = ['script', 'style', 'template', 'noscript'];
 
     /**
+     * Inline-only slots whose block children are flattened into the slot.
+     *
+     * @var list<string>
+     */
+    protected const INLINE_SLOT_ELEMENTS = [
+        'a', 'abbr', 'b', 'cite', 'code', 'del', 'dfn', 'em', 'i', 'ins',
+        'kbd', 'mark', 'q', 's', 'samp',
+        'span', 'strike', 'strong', 'sub', 'sup', 'time', 'u', 'var', 'h1', 'h2',
+        'h3', 'h4', 'h5', 'h6',
+    ];
+
+    /**
+     * Elements an HTML parser reads the content of as TEXT rather than as
+     * markup, so nothing inside them can fire.
+     *
+     * The HTML tokenizer's raw-text and RCDATA sets, minus the four
+     * `ACTIVE_ELEMENTS` above, which never reach a walk that asks this.
+     *
+     * @var list<string>
+     */
+    protected const TEXT_CONTENT_ELEMENTS = ['textarea', 'iframe', 'title', 'xmp', 'noembed', 'noframes', 'plaintext'];
+
+    /**
+     * A `url(...)` argument in a CSS declaration value, with the quotes CSS
+     * allows around it stripped.
+     *
+     * @var string
+     */
+    protected const CSS_URL_ARGUMENT = '/url\(\s*(?:"([^"]*)"|\'([^\']*)\'|([^)]*?))\s*\)/i';
+
+    /**
      * Elements that write something with no text of their own to write.
      *
      * The companion to `ACTIVE_ELEMENTS` for `writesNothing()`: an empty
@@ -228,30 +260,9 @@ class HtmlToCarve
     /**
      * An element the renderer names not at all - see `derivedElementNaming()`.
      *
-     * @var array{role: list<string>, aria-label: list<string>}
+     * @var array{aria-label: list<string>}
      */
-    protected const DERIVES_NOTHING = ['role' => [], 'aria-label' => []];
-
-    /**
-     * The roles a tab set or a code group is written with.
-     *
-     * TWO SPELLINGS OF ONE SHAPE: `TabsExtension` and `CodeGroupExtension` put
-     * `group` on the wrapper under their CSS mode and `tablist` under their
-     * ARIA one. Which mode produced a document is not readable from it, so both
-     * are the renderer's.
-     *
-     * @var list<string>
-     */
-    protected const DERIVED_GROUP_ROLES = ['group', 'tablist'];
-
-    /**
-     * The roles a tab or code-group PANEL is written with, the same two modes
-     * apart: `group` beside a name the CSS mode reads off the panel's own
-     * control, `tabpanel` beside the `aria-labelledby` the ARIA mode writes.
-     *
-     * @var list<string>
-     */
-    protected const DERIVED_PANEL_ROLES = ['group', 'tabpanel'];
+    protected const DERIVES_NOTHING = ['aria-label' => []];
 
     /**
      * When true, trust and re-emit a `data-djot-src` round-trip attribute on the
@@ -302,6 +313,8 @@ class HtmlToCarve
     protected string $importAdapter = 'generic';
 
     protected int $maxDiagnostics = 1000;
+
+    protected bool $usedStoredRoundTripSource = false;
 
     /**
      * @param bool $trustedRoundTrip
@@ -362,7 +375,12 @@ class HtmlToCarve
      */
     public function convertWithReport(string $html): HtmlImportResult
     {
-        $carve = $this->convert($html);
+        $this->captureImportIdentity = true;
+        try {
+            $carve = $this->convert($html);
+        } finally {
+            $this->captureImportIdentity = false;
+        }
 
         // Handed to the walk through a property rather than an argument:
         // `inspectImportLoss()` is protected on a non-final class, so a
@@ -371,11 +389,12 @@ class HtmlToCarve
         // time - which no test of behavior catches, because the class never
         // loads.
         $this->inspectedCarve = $carve;
+        $this->emittedHasRawHtml = null;
 
         try {
             $diagnostics = $this->inspectImportLoss($html);
         } finally {
-            $this->inspectedCarve = null;
+            $this->releaseImportInspection();
         }
 
         return new HtmlImportResult(
@@ -384,6 +403,38 @@ class HtmlToCarve
             $this->importAdapter,
             $diagnostics,
         );
+    }
+
+    private function releaseImportInspection(): void
+    {
+        $this->inspectedContentKey = null;
+        $this->inspectedCarve = null;
+        $this->emittedHasRawHtml = null;
+        $this->builtImportDocument = null;
+        $this->summaryImportTitles = null;
+        $this->keptRawImportElements = null;
+        $this->droppedEmptyImportElements = null;
+        $this->droppedEmptyImportHeadings = null;
+        $this->urlListImportCarriers = null;
+        $this->droppedBlankImportRows = null;
+        $this->mergedImportDefinitionLists = null;
+        $this->flattenedImportSummaryBlocks = null;
+        $this->entrylessImportDefinitionLists = [];
+        $this->displacedImportFigureAttributes = [];
+    }
+
+    private function captureBuiltImport(HtmlImportSession $session): void
+    {
+        $this->builtImportDocument = $session->builtDocument;
+        $this->summaryImportTitles = $session->summaryTitles;
+        $this->keptRawImportElements = $session->keptRawElements;
+        $this->droppedEmptyImportElements = $session->droppedEmptyElements;
+        $this->droppedEmptyImportHeadings = $session->droppedEmptyHeadings;
+        $this->urlListImportCarriers = $session->urlListCarriers;
+        $this->droppedBlankImportRows = $session->droppedBlankTableRows;
+        $this->mergedImportDefinitionLists = $session->mergedDefinitionLists;
+        $this->flattenedImportSummaryBlocks = $session->flattenedSummaryBlocks;
+        $this->displacedImportFigureAttributes = $session->displacedFigureAttributes;
     }
 
     public function convertWithFidelityReport(string $html): MigrationResult
@@ -400,108 +451,35 @@ class HtmlToCarve
      */
     public function convertToAstWithReport(string $html): HtmlImportAstResult
     {
-        $source = $this->convertWithReport($html);
         $normalized = $this->normalizeHtmlForDirectAst($html);
+        $builder = new HtmlAstBuilder(
+            $this->listTableForBlockCells,
+            $this->importMode,
+            $this->trustedRoundTrip,
+            false,
+            $this->alignmentClasses,
+            $this->labels,
+        );
+        $result = $builder->buildResult($normalized, strlen($html));
+        try {
+            $this->astImportSession = $result->session;
+            $this->captureBuiltImport($result->session);
+            $this->usedStoredRoundTripSource = $this->trustedRoundTrip && $this->singleStoredRoundTripSource($normalized) !== null;
+            $this->inspectedAst = $result;
+            $diagnostics = $this->inspectImportLoss($html);
+        } finally {
+            $this->astImportSession = null;
+            $this->inspectedAst = null;
+            $this->inspectedAstHtml = null;
+            $this->releaseImportInspection();
+        }
 
         return new HtmlImportAstResult(
-            self::withoutTheWriter((new HtmlAstBuilder(
-                $this->listTableForBlockCells,
-                $this->importMode,
-                $this->trustedRoundTrip,
-                false,
-                $this->alignmentClasses,
-                $this->labels,
-            ))->build($normalized, strlen($html))),
-            $source->mode,
-            $source->adapter,
-            $source->diagnostics,
+            $result->publicTree(),
+            $this->importMode,
+            $this->importAdapter,
+            $diagnostics,
         );
-    }
-
-    /**
-     * @param array<string, mixed> $tree
-     *
-     * @return array<string, mixed>
-     */
-    private static function withoutTheWriter(array $tree): array
-    {
-        foreach ($tree as $key => $value) {
-            $tree[$key] = self::asPublished($value);
-        }
-
-        return $tree;
-    }
-
-    /**
-     * One value of the encoded tree, with the writer's escapes undone.
-     *
-     * ON THE ENCODED TREE rather than the node model, and recursing over LISTS
-     * rather than over a roster of container keys: every container spells its
-     * children under its own name - `children`, `items`, `rows`, `cells` - and
-     * a roster is what would rot. A table cell and a span are reached by the
-     * same lines that reach a paragraph.
-     *
-     * @param mixed $value
-     *
-     * @return mixed
-     */
-    private static function asPublished(mixed $value): mixed
-    {
-        if (!is_array($value)) {
-            return $value;
-        }
-        $arrayIsListFunction = function (array $array): bool {
-            if (function_exists('array_is_list')) {
-                return array_is_list($array);
-            }
-            if ($array === []) {
-                return true;
-            }
-            $current_key = 0;
-            foreach ($array as $key => $noop) {
-                if ($key !== $current_key) {
-                    return false;
-                }
-                ++$current_key;
-            }
-            return true;
-        };
-        if ($arrayIsListFunction($value)) {
-            $out = [];
-            foreach ($value as $entry) {
-                $entry = self::asPublished($entry);
-                if (is_array($entry) && ($entry['type'] ?? null) === 'escaped_text') {
-                    $escaped = $entry['value'] ?? '';
-                    $entry = ['type' => 'text', 'value' => is_string($escaped) ? $escaped : ''];
-                }
-                $last = $out === [] ? null : array_key_last($out);
-                $previous = $last === null ? null : $out[$last];
-                if (
-                    $last !== null
-                    && is_array($entry)
-                    && ($entry['type'] ?? null) === 'text'
-                    && is_array($previous)
-                    && ($previous['type'] ?? null) === 'text'
-                ) {
-                    $head = $previous['value'] ?? '';
-                    $tail = $entry['value'] ?? '';
-                    $out[$last] = [
-                        'type' => 'text',
-                        'value' => (is_string($head) ? $head : '') . (is_string($tail) ? $tail : ''),
-                    ];
-
-                    continue;
-                }
-                $out[] = $entry;
-            }
-
-            return $out;
-        }
-        foreach ($value as $key => $inner) {
-            $value[$key] = self::asPublished($inner);
-        }
-
-        return $value;
     }
 
     /**
@@ -521,23 +499,31 @@ class HtmlToCarve
     {
         // Built on first demand, from the output of THIS conversion, and only
         // if the walk actually reaches a question that needs it.
+        $this->inspectedContentKey = null;
         $this->survivingImportAttributes = null;
         $this->emittedImportValues = [];
 
-        $isDocument = preg_match('/^\s*(<!doctype|<html|<body)/i', $html) === 1;
-        $wrapped = $isDocument ? $html : '<div>' . $html . '</div>';
-        $doc = new DOMDocument();
-        $doc->encoding = 'UTF-8';
-        libxml_use_internal_errors(true);
-        $doc->loadHTML('<?xml encoding="UTF-8">' . $wrapped, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
-        libxml_clear_errors();
+        if ($this->usedStoredRoundTripSource) {
+            // No HTML descendants were imported; the stored source was returned verbatim.
+            return [];
+        }
+
+        $isDocument = HtmlDomLoader::isDocument($html);
+        $doc = $this->builtImportDocument;
+        if ($doc === null) {
+            $doc = $isDocument ? HtmlDomLoader::load($html) : HtmlDomLoader::fragment($html, 'div');
+            $this->normalizeAdapterFootnotes($doc);
+        }
 
         $diagnostics = [];
-        $root = $doc->documentElement ?? $doc;
+        $root = $this->builtImportDocument !== null
+            ? ($doc->getElementsByTagName('carve-import-root')->item(0) ?? $doc->documentElement ?? $doc)
+            : ($doc->documentElement ?? $doc);
 
         try {
             if ($isDocument) {
-                $this->inspectImportDocumentContainers($root, $diagnostics);
+                $document = HtmlDomLoader::load($html);
+                $this->inspectImportDocumentContainers($document->documentElement ?? $document, $diagnostics);
             }
             $this->inspectImportNodes($this->importTopLevelNodes($root, $isDocument), '', $diagnostics);
         } finally {
@@ -547,6 +533,7 @@ class HtmlToCarve
             // the pool before rebuilding it. `finally`, so a throwing walk
             // cannot leave one behind. The observation read off the same
             // render goes with it, for the same reason.
+            $this->inspectedContentKey = null;
             $this->survivingImportAttributes = null;
             $this->emittedImportValues = [];
         }
@@ -557,8 +544,8 @@ class HtmlToCarve
     /**
      * The nodes a reported path counts from.
      *
-     * A path names the fragment the importer was handed, so neither the `<div>`
-     * this method's caller wraps a fragment in to give libxml a single root nor
+     * Content paths omit the import wrapper and document containers. Neither
+     * the `<div>` root created for fragment inspection nor
      * an authored `<html>`/`<head>`/`<body>` may appear in one: the wrapper is
      * the importer's own invention, and the document elements are a shape the
      * other engines' fragment parser never builds. Both are removed here, so
@@ -576,7 +563,7 @@ class HtmlToCarve
     {
         $top = [];
         foreach ($root->childNodes as $child) {
-            $tag = $child instanceof DOMElement ? strtolower($child->tagName) : '';
+            $tag = $child instanceof DOMElement ? strtolower(HtmlDomLoader::elementName($child)) : '';
             if ($isDocument && ($tag === 'head' || $tag === 'body')) {
                 foreach ($child->childNodes as $inner) {
                     $top[] = $inner;
@@ -609,6 +596,28 @@ class HtmlToCarve
         $index = 0;
         foreach ($nodes as $child) {
             $index++;
+            if ($child instanceof DOMComment && HtmlAstBuilder::commentBreaksACellRow($child, $this->listTableForBlockCells)) {
+                $this->addImportDiagnostic(
+                    $diagnostics,
+                    'element-dropped',
+                    'Dropped an HTML comment in a table cell: its text holds a line break, and a table row is one line',
+                    'warning',
+                    $parentPath . '/comment()[' . $index . ']',
+                );
+
+                continue;
+            }
+            if ($child instanceof DOMComment && HtmlAstBuilder::commentBreaksAHeadingLine($child)) {
+                $this->addImportDiagnostic(
+                    $diagnostics,
+                    'element-dropped',
+                    'Dropped an HTML comment in a heading: its text holds a line break, and a heading is one line',
+                    'warning',
+                    $parentPath . '/comment()[' . $index . ']',
+                );
+
+                continue;
+            }
             if ($child instanceof DOMComment) {
                 // AN HTML COMMENT WITH NO INLINE SPELLING IS DROPPED, and this
                 // is where the row for it is added (`markup-carve/carve#1709`).
@@ -618,7 +627,7 @@ class HtmlToCarve
                 // ORDER - and `docs/html-import.md` orders the report by the
                 // position of the losing node, not by when the row was built.
                 if (
-                    !$this->commentStandsAmongBlocks($child)
+                    (!$this->commentStandsAmongBlocks($child) || $this->commentSitsInACell($child))
                     && $this->commentHasNoInlineSpelling($child->textContent)
                 ) {
                     $why = str_contains($child->textContent, '%}')
@@ -639,7 +648,7 @@ class HtmlToCarve
             if (!$child instanceof DOMElement) {
                 continue;
             }
-            if (in_array(strtolower($child->tagName), $skipTags, true)) {
+            if (in_array(strtolower(HtmlDomLoader::elementName($child)), $skipTags, true)) {
                 continue;
             }
             $this->inspectImportNode($child, $this->importChildPath($parentPath, $child, $index), $diagnostics);
@@ -655,7 +664,7 @@ class HtmlToCarve
      */
     protected function importChildPath(string $parentPath, DOMElement $node, int $index): string
     {
-        return $parentPath . '/' . strtolower($node->tagName) . '[' . $index . ']';
+        return $parentPath . '/' . strtolower(HtmlDomLoader::elementName($node)) . '[' . $index . ']';
     }
 
     /**
@@ -668,171 +677,99 @@ class HtmlToCarve
         if (!$node instanceof DOMElement) {
             return;
         }
-        $tag = strtolower($node->tagName);
+        $tag = strtolower(HtmlDomLoader::elementName($node));
+        $parent = $node->parentNode;
+        if (
+            $parent instanceof DOMElement
+            && in_array(strtolower(HtmlDomLoader::elementName($parent)), ['head', 'body'], true)
+            && $this->keptRawImportElements !== null
+            && isset($this->keptRawImportElements[$parent])
+        ) {
+            $keptTag = strtolower(HtmlDomLoader::elementName($parent));
+            $this->inspectImportAttributeList($node, $tag, $path, $diagnostics, true, $keptTag);
+            $this->inspectPreservedDescendants($node, $keptTag, $path, $diagnostics);
+
+            return;
+        }
+        if ($this->flattenedImportSummaryBlocks !== null && isset($this->flattenedImportSummaryBlocks[$node])) {
+            $this->addImportDiagnostic($diagnostics, 'element-unwrapped', 'Unwrapped unsupported <' . $tag . '> element', 'info', $path);
+            foreach ($node->attributes as $attribute) {
+                $this->addImportDiagnostic(
+                    $diagnostics,
+                    'attribute-dropped',
+                    'Dropped ' . HtmlDomLoader::attributeName($attribute) . ' with the unwrapped <' . $tag . '>: there is no element left to carry it',
+                    'info',
+                    $path,
+                );
+            }
+            $this->inspectImportChildren($node, $tag, $path, $diagnostics);
+
+            return;
+        }
         if ($tag === 'input' && $this->directAstConsumesCheckbox($node)) {
             $this->consumedCheckboxInputs[$path] = true;
+            if ($this->checkboxStandsInAnOrderedItem($node)) {
+                $this->orderedTaskCheckboxInputs[$path] = true;
+            }
         }
         if (in_array($tag, self::ACTIVE_ELEMENTS, true)) {
             $this->addImportDiagnostic($diagnostics, 'element-dropped', 'Dropped active <' . $tag . '> element', 'warning', $path);
 
             return;
         }
-
-        $parent = $node->parentNode;
-        if (
-            $parent instanceof DOMElement
-            && $this->formattingKind($node) !== null
-            && $this->formattingKind($node) === $this->formattingKind($parent)
-        ) {
-            $this->addImportDiagnostic(
-                $diagnostics,
-                'structure-unspellable',
-                'Unwrapped a span inside a span of the same kind, which has no Carve spelling',
-                'warning',
-                $path,
-            );
-        }
-
-        if (
-            $tag !== 'colgroup'
-            && !($tag === 'math' && $node->attributes->length === 0)
-            && $this->directAstRawPreserves($node)
-        ) {
-            $this->inspectImportAttributeList($node, $tag, $path, $diagnostics, true);
-            // The figure says WHY in its own words, matching carve-js: it is
-            // not an unsupported element - Carve has figures - it is a figure
-            // around a target no `^ ` line reproduces.
-            $this->addImportDiagnostic(
-                $diagnostics,
-                'raw-preserved',
-                $tag === 'figure'
-                    ? 'Preserved a <figure> as raw HTML: no Carve spelling reproduces a figure around this target'
-                    : 'Preserved unsupported <' . $tag . '> element as raw HTML',
-                'warning',
-                $path,
-            );
-
-            return;
-        }
-
-        if ($tag === 'colgroup' && $this->isDirectTableChild($node)) {
-            $this->addImportDiagnostic(
-                $diagnostics,
-                'element-dropped',
-                'Dropped <colgroup>: Carve has no column model, and a table\'s columns are only the cells its rows carry',
-                'warning',
-                $path,
-            );
-
-            return;
-        }
-
-        if (
-            $tag === 'tr'
-            && $this->directAstBlankTableRow($node)
-        ) {
-            $this->addImportDiagnostic(
-                $diagnostics,
-                'structure-unspellable',
-                'Dropped a row whose every cell is empty: Carve reads such a row as text',
-                'warning',
-                $path,
-            );
-            if ($this->directAstBlankRowDropsCaption($node)) {
-                $this->addImportDiagnostic($diagnostics, 'element-dropped', 'Dropped a caption whose table has no row left', 'warning', $path);
-            }
-        }
-
-        if ($this->directAstUnwraps($node)) {
-            $hasContent = $this->directAstHasSurvivingContent($node);
-            if ($hasContent) {
-                $this->addImportDiagnostic(
-                    $diagnostics,
-                    'element-unwrapped',
-                    'Unwrapped unsupported <' . $tag . '> element',
-                    'info',
-                    $path,
-                );
-            } else {
-                $this->addImportDiagnostic(
-                    $diagnostics,
-                    'element-dropped',
-                    'Dropped empty <' . $tag . '> element',
-                    'warning',
-                    $path,
-                );
-            }
-        }
-
-        if ($tag === 'figure' && $this->directAstFigureOutcome($node) === 'table-rebuild') {
-            $this->addImportDiagnostic(
-                $diagnostics,
-                'structure-unspellable',
-                'A figure wrapping a table has no Carve spelling; the caption is written on the table, '
-                    . 'which renders <caption> inside it',
-                'warning',
-                $path,
-            );
-        }
-
-        if (
-            $tag === 'figcaption'
-            && $node->parentNode instanceof DOMElement
-            && strtolower($node->parentNode->tagName) === 'figure'
-            && $this->directAstFigureOutcome($node->parentNode) === 'table-detach'
-        ) {
+        if ($tag === 'dl' && $this->mergedImportDefinitionLists !== null && isset($this->mergedImportDefinitionLists[$node])) {
             $this->addImportDiagnostic(
                 $diagnostics,
                 'element-unwrapped',
-                'Detached a <figcaption> into a paragraph after the table: the table\'s own <caption> fills '
-                    . "Carve's one caption slot, so the figure's caption keeps its text and loses its role",
-                'warning',
-                $path,
-            );
-        }
-
-        if (
-            $tag === 'figure'
-            && $this->directAstFigureOutcome($node) === 'unwrap'
-        ) {
-            $this->addImportDiagnostic(
-                $diagnostics,
-                'element-unwrapped',
-                'Unwrapped unsupported <figure> element',
+                'Merged <dl> into the definition list before it: Carve source has no boundary between two adjacent definition lists',
                 'info',
                 $path,
             );
         }
+        if ($tag === 'dl' && HtmlAstBuilder::leadingTermlessDescriptions($node) === HtmlAstBuilder::definitionListEntries($node)) {
+            // No entry is left to write, so the list's own attributes go too.
+            foreach ($this->spelledAttributeNames($node) as $name) {
+                $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped ' . $name . ' on <dl>: a definition list holding no entry is not written', 'warning', $path);
+            }
+            $this->entrylessImportDefinitionLists[$path] = true;
+        }
+        $list = $tag === 'dd' ? $this->enclosingDefinitionList($node) : null;
+        if ($list !== null && in_array($node, HtmlAstBuilder::leadingTermlessDescriptions($list), true)) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-unwrapped',
+                'A <dd> with no <dt> before it kept its content but not its role: it is emitted as blocks ahead of the definition list',
+                'warning',
+                $path,
+            );
+        }
+        if ($tag === 'img' && HtmlAstBuilder::isDroppedFormulaImage($node)) {
+            $this->addImportDiagnostic($diagnostics, 'element-dropped', 'Dropped <img>: the fallback image of a formula imported as math', 'info', $path);
+
+            return;
+        }
+        if ($tag === 'ruby' && !($this->importMode === 'roundtrip' && $this->rubyHasNoDirectAnnotation($node))) {
+            $this->inspectRubyImport($node, $path, $diagnostics);
+
+            return;
+        }
+
+        if ($this->inspectImportNodeStructure($node, $tag, $path, $diagnostics)) {
+            return;
+        }
 
         $outerConsumedCheckbox = $this->inspectedConsumedCheckbox;
+        $outerOrderedTaskCheckbox = $this->inspectedOrderedTaskCheckbox;
         $this->inspectedConsumedCheckbox = $tag === 'input' && isset($this->consumedCheckboxInputs[$path])
+            ? $path
+            : null;
+        $this->inspectedOrderedTaskCheckbox = $tag === 'input' && isset($this->orderedTaskCheckboxInputs[$path])
             ? $path
             : null;
 
         try {
-            // THE ELEMENT'S OWN OUTCOME IS REPORTED FIRST, ahead of the rows
-            // naming what it carried. A consumer reads the rows in order, and
-            // in the other order it was told what happened to a `<video>`'s
-            // `src` before it was told the `<video>` was gone - attributes
-            // reported against an element nothing had yet said anything about
-            // (carve-php#1737).
-            //
-            // This was the last site in this file writing the element row
-            // AFTER the attribute rows. Every other one - the sectioning
-            // wrappers, the unwrapped figures, the active elements, a
-            // `<colgroup>`, an orphan caption - already reports the element
-            // first, and both sibling engines report the element first for
-            // every one of these shapes too.
-            //
-            // THE TWO BUDGETS ARE INDEPENDENT, which is what makes the order a
-            // free choice rather than a behavior change: the element question
-            // spends from `emittedImportValues` and the attribute questions
-            // spend from `survivingImportAttributes`, so neither can consume
-            // the other's survivor whichever runs first.
+            // Report the element first; element and attribute checks use separate survivor budgets.
             if ($tag === 'q') {
-                // Its own arm because neither generic answer fits: an empty
-                // `<q>` still leaves marks behind, so it is not a drop, and the
-                // marks are not span metadata.
                 $this->addImportDiagnostic(
                     $diagnostics,
                     'element-unwrapped',
@@ -840,38 +777,79 @@ class HtmlToCarve
                     'info',
                     $path,
                 );
+            } elseif ($this->inspectedOrderedTaskCheckbox !== null && $this->astImportSession === null) {
+                // The row the box's own loss owes, in place of the element and
+                // attribute rows it would otherwise spend: a Carve task marker
+                // is spelled behind a bullet only, so the characters survive and
+                // the task-item semantics do not (carve-php#2381). Named at the
+                // `<input>`'s own path, the way carve-rs#1904 pinned it. The
+                // message is the Markdown entry point's, pinned for both by the
+                // import contract (carve-js#2062).
+                $this->addImportDiagnostic(
+                    $diagnostics,
+                    'structure-unspellable',
+                    self::ORDERED_TASK_ITEM_UNSPELLABLE,
+                    'warning',
+                    $path,
+                );
             } elseif (!$this->isKnownImportElement($tag) && $tag !== 'math') {
                 $this->reportImportElementOutcome($node, $tag, $path, $diagnostics);
             }
 
-            $this->inspectImportAttributes($node, $tag, $path, $diagnostics);
+            // A `<math>` with no TeX leaves as text or not at all, and its one
+            // row covers the attributes riding on it.
+            $mathLeaves = $tag === 'math' && !$this->trustedRoundTrip && $this->resolveMathTex($node)['tier'] === 4;
+            // No item, no list: its one row covers the attributes it would have
+            // written (carve#2367); a refused one keeps its own row.
+            $emptyList = in_array($tag, ['ul', 'ol'], true) && !$this->hasListItemChild($node);
+            if ($emptyList) {
+                $this->addImportDiagnostic($diagnostics, 'element-dropped', 'Dropped <' . $tag . '> holding no item', 'warning', $path);
+            }
+            $whitespaceOnly = $tag === 'p' && $this->holdsOnlyLayoutCharacters($node);
+            $emptyParagraph = $tag === 'p' && !$whitespaceOnly && isset($this->droppedEmptyImportElements[$node]);
+            if ($emptyParagraph) {
+                $this->addImportDiagnostic($diagnostics, 'element-dropped', 'Dropped <p> holding no content', 'warning', $path);
+            }
+            $emptyHeading = isset($this->droppedEmptyImportHeadings[$node]);
+            if ($emptyHeading) {
+                $this->addImportDiagnostic(
+                    $diagnostics,
+                    'element-dropped',
+                    $this->holdsOnlyLayoutCharacters($node)
+                        ? 'Dropped whitespace-only <' . $tag . '> holding no content character'
+                        : 'Dropped <' . $tag . '> holding no content',
+                    'warning',
+                    $path,
+                );
+            }
+            if ($tag === 'span' && isset($this->droppedEmptyImportElements[$node])) {
+                $this->addImportDiagnostic($diagnostics, 'element-dropped', 'Dropped empty <span> element', 'warning', $path);
+            }
+            if (!$mathLeaves) {
+                $this->coveredImportAttributes = $emptyList || $emptyParagraph || $emptyHeading || $whitespaceOnly ? $this->spelledAttributeNames($node) : [];
+                try {
+                    $this->inspectImportAttributes($node, $tag, $path, $diagnostics);
+                } finally {
+                    $this->coveredImportAttributes = [];
+                }
+            }
         } finally {
             $this->inspectedConsumedCheckbox = $outerConsumedCheckbox;
+            $this->inspectedOrderedTaskCheckbox = $outerOrderedTaskCheckbox;
         }
 
         if ($tag === 'math') {
-            // Report the element, then stop - AFTER the attribute loop above,
-            // so a `<math onclick=...>` still reports its handler. What stops
-            // is the descent: the token stream below is consumed whole rather
-            // than unwrapped, and walking it produced a row per `<mi>` and
-            // `<mn>` claiming span metadata that is never emitted, with none
-            // of those rows naming `<math>` as the thing at stake.
+            // Check attributes first, then consume math descendants as one unit.
             $this->inspectMath($node, $path, $diagnostics);
 
             return;
         }
 
+        if ($tag === 'figcaption' && HtmlAstBuilder::isOrphanFigcaption($node) && $this->importContentSurvived($node)) {
+            $this->addImportDiagnostic($diagnostics, 'element-unwrapped', 'Unwrapped unsupported <figcaption> element', 'info', $path);
+        }
+
         if ($this->isOrphanImportCaption($node, $tag) && !$this->importContentSurvived($node)) {
-            // A CAPTION WITH NOTHING TO CAPTION. Both tags are mapped, and
-            // correctly so - inside their own container they come through - so
-            // the outcome above is never asked of them and the walk went on to
-            // their children. The writer has no slot for this one, so its text
-            // left the document and the report had no arm that fired
-            // (carve-php#1386).
-            //
-            // Reported and then STOPPED, like the other drops above it: the
-            // element went and everything under it went with it, so a row per
-            // descendant would name losses inside a loss already reported.
             $this->addImportDiagnostic(
                 $diagnostics,
                 'element-dropped',
@@ -888,11 +866,6 @@ class HtmlToCarve
         }
 
         if ($tag === 'details' && $this->isInsideTableCell($node)) {
-            // A pipe-table cell is one line of inline content, so the colon
-            // fence a disclosure needs cannot open inside one and the whole
-            // container degrades to its text (carve-php#1164). The degradation
-            // stands - a cell has no lines to give it - but the disclosure
-            // going missing is worth a line in the report.
             $this->addImportDiagnostic(
                 $diagnostics,
                 'element-unwrapped',
@@ -902,10 +875,11 @@ class HtmlToCarve
             );
         }
 
-        if ($tag === 'summary' && trim($node->textContent) !== '' && $this->detailsSummaryTitle($node) === null) {
-            // The label role is what goes: the text becomes ordinary block
-            // content inside the disclosure, and the widget comes back with
-            // the extension's default summary instead of this one.
+        if (
+            $tag === 'summary'
+            && ($this->summaryImportTitles?->offsetExists($node) || trim($node->textContent) !== '')
+            && $this->detailsSummaryTitle($node) === null
+        ) {
             $this->addImportDiagnostic(
                 $diagnostics,
                 'element-unwrapped',
@@ -920,18 +894,8 @@ class HtmlToCarve
             $tag === 'p'
             && $directLoneImage instanceof DOMElement
             && $this->importParagraphIsWrittenAsABlock($node)
-            && !($node->parentNode instanceof DOMElement && strtolower($node->parentNode->tagName) === 'figure')
+            && !($node->parentNode instanceof DOMElement && strtolower(HtmlDomLoader::elementName($node->parentNode)) === 'figure')
         ) {
-            // A DECLARED LOSS IS A CEILING, NOT A LICENCE
-            // (`docs/html-import.md`). Carve source has no spelling for a
-            // paragraph whose whole content is one image - `![G](g.jpg)`
-            // re-reads as a BLOCK image, and the indented reading a writer
-            // might reach for does not exist inside a list item or a
-            // definition description, where the marker absorbs the padding at
-            // every width. So there is no other output to write, and what was
-            // missing is the row: the writer already dropped the `<p>` and said
-            // nothing, which is exactly the half the ceiling does not cover
-            // (carve-php#1667, ported from markup-carve/carve-js#1422).
             $paragraphAttrs = $this->writtenImportAttributeNames($node);
             $lost = [
                 'attributed' => $paragraphAttrs !== [] || $node->hasAttribute('class'),
@@ -939,13 +903,6 @@ class HtmlToCarve
             ];
             $head = 'A paragraph holding nothing but an image has no Carve spelling; '
                 . 'the image is written as a block';
-            // THREE OUTCOMES, AND THE MESSAGE SAYS WHICH ONE HAPPENED. The
-            // plain one loses the `<p>` and nothing else. An attributed one
-            // re-attaches what the paragraph carried to the image, which is a
-            // different element to carry it. And where the image sets the SAME
-            // name its own value wins, so the paragraph's is gone too - a
-            // message that stopped at "written on the image instead" would
-            // leave that loss undeclared.
             if (!$lost['attributed']) {
                 $message = $head . ', which renders without the <p> around it';
             } elseif ($lost['overwritten'] === []) {
@@ -960,18 +917,6 @@ class HtmlToCarve
         }
 
         if ($tag === 'p' && $this->holdsOnlyLayoutCharacters($node)) {
-            // PART 11 §7 DECIDES WHAT AN IMPORT KEEPS, and it draws the line
-            // at the two-character `whitespace` terminal. A block whose
-            // every character is layout builds nothing - a lone space or
-            // tab line is a blank line, so a paragraph there is a node no
-            // Carve source spells. This engine already wrote nothing for
-            // it; what it did not do was SAY so, and an element that left
-            // the document is what `element-dropped` is for.
-            //
-            // A block holding a character §7 calls content keeps it and
-            // keeps its paragraph, which this engine already gets right: a
-            // NO-BREAK space, U+202F and U+3000 all survive, and each reads
-            // back as a paragraph.
             $this->addImportDiagnostic(
                 $diagnostics,
                 'element-dropped',
@@ -982,11 +927,6 @@ class HtmlToCarve
         }
 
         if ($tag === 'a' && $this->importDestinationIsEmpty($node->getAttribute('href'))) {
-            // A LINK THAT COMES BACK AS PROSE IS A LOSSY DECISION, and this
-            // page requires those to be observable. It is not the bare `<div>`'s
-            // case, where nothing was lost because nothing was carried: an
-            // anchor has a slot for a destination, and this one is standing
-            // empty.
             $this->addImportDiagnostic(
                 $diagnostics,
                 'element-unwrapped',
@@ -1027,13 +967,305 @@ class HtmlToCarve
             );
         }
 
+        if ($tag === 'code' && $this->codeSpanLosesBlockBoundary($node)) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'structure-unspellable',
+                "A code span's value cannot hold the block boundary inside <code>",
+                'warning',
+                $path,
+            );
+        }
+
+        // Before the children, as the other engines order it.
+        if ($this->directAstInlineFlattens($node)) {
+            $keepsContent = $this->directAstHasSurvivingContent($node);
+            $this->addImportDiagnostic(
+                $diagnostics,
+                $keepsContent ? 'element-unwrapped' : 'element-dropped',
+                $keepsContent ? $this->flattenedBlockMessage($node, $tag) : 'Dropped empty <' . $tag . '> element',
+                $keepsContent ? 'info' : 'warning',
+                $path,
+            );
+        }
+
+        if ($this->directAstCellFlattens($node)) {
+            $keepsContent = $this->directAstHasSurvivingContent($node);
+            $this->addImportDiagnostic(
+                $diagnostics,
+                $keepsContent ? 'element-unwrapped' : 'element-dropped',
+                $keepsContent ? $this->flattenedBlockMessage($node, $tag) : 'Dropped empty <' . $tag . '> element',
+                $keepsContent ? 'info' : 'warning',
+                $path,
+            );
+        }
+
         $this->inspectImportChildren($node, $tag, $path, $diagnostics);
 
         if ($this->directAstCaptionFlattens($node) && $this->hasImportContentToUnwrap($node)) {
             $this->addImportDiagnostic(
                 $diagnostics,
                 'element-unwrapped',
-                'Unwrapped unsupported <' . $tag . '> element',
+                $this->flattenedBlockMessage($node, $tag),
+                'info',
+                $path,
+            );
+        }
+    }
+
+    /**
+     * @param \DOMElement $node
+     * @param string $tag
+     * @param string $path
+     * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
+     */
+    private function inspectImportNodeStructure(DOMElement $node, string $tag, string $path, array &$diagnostics): bool
+    {
+        $parent = $node->parentNode;
+        $kind = $parent instanceof DOMElement ? $this->formattingKind($node) : null;
+        if (
+            $parent instanceof DOMElement
+            && $kind !== null
+            && $kind === $this->formattingKind($parent)
+        ) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'structure-unspellable',
+                'Unwrapped a span inside a span of the same kind, which has no Carve spelling',
+                'warning',
+                $path,
+            );
+        }
+
+        if ($this->importKeepsElementRaw($node)) {
+            $this->inspectImportAttributeList($node, $tag, $path, $diagnostics, true);
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'raw-preserved',
+                $tag === 'figure'
+                    ? 'Preserved a <figure> as raw HTML: no Carve spelling reproduces a figure around this target'
+                    : 'Preserved unsupported <' . $tag . '> element as raw HTML',
+                'warning',
+                $path,
+            );
+            $this->inspectPreservedDescendants($node, $tag, $path, $diagnostics);
+
+            return true;
+        }
+
+        if ($tag === 'colgroup' && $this->isDirectTableChild($node)) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-dropped',
+                'Dropped <colgroup>: Carve has no column model, and a table\'s columns are only the cells its rows carry',
+                'warning',
+                $path,
+            );
+
+            return true;
+        }
+
+        if (
+            $tag === 'tr'
+            && $this->directAstBlankTableRow($node)
+        ) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'structure-unspellable',
+                'Dropped a row whose every cell is empty: Carve reads such a row as text',
+                'warning',
+                $path,
+            );
+            if ($this->directAstBlankRowDropsCaption($node)) {
+                $this->addImportDiagnostic($diagnostics, 'element-dropped', 'Dropped a caption whose table has no row left', 'warning', $path);
+            }
+        }
+
+        if ($this->directAstUnwraps($node)) {
+            $hasContent = $this->directAstHasSurvivingContent($node);
+            if ($hasContent) {
+                $this->addImportDiagnostic(
+                    $diagnostics,
+                    'element-unwrapped',
+                    'Unwrapped unsupported <' . $tag . '> element',
+                    'info',
+                    $path,
+                );
+            } else {
+                $this->addImportDiagnostic(
+                    $diagnostics,
+                    'element-dropped',
+                    'Dropped empty <' . $tag . '> element',
+                    'warning',
+                    $path,
+                );
+            }
+        }
+
+        $figureOutcome = $tag === 'figure' ? $this->directAstFigureOutcome($node) : null;
+        if ($figureOutcome === 'table-rebuild') {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'structure-unspellable',
+                'A figure wrapping a table has no Carve spelling; the caption is written on the table, '
+                    . 'which renders <caption> inside it',
+                'warning',
+                $path,
+            );
+        }
+
+        if (
+            $tag === 'figcaption'
+            && $node->parentNode instanceof DOMElement
+            && strtolower(HtmlDomLoader::elementName($node->parentNode)) === 'figure'
+            && $this->directAstFigureOutcome($node->parentNode) === 'table-detach'
+        ) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-unwrapped',
+                'Detached a <figcaption> into a paragraph after the table: the table\'s own <caption> fills '
+                    . "Carve's one caption slot, so the figure's caption keeps its text and loses its role",
+                'warning',
+                $path,
+            );
+        }
+
+        if (
+            $figureOutcome === 'unwrap'
+        ) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-unwrapped',
+                'Unwrapped unsupported <figure> element',
+                'info',
+                $path,
+            );
+        }
+
+        return false;
+    }
+
+    /**
+     * @param \DOMElement $node
+     * @param string $path
+     * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
+     */
+    protected function inspectRubyImport(DOMElement $node, string $path, array &$diagnostics): void
+    {
+        $base = false;
+        $pendingRb = 0;
+        $paired = false;
+        $afterAnnotation = false;
+        foreach ($node->childNodes as $index => $child) {
+            if ($child instanceof DOMComment) {
+                continue;
+            }
+            if (!$child instanceof DOMElement) {
+                if ($child->textContent !== '' && !($afterAnnotation && trim($child->textContent) === '')) {
+                    $base = true;
+                    $afterAnnotation = false;
+                }
+
+                continue;
+            }
+            $tag = strtolower(HtmlDomLoader::elementName($child));
+            $childPath = $this->importChildPath($path, $child, $index + 1);
+            if ($tag === 'rp') {
+                $this->reportRubyComponentAttributes($child, $childPath, $diagnostics);
+                $content = trim($child->textContent);
+                if ($content !== '' && !in_array($content, ['(', ')', '（', '）'], true)) {
+                    $this->addImportDiagnostic($diagnostics, 'element-dropped', 'Dropped non-standard <rp> fallback content', 'warning', $childPath);
+                }
+
+                continue;
+            }
+            if ($tag === 'rt') {
+                $this->reportRubyComponentAttributes($child, $childPath, $diagnostics);
+                if ($pendingRb > 0) {
+                    $pendingRb--;
+                    $paired = true;
+                    $base = false;
+                    $afterAnnotation = true;
+                } elseif ($base) {
+                    $paired = true;
+                    $base = false;
+                    $afterAnnotation = true;
+                } else {
+                    $this->addImportDiagnostic(
+                        $diagnostics,
+                        'element-unwrapped',
+                        $afterAnnotation ? 'Flattened an additional ruby annotation level' : 'Unwrapped ruby annotation with no base',
+                        'warning',
+                        $childPath,
+                    );
+                }
+                $this->inspectImportNodes($child->childNodes, $childPath, $diagnostics);
+
+                continue;
+            }
+            if ($tag === 'rtc') {
+                $this->reportRubyComponentAttributes($child, $childPath, $diagnostics);
+                $this->addImportDiagnostic($diagnostics, 'element-unwrapped', 'Unwrapped obsolete <rtc> annotation level', 'warning', $childPath);
+                foreach ($child->childNodes as $componentIndex => $component) {
+                    if ($component instanceof DOMElement && strtolower(HtmlDomLoader::elementName($component)) === 'rt') {
+                        $componentPath = $this->importChildPath($childPath, $component, $componentIndex + 1);
+                        $this->reportRubyComponentAttributes($component, $componentPath, $diagnostics);
+                        $this->inspectImportNodes($component->childNodes, $componentPath, $diagnostics);
+                    }
+                }
+
+                continue;
+            }
+            if ($tag === 'rb') {
+                $this->reportRubyComponentAttributes($child, $childPath, $diagnostics);
+                $pendingRb++;
+                $base = true;
+                $this->inspectImportNodes($child->childNodes, $childPath, $diagnostics);
+
+                continue;
+            }
+            $base = true;
+            $afterAnnotation = false;
+            $this->inspectImportNode($child, $childPath, $diagnostics);
+        }
+        if ($base) {
+            $this->addImportDiagnostic($diagnostics, 'element-unwrapped', 'Unwrapped ruby base with no annotation', 'info', $path);
+        }
+        if ($paired && $this->astImportSession === null) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'structure-unspellable',
+                'Flattened <ruby> annotations: Carve 0.1 has no source spelling for their pairing',
+                'warning',
+                $path,
+            );
+        }
+        $this->inspectImportAttributes($node, 'ruby', $path, $diagnostics);
+    }
+
+    protected function rubyHasNoDirectAnnotation(DOMElement $node): bool
+    {
+        foreach ($node->childNodes as $child) {
+            if ($child instanceof DOMElement && in_array(strtolower(HtmlDomLoader::elementName($child)), ['rt', 'rtc'], true)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @param \DOMElement $component
+     * @param string $path
+     * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
+     */
+    protected function reportRubyComponentAttributes(DOMElement $component, string $path, array &$diagnostics): void
+    {
+        foreach ($component->attributes as $attribute) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'attribute-dropped',
+                'Dropped attribute ' . HtmlDomLoader::attributeName($attribute) . ' on <' . strtolower(HtmlDomLoader::elementName($component)) . '>',
                 'info',
                 $path,
             );
@@ -1042,11 +1274,11 @@ class HtmlToCarve
 
     private function directAstCaptionFlattens(DOMElement $node): bool
     {
-        if (!$this->isFlattenedInACaption(strtolower($node->tagName))) {
+        if (!$this->isFlattenedInACaption(strtolower(HtmlDomLoader::elementName($node)))) {
             return false;
         }
         for ($ancestor = $node->parentNode; $ancestor instanceof DOMElement; $ancestor = $ancestor->parentNode) {
-            $tag = strtolower($ancestor->tagName);
+            $tag = strtolower(HtmlDomLoader::elementName($ancestor));
             if ($tag === 'caption') {
                 return true;
             }
@@ -1054,7 +1286,7 @@ class HtmlToCarve
                 $figure = $ancestor->parentNode;
 
                 return $figure instanceof DOMElement
-                    && strtolower($figure->tagName) === 'figure'
+                    && strtolower(HtmlDomLoader::elementName($figure)) === 'figure'
                     && in_array($this->directAstFigureOutcome($figure), ['survives', 'table-rebuild'], true);
             }
         }
@@ -1062,9 +1294,129 @@ class HtmlToCarve
         return false;
     }
 
+    private function directAstCellFlattens(DOMElement $node): bool
+    {
+        if (
+            $this->usedStoredRoundTripSource
+            || (!$this->isFlattenedInACaption(strtolower(HtmlDomLoader::elementName($node))) && strtolower(HtmlDomLoader::elementName($node)) !== 'tr')
+            || $this->directAstCaptionFlattens($node)
+            || $this->directAstUnwraps($node)
+            || strtolower(HtmlDomLoader::elementName($node)) === 'figure'
+        ) {
+            return false;
+        }
+        for ($ancestor = $node->parentNode; $ancestor instanceof DOMElement; $ancestor = $ancestor->parentNode) {
+            if (in_array(strtolower(HtmlDomLoader::elementName($ancestor)), ['td', 'th'], true)) {
+                return !$this->cellIsWrittenAsAListTableItem($ancestor);
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * A block inside an inline element or a heading, which the import keeps
+     * inline and flattens (carve-php#2545).
+     */
+    private function directAstInlineFlattens(DOMElement $node): bool
+    {
+        $tag = strtolower(HtmlDomLoader::elementName($node));
+        if (
+            $this->usedStoredRoundTripSource
+            || !in_array($tag, $this->blockElements, true)
+            || $this->directAstCaptionFlattens($node)
+            || $this->directAstCellFlattens($node)
+            || $this->directAstUnwraps($node)
+            || $tag === 'figure'
+        ) {
+            return false;
+        }
+        for ($ancestor = $node->parentNode; $ancestor instanceof DOMElement; $ancestor = $ancestor->parentNode) {
+            if (in_array(strtolower(HtmlDomLoader::elementName($ancestor)), self::INLINE_SLOT_ELEMENTS, true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * What an `element-unwrapped` row says about a block flattened into an
+     * inline slot. A code span's slot is named, because the row for a boundary
+     * that slot could not hold sits beside it (markup-carve/carve#2441).
+     */
+    private function flattenedBlockMessage(DOMElement $node, string $tag): string
+    {
+        return $this->enclosingImportCodeSpan($node) instanceof DOMElement
+            ? 'Unwrapped <' . $tag . '> inside <code>'
+            : 'Unwrapped unsupported <' . $tag . '> element';
+    }
+
+    /**
+     * The `<code>` whose VALUE this node is flattened into, if any.
+     *
+     * A `<pre><code>` is a code BLOCK, whose value holds a newline, so nothing
+     * of the boundary is lost there.
+     */
+    private function enclosingImportCodeSpan(DOMElement $node): ?DOMElement
+    {
+        for ($ancestor = $node->parentNode; $ancestor instanceof DOMElement; $ancestor = $ancestor->parentNode) {
+            if (strtolower(HtmlDomLoader::elementName($ancestor)) !== 'code') {
+                continue;
+            }
+            $parent = $ancestor->parentNode;
+
+            return $parent instanceof DOMElement && strtolower(HtmlDomLoader::elementName($parent)) === 'pre'
+                ? null
+                : $ancestor;
+        }
+
+        return null;
+    }
+
+    /**
+     * Did a `<code>`'s verbatim value join two sides a block boundary separated?
+     *
+     * The runs split at every BLOCK element rather than at the ones
+     * {@see directAstInlineFlattens()} reports, because that predicate defers to
+     * the cell and caption flatten paths and excludes a `<figure>`. Those are
+     * decisions about which row says what was unwrapped; none of them keeps the
+     * boundary out of the code span's value.
+     */
+    private function codeSpanLosesBlockBoundary(DOMElement $node): bool
+    {
+        $parent = $node->parentNode;
+        if ($parent instanceof DOMElement && strtolower(HtmlDomLoader::elementName($parent)) === 'pre') {
+            return false;
+        }
+
+        $runs = [''];
+        $walk = function (DOMNode $parent) use (&$walk, &$runs): void {
+            foreach ($parent->childNodes as $child) {
+                if ($child instanceof DOMText) {
+                    $runs[array_key_last($runs)] .= $child->textContent;
+                } elseif ($child instanceof DOMElement) {
+                    // A block bounds the run on BOTH sides, so text after it is
+                    // a side of its own too.
+                    $block = in_array(strtolower(HtmlDomLoader::elementName($child)), $this->blockElements, true);
+                    if ($block) {
+                        $runs[] = '';
+                    }
+                    $walk($child);
+                    if ($block) {
+                        $runs[] = '';
+                    }
+                }
+            }
+        };
+        $walk($node);
+
+        return count(array_filter($runs, static fn (string $run): bool => $run !== '')) >= 2;
+    }
+
     private function directAstUnwraps(DOMElement $node): bool
     {
-        $tag = strtolower($node->tagName);
+        $tag = strtolower(HtmlDomLoader::elementName($node));
         if ($tag === 'aside') {
             $classes = preg_split('/\s+/', trim($node->getAttribute('class'))) ?: [];
 
@@ -1090,14 +1442,14 @@ class HtmlToCarve
             if (!$child instanceof DOMElement) {
                 continue;
             }
-            $tag = strtolower($child->tagName);
+            $tag = strtolower(HtmlDomLoader::elementName($child));
             if (in_array($tag, self::ACTIVE_ELEMENTS, true)) {
                 continue;
             }
             if ($tag === 'hr' || $tag === 'br') {
                 return true;
             }
-            if ($tag === 'img' && trim($child->getAttribute('src')) !== '') {
+            if ($tag === 'img' && !HtmlAstBuilder::carriesNoDestination($child->getAttribute('src'))) {
                 return true;
             }
             if ($this->directAstHasSurvivingContent($child)) {
@@ -1123,9 +1475,9 @@ class HtmlToCarve
                 if (!$child instanceof DOMElement) {
                     continue;
                 }
-                $tag = strtolower($child->tagName);
+                $tag = strtolower(HtmlDomLoader::elementName($child));
                 if ($tag === 'img') {
-                    if ($found !== null || trim($child->getAttribute('src')) === '') {
+                    if ($found !== null || HtmlAstBuilder::carriesNoDestination($child->getAttribute('src'))) {
                         return null;
                     }
                     $found = $child;
@@ -1134,6 +1486,9 @@ class HtmlToCarve
                 }
                 if (!in_array($tag, ['span', 'picture', 'source', 'figure'], true)) {
                     return null;
+                }
+                if ($tag === 'source' && !$child->hasChildNodes()) {
+                    continue;
                 }
                 if ($tag !== 'source' && $child->attributes->length !== 0) {
                     return null;
@@ -1151,27 +1506,60 @@ class HtmlToCarve
         return $find($paragraph);
     }
 
-    private function directAstRawPreserves(DOMElement $node): bool
+    private function importKeepsElementRaw(DOMElement $node): bool
     {
-        if (strtolower($node->tagName) === 'figure') {
+        if (strtolower(HtmlDomLoader::elementName($node)) === 'figure') {
             return $this->directAstFigureOutcome($node) === 'raw';
         }
         if ($this->importMode !== 'roundtrip') {
             return false;
         }
-        $tag = strtolower($node->tagName);
-        if (in_array($tag, ['address', 'fieldset', 'form', 'hgroup'], true)) {
-            return true;
-        }
-        if ($tag === 'math') {
-            return $this->resolveMathTex($node)['tier'] === 3;
+
+        if ($this->keptRawImportElements !== null) {
+            return isset($this->keptRawImportElements[$node]);
         }
 
-        return !$this->isKnownImportElement($tag);
+        // Stored source and standalone inspection bypass the builder's identity map.
+        return $this->emittedKeepsElementBytes($node);
+    }
+
+    private function emittedKeepsElementBytes(DOMElement $node): bool
+    {
+        if ($this->emittedHasRawHtml === null) {
+            $this->emittedHasRawHtml = str_contains($this->inspectedCarve ?? '', '=html');
+        }
+        if ($this->emittedHasRawHtml === false) {
+            return false;
+        }
+        $html = HtmlDomLoader::serialize($node);
+        if ($html === '') {
+            return false;
+        }
+        $lines = explode("\n", rtrim($html, "\n"));
+        if (!str_contains($this->inspectedCarve ?? '', $lines[0])) {
+            return false;
+        }
+        // A continuation line inside a list item or a block quote carries that
+        // container's prefix, so the bytes are matched line by line with the
+        // prefix allowed between them. Anchoring on the OPENING fence instead
+        // would have to read past the same prefix and gets the harder direction
+        // of the two wrong: a kept element read as dropped.
+        $bytes = implode('\n[ \t>]*', array_map(
+            static fn (string $line): string => preg_quote($line, '/'),
+            $lines,
+        ));
+
+        // A raw inline span closes on its backtick run and `{=html}`; a raw block
+        // closes on a newline and its fence.
+        return preg_match('/' . $bytes . '`+\{=html\}/', $this->inspectedCarve ?? '') === 1
+            || preg_match('/' . $bytes . '\n[ \t>]*`{3,}/', $this->inspectedCarve ?? '') === 1;
     }
 
     private function directAstFigureOutcome(DOMElement $figure): string
     {
+        $keepsRaw = $this->importMode === 'roundtrip'
+            && !HtmlAstBuilder::holdsADeniedDestination($figure)
+            && !HtmlAstBuilder::aRowRefusesTheRegion($figure);
         $caption = null;
         $captionWrites = false;
         $body = [];
@@ -1179,7 +1567,7 @@ class HtmlToCarve
             if ($child instanceof DOMText && trim($child->textContent) === '') {
                 continue;
             }
-            if ($child instanceof DOMElement && strtolower($child->tagName) === 'figcaption') {
+            if ($child instanceof DOMElement && strtolower(HtmlDomLoader::elementName($child)) === 'figcaption') {
                 if (trim($child->textContent) !== '' || $child->getElementsByTagName('*')->length > 0) {
                     $caption = $child;
                     $captionWrites = trim($child->textContent) !== '';
@@ -1193,10 +1581,10 @@ class HtmlToCarve
             return 'unwrap';
         }
         if (count($body) !== 1 || !$body[0] instanceof DOMElement) {
-            return $this->importMode === 'roundtrip' ? 'raw' : 'unwrap';
+            return $keepsRaw ? 'raw' : 'unwrap';
         }
         $target = $body[0];
-        $tag = strtolower($target->tagName);
+        $tag = strtolower(HtmlDomLoader::elementName($target));
         if ($tag === 'p') {
             $meaningful = [];
             foreach ($target->childNodes as $child) {
@@ -1208,18 +1596,18 @@ class HtmlToCarve
             if (
                 count($meaningful) === 1
                 && $meaningful[0] instanceof DOMElement
-                && strtolower($meaningful[0]->tagName) === 'img'
-                && trim($meaningful[0]->getAttribute('src')) !== ''
+                && strtolower(HtmlDomLoader::elementName($meaningful[0])) === 'img'
+                && !HtmlAstBuilder::carriesNoDestination($meaningful[0]->getAttribute('src'))
             ) {
                 return 'survives';
             }
         }
-        if ($tag === 'img' && trim($target->getAttribute('src')) !== '') {
+        if ($tag === 'img' && !HtmlAstBuilder::carriesNoDestination($target->getAttribute('src'))) {
             return 'survives';
         }
         if ($tag === 'picture') {
             foreach ($target->getElementsByTagName('img') as $image) {
-                if (trim($image->getAttribute('src')) !== '') {
+                if (!HtmlAstBuilder::carriesNoDestination($image->getAttribute('src'))) {
                     return 'survives';
                 }
             }
@@ -1228,7 +1616,7 @@ class HtmlToCarve
             foreach ($target->childNodes as $child) {
                 if (
                     $child instanceof DOMElement
-                    && strtolower($child->tagName) === 'figcaption'
+                    && strtolower(HtmlDomLoader::elementName($child)) === 'figcaption'
                     && (trim($child->textContent) !== '' || $child->getElementsByTagName('*')->length > 0)
                 ) {
                     return 'unwrap';
@@ -1246,14 +1634,65 @@ class HtmlToCarve
             }
             foreach ($target->getElementsByTagName('caption') as $tableCaption) {
                 if (trim($tableCaption->textContent) !== '') {
-                    return $this->importMode === 'roundtrip' ? 'raw' : 'table-detach';
+                    return $keepsRaw ? 'raw' : 'table-detach';
                 }
             }
 
             return 'table-rebuild';
         }
 
-        return $this->importMode === 'roundtrip' ? 'raw' : 'unwrap';
+        return $keepsRaw ? 'raw' : 'unwrap';
+    }
+
+    /**
+     * Does this consumed checkbox stand in an ORDERED item, where Carve has no
+     * task marker to write it as?
+     */
+    private function checkboxStandsInAnOrderedItem(DOMElement $input): bool
+    {
+        $item = $input->parentNode;
+        if ($item instanceof DOMElement && strtolower(HtmlDomLoader::elementName($item)) === 'label') {
+            $item = $item->parentNode;
+        }
+        $list = $item instanceof DOMElement ? $item->parentNode : null;
+
+        return $list instanceof DOMElement && strtolower(HtmlDomLoader::elementName($list)) === 'ol';
+    }
+
+    /**
+     * Is the element under inspection an ordered task item whose
+     * `data-task-state` the writer spelled into the item's bracket text?
+     *
+     * The same set `HtmlAstBuilder` consumes, on the same condition: a state of
+     * `x` on an UNCHECKED box is not consumed there, stays an item attribute and
+     * keeps the row it owes.
+     */
+    private function orderedTaskStateReachedTheBrackets(): bool
+    {
+        $item = $this->inspectedElement;
+        if (!$item instanceof DOMElement || strtolower(HtmlDomLoader::elementName($item)) !== 'li') {
+            return false;
+        }
+        $state = $item->getAttribute('data-task-state');
+        if (!in_array($state, ['-', 'x', 'X', ' '], true)) {
+            return false;
+        }
+        foreach ($item->getElementsByTagName('input') as $input) {
+            $holder = $input->parentNode;
+            if ($holder instanceof DOMElement && strtolower(HtmlDomLoader::elementName($holder)) === 'label') {
+                $holder = $holder->parentNode;
+            }
+            if ($holder !== $item || !$this->directAstConsumesCheckbox($input)) {
+                continue;
+            }
+            if (!$this->checkboxStandsInAnOrderedItem($input)) {
+                return false;
+            }
+
+            return !in_array($state, ['x', 'X'], true) || $input->hasAttribute('checked');
+        }
+
+        return false;
     }
 
     private function directAstConsumesCheckbox(DOMElement $input): bool
@@ -1262,10 +1701,10 @@ class HtmlToCarve
             return false;
         }
         $container = $input->parentNode;
-        if ($container instanceof DOMElement && strtolower($container->tagName) === 'label') {
+        if ($container instanceof DOMElement && strtolower(HtmlDomLoader::elementName($container)) === 'label') {
             $container = $container->parentNode;
         }
-        if (!$container instanceof DOMElement || strtolower($container->tagName) !== 'li') {
+        if (!$container instanceof DOMElement || strtolower(HtmlDomLoader::elementName($container)) !== 'li') {
             return false;
         }
         foreach ($container->childNodes as $child) {
@@ -1275,7 +1714,7 @@ class HtmlToCarve
             if ($child === $input) {
                 return true;
             }
-            if ($child instanceof DOMElement && strtolower($child->tagName) === 'label') {
+            if ($child instanceof DOMElement && strtolower(HtmlDomLoader::elementName($child)) === 'label') {
                 foreach ($child->childNodes as $labelChild) {
                     if ($labelChild instanceof DOMText && trim($labelChild->textContent) === '') {
                         continue;
@@ -1293,17 +1732,25 @@ class HtmlToCarve
 
     private function directAstBlankTableRow(DOMElement $row): bool
     {
+        if ($this->droppedBlankImportRows !== null) {
+            return isset($this->droppedBlankImportRows[$row]);
+        }
         $sawCell = false;
         foreach ($row->childNodes as $cell) {
             if (
                 !$cell instanceof DOMElement
-                || !in_array(strtolower($cell->tagName), ['td', 'th'], true)
+                || !in_array(strtolower(HtmlDomLoader::elementName($cell)), ['td', 'th'], true)
             ) {
                 continue;
             }
             $sawCell = true;
-            if (trim($cell->textContent) !== '' || $cell->getElementsByTagName('*')->length > 0) {
+            if (trim($cell->textContent) !== '') {
                 return false;
+            }
+            foreach ($cell->getElementsByTagName('*') as $descendant) {
+                if (strtolower(HtmlDomLoader::elementName($descendant)) !== 'hr') {
+                    return false;
+                }
             }
         }
 
@@ -1313,7 +1760,7 @@ class HtmlToCarve
     private function directAstBlankRowDropsCaption(DOMElement $row): bool
     {
         $table = $row->parentNode;
-        while ($table instanceof DOMElement && strtolower($table->tagName) !== 'table') {
+        while ($table instanceof DOMElement && strtolower(HtmlDomLoader::elementName($table)) !== 'table') {
             $table = $table->parentNode;
         }
         if (!$table instanceof DOMElement) {
@@ -1350,7 +1797,7 @@ class HtmlToCarve
             $this->addImportDiagnostic(
                 $diagnostics,
                 'element-unwrapped',
-                'Replaced unsupported <' . $tag . '> element with Carve span metadata',
+                'Unwrapped unsupported <' . $tag . '> element',
                 'info',
                 $path,
             );
@@ -1365,7 +1812,7 @@ class HtmlToCarve
         $this->addImportDiagnostic(
             $diagnostics,
             'element-dropped',
-            'Dropped unsupported <' . $tag . '> element',
+            'Dropped empty <' . $tag . '> element',
             'warning',
             $path,
         );
@@ -1390,7 +1837,7 @@ class HtmlToCarve
 
         $parent = $node->parentNode;
 
-        return !$parent instanceof DOMElement || strtolower($parent->tagName) !== $container;
+        return !$parent instanceof DOMElement || strtolower(HtmlDomLoader::elementName($parent)) !== $container;
     }
 
     /**
@@ -1405,9 +1852,14 @@ class HtmlToCarve
             return true;
         }
 
-        $emitted = (string)preg_replace('/[^\p{L}\p{N}]+/u', '', $this->inspectedCarve ?? '');
+        if ($this->inspectedContentKey === null) {
+            $text = $this->inspectedAst !== null
+                ? html_entity_decode(strip_tags($this->inspectedAstHtml()), ENT_QUOTES | ENT_HTML5, 'UTF-8')
+                : ($this->inspectedCarve ?? '');
+            $this->inspectedContentKey = (string)preg_replace('/[^\p{L}\p{N}]+/u', '', $text);
+        }
 
-        return str_contains($emitted, $key);
+        return str_contains($this->inspectedContentKey, $key);
     }
 
     /**
@@ -1429,7 +1881,7 @@ class HtmlToCarve
     {
         foreach ($node->childNodes as $child) {
             if ($child instanceof DOMElement) {
-                if (!in_array(strtolower($child->tagName), self::ACTIVE_ELEMENTS, true)) {
+                if (!in_array(strtolower(HtmlDomLoader::elementName($child)), self::ACTIVE_ELEMENTS, true)) {
                     return true;
                 }
 
@@ -1585,7 +2037,7 @@ class HtmlToCarve
     {
         foreach ($node->childNodes as $child) {
             if ($child instanceof DOMElement) {
-                if (!in_array(strtolower($child->tagName), self::ACTIVE_ELEMENTS, true)) {
+                if (!in_array(strtolower(HtmlDomLoader::elementName($child)), self::ACTIVE_ELEMENTS, true)) {
                     $this->collectImportContentText($child, $text);
                 }
 
@@ -1594,13 +2046,6 @@ class HtmlToCarve
             $text[] = $child->textContent;
         }
     }
-
-    /**
-     * @param \DOMElement $node
-     * @param string $tag
-     * @param string $path
-     * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
-     */
 
     /**
      * Would this importer have refused to write this attribute as a Carve one?
@@ -1616,6 +2061,12 @@ class HtmlToCarve
      */
     protected function importWouldRefuseAttribute(string $tag, string $name): bool
     {
+        if (in_array($name, ['data-carve-src', 'data-djot-src'], true)) {
+            return true;
+        }
+        if (in_array($tag, self::SEMANTIC_SPAN_ELEMENTS, true) && $name === $tag) {
+            return true;
+        }
         if ($this->importAttributeIsReadNotWritten($tag, $name)) {
             return false;
         }
@@ -1645,11 +2096,17 @@ class HtmlToCarve
      * The safety test is DERIVED from the strip policy this importer already
      * asks everywhere else, so it cannot admit a sink that policy knows about.
      *
+     * `style` takes its own reading of the same two classes, because what is
+     * refused sits inside a declaration value rather than in the attribute's
+     * name or at the head of it (markup-carve/carve#2267).
+     *
      * @param string $tag
      * @param string $name
      * @param string $value
      * @param string $path
      * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
+     * @param string|null $keptTag The preserved ancestor's tag, for a descendant's row.
+     * @param bool $styleOwned
      */
     protected function reportPreservedAttribute(
         string $tag,
@@ -1657,45 +2114,141 @@ class HtmlToCarve
         string $value,
         string $path,
         array &$diagnostics,
+        ?string $keptTag = null,
+        bool $styleOwned = false,
     ): void {
-        $handler = str_starts_with($name, 'on');
-        $sink = $name === 'srcdoc' || $name === 'formaction';
-        $live = $handler || $sink || $this->valueCarriesADeniedScheme($value);
-        $subject = $handler
-            ? 'event-handler attribute ' . $name
-            : ($sink ? 'injection-sink attribute ' . $name : 'attribute ' . $name);
+        $reason = '';
+        if ($name === 'style') {
+            $subject = self::preservedStyleSubject($value);
+            $live = $subject !== 'style';
+        } else {
+            $handler = str_starts_with($name, 'on');
+            $sink = $name === 'srcdoc' || $name === 'formaction';
+            $denied = HtmlRenderer::attributeValueHasDeniedScheme($name, $value);
+            if ($handler) {
+                $subject = 'event-handler attribute ' . $name;
+            } elseif ($sink) {
+                $subject = 'injection-sink attribute ' . $name;
+            } elseif (in_array($name, ['data-carve-src', 'data-djot-src'], true)) {
+                $subject = 'round-trip marker attribute ' . $name;
+            } elseif (in_array($tag, self::SEMANTIC_SPAN_ELEMENTS, true) && $name === $tag) {
+                $subject = $name;
+                $reason = ": the semantic span's marker owns that key";
+            } elseif ($styleOwned) {
+                $subject = $name;
+                $reason = ': a mapped CSS declaration already sets it';
+            } elseif ($denied) {
+                $subject = $name . ' with a denied URL scheme';
+            } elseif (preg_match('/^[A-Za-z_][\w-]*$/', $name) !== 1) {
+                $subject = 'unsupported attribute ' . $name;
+                $reason = ': not spellable as a Carve attribute name';
+            } else {
+                $subject = $name;
+                $reason = ': excluded by the import attribute policy';
+            }
+            $live = $handler || $sink || $denied;
+        }
+        $where = $keptTag === null
+            ? 'in the raw HTML this element is kept as'
+            : 'inside the raw HTML <' . $keptTag . '> is kept as';
 
         $this->addImportDiagnostic(
             $diagnostics,
             'attribute-preserved',
-            'Preserved ' . $subject . ' on <' . $tag . '> in the raw HTML this element is kept as',
+            'Preserved ' . $subject . ' on <' . $tag . '> ' . $where . $reason,
             $live ? 'error' : 'info',
             $path,
         );
     }
 
     /**
-     * Does this value carry a URL scheme a renderer refuses?
+     * What a preserved `style` row names, and by naming it whether the CSS in
+     * the kept bytes is LIVE (markup-carve/carve#2267).
      *
-     * PART 9 section 25 blanks a value whose scheme LEADS it, and a list-valued
-     * attribute hides one past its head. In preserved raw bytes the renderer
-     * never runs at all, so either shape is live in the output and the row says
-     * so.
+     * The reason comes from a closed set of two, so the wording is derived
+     * rather than chosen per call: a denied scheme inside `url(...)`, else
+     * anything the renderer's own `style` sanitizer blanks the value for.
+     * Asking the sanitizer rather than restating its needles is what keeps this
+     * from refusing a different set than the renderer does - including the text
+     * the needles read, which is why the URL scan runs over the decoded
+     * declarations rather than the raw attribute.
+     *
+     * @param string $value
+     *
+     * @return string
      */
-    protected function valueCarriesADeniedScheme(string $value): bool
+    protected static function preservedStyleSubject(string $value): string
     {
-        foreach (preg_split('/[\s,]+/', $value) ?: [] as $token) {
-            $colon = strpos($token, ':');
-            if ($colon === false) {
-                continue;
-            }
-            $scheme = strtolower(preg_replace('/[\s\x00-\x1f]/', '', substr($token, 0, $colon)) ?? '');
-            if (in_array($scheme, ['javascript', 'vbscript', 'data'], true)) {
-                return true;
+        $declarations = HtmlRenderer::decodedStyleValue($value);
+        if (preg_match_all(self::CSS_URL_ARGUMENT, $declarations, $matches, PREG_SET_ORDER) > 0) {
+            foreach ($matches as $match) {
+                $url = trim(($match[1] ?? '') . ($match[2] ?? '') . ($match[3] ?? ''));
+                if ($url !== '' && HtmlRenderer::blankDangerousScheme($url) === '') {
+                    return 'style with a denied URL scheme in a declaration value';
+                }
             }
         }
+        // BLANKED, not empty. The sanitizer answers `''` for `style=""` too, so
+        // asking whether it CHANGED the value is what keeps an empty attribute
+        // out of the refused class.
+        if (HtmlRenderer::baselineAttributeValue('style', $value) !== $value) {
+            return 'style with a construct the CSS sanitizer refuses';
+        }
 
-        return false;
+        return 'style';
+    }
+
+    /**
+     * Every element inside a preserved one is in the kept bytes as well, so its
+     * refused attributes get the same rows, in document order
+     * (markup-carve/carve#2261).
+     *
+     * EXCEPT where the kept element holds its content as TEXT. An HTML parser
+     * reads what is inside `<textarea>` or `<iframe>` as raw text, so the `<a
+     * href="javascript:...">` a validating parser hands this walk as an element
+     * is a string in the kept bytes and nothing can fire it. A row there would
+     * name a danger that is not present, which is the same false statement as a
+     * drop reported over kept bytes, pointing the other way.
+     *
+     * The element's OWN attributes are unaffected: a handler on the `<textarea>`
+     * itself is live and keeps its row.
+     *
+     * @param \DOMElement $node
+     * @param string $keptTag
+     * @param string $path
+     * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
+     */
+    protected function inspectPreservedDescendants(DOMElement $node, string $keptTag, string $path, array &$diagnostics): void
+    {
+        if (in_array(strtolower(HtmlDomLoader::elementName($node)), self::TEXT_CONTENT_ELEMENTS, true)) {
+            return;
+        }
+        $index = 0;
+        foreach ($node->childNodes as $child) {
+            $index++;
+            if (!$child instanceof DOMElement) {
+                continue;
+            }
+            $tag = strtolower(HtmlDomLoader::elementName($child));
+            $childPath = $this->importChildPath($path, $child, $index);
+            $styleSlots = $this->mappedImportStyleSlots($child);
+            foreach ($child->attributes as $attribute) {
+                $name = strtolower(HtmlDomLoader::attributeName($attribute));
+                if ($this->preservedAttributeIsNews($tag, $name, $attribute->value) || isset($styleSlots[$name])) {
+                    $this->reportPreservedAttribute($tag, $name, $attribute->value, $childPath, $diagnostics, $keptTag, isset($styleSlots[$name]));
+                }
+            }
+            $this->inspectPreservedDescendants($child, $keptTag, $childPath, $diagnostics);
+        }
+    }
+
+    /**
+     * A preserved attribute is reported when this importer would have refused
+     * it, or when its value carries a scheme the renderer blanks.
+     */
+    protected function preservedAttributeIsNews(string $tag, string $name, string $value): bool
+    {
+        return $this->importWouldRefuseAttribute($tag, $name) || HtmlRenderer::attributeValueHasDeniedScheme($name, $value);
     }
 
     /**
@@ -1704,6 +2257,7 @@ class HtmlToCarve
      * @param string $path
      * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
      * @param bool $preserved Whether the element was kept byte for byte.
+     * @param string|null $keptTag Raw ancestor that kept this element, if any.
      */
     protected function inspectImportAttributeList(
         DOMElement $node,
@@ -1711,9 +2265,17 @@ class HtmlToCarve
         string $path,
         array &$diagnostics,
         bool $preserved = false,
+        ?string $keptTag = null,
     ): void {
+        $styleSlots = $this->mappedImportStyleSlots($node);
+        $covered = $preserved ? [] : $this->coveredImportAttributes;
+        if (!$preserved && $tag === 'dl' && isset($this->entrylessImportDefinitionLists[$path])) {
+            // The list-specific rows already named these; a refused one still reports.
+            $covered = $this->spelledAttributeNames($node);
+        }
+        $displaced = !$preserved && $tag === 'figure' ? ($this->displacedImportFigureAttributes[$path] ?? []) : [];
         foreach ($node->attributes as $attribute) {
-            $name = strtolower($attribute->name);
+            $name = strtolower(HtmlDomLoader::attributeName($attribute));
             if ($preserved) {
                 // ONLY THE ATTRIBUTES THIS IMPORTER WOULD HAVE REFUSED.
                 //
@@ -1724,14 +2286,25 @@ class HtmlToCarve
                 // would NOT have written, because that is the one whose
                 // presence in the document is news: an `id` would have been
                 // kept either way and is not.
-                if ($this->importWouldRefuseAttribute($tag, $name)) {
-                    $this->reportPreservedAttribute($tag, $name, $attribute->value, $path, $diagnostics);
+                if ($this->preservedAttributeIsNews($tag, $name, $attribute->value) || isset($styleSlots[$name])) {
+                    $this->reportPreservedAttribute($tag, $name, $attribute->value, $path, $diagnostics, $keptTag, isset($styleSlots[$name]));
                 }
 
                 continue;
             }
-            if (str_starts_with($name, 'on')) {
+            if ((($tag === 'a' && $name === 'href') || ($tag === 'img' && $name === 'src')) && HtmlAstBuilder::hasDeniedScheme($attribute->value)) {
+                $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped ' . $name . ' with a denied URL scheme on <' . $tag . '>', 'warning', $path);
+            } elseif (str_starts_with($name, 'on')) {
                 $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped event-handler attribute ' . $name . ' on <' . $tag . '>', 'warning', $path);
+            } elseif ($this->importMode === 'roundtrip' && $tag === 'hr' && $name === 'data-char' && in_array($attribute->value, ['-', '*', '_'], true)) {
+                continue;
+            } elseif (
+                in_array($name, ['data-carve-src', 'data-djot-src'], true)
+                && !($name === 'data-djot-src' && $this->trustedRoundTrip && $this->importMode === 'roundtrip')
+            ) {
+                $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped round-trip marker attribute ' . $name . ' on <' . $tag . '>', 'info', $path);
+            } elseif (in_array($tag, self::SEMANTIC_SPAN_ELEMENTS, true) && $name === $tag) {
+                $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped ' . $name . ' on <' . $tag . ">: the semantic span's marker owns that key", 'warning', $path);
             } elseif ($this->importAttributeIsReadNotWritten($tag, $name)) {
                 // Read as instruction or as content, never written back as an
                 // attribute - so asking the output for it is the wrong
@@ -1744,9 +2317,17 @@ class HtmlToCarve
                 // take - the alignment reaches the cell either way, and
                 // `docs/html-import.md` makes a declared loss a ceiling rather
                 // than a licence (markup-carve/carve#1741).
-                if ($this->unmappedStyleDeclarations($node) !== []) {
-                    $this->addImportDiagnostic($diagnostics, 'style-unmapped', 'CSS declarations may not have a Carve mapping', 'info', $path);
+                foreach ($this->unmappedStyleDeclarations($node) as $property) {
+                    $this->addImportDiagnostic(
+                        $diagnostics,
+                        'style-unmapped',
+                        'CSS declaration ' . $property . ' was not mapped',
+                        'info',
+                        $path,
+                    );
                 }
+            } elseif (isset($styleSlots[$name])) {
+                $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped ' . $name . ' on <' . $tag . '>: a mapped CSS declaration already sets it', 'info', $path);
             } elseif ($name === 'scope' && $tag === 'th' && in_array('scope', $this->tableCellSkipAttributes($node), true)) {
                 // The value this cell's position generates. It is skipped so a
                 // round trip does not write the renderer's own output back as
@@ -1754,7 +2335,7 @@ class HtmlToCarve
                 // position on the way out - so it is reproduced, not dropped.
                 // Same predicate the converter uses, rather than a second one.
                 continue;
-            } elseif ($name === 'alt' && $tag === 'img' && $this->importDestinationIsEmpty($node->getAttribute('src'))) {
+            } elseif ($name === 'alt' && $tag === 'img' && HtmlAstBuilder::carriesNoDestination($node->getAttribute('src'))) {
                 // AN IMAGE'S CONTENT IS ITS ALTERNATIVE TEXT, and an image with
                 // no source is written as that content: the alt value is in the
                 // emitted document as prose, not in an attribute position, so
@@ -1768,9 +2349,27 @@ class HtmlToCarve
                 continue;
             } elseif ($this->isDerivedImportAttribute($node, $name, $attribute->value)) {
                 continue;
+            } elseif (in_array($name, ['colspan', 'rowspan'], true) && in_array($tag, ['td', 'th'], true) && $this->cellIsWrittenAsAListTableItem($node)) {
+                // Spelled by the `^` and `<` items, which render no attribute
+                // until a processor enables ListTable.
+                continue;
+            } elseif (in_array($name, $displaced, true) || in_array($name, $covered, true)) {
+                continue;
+            } elseif (
+                !in_array($name, ['id', 'class'], true)
+                && preg_match('/^[A-Za-z_][A-Za-z0-9_-]*$/D', $name) === 1
+                && preg_match('/[\r\n]/', $attribute->value) === 1
+            ) {
+                $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped ' . $name . ' on <' . $tag . '>: its value spans a line break, which a Carve attribute value cannot', 'warning', $path);
+            } elseif (in_array($name, $this->astImportSession?->retainedTableAttributes[$path] ?? [], true)) {
+                continue;
             } elseif (!$this->importAttributeSurvived($tag, $name, $attribute->value)) {
                 $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped unsupported attribute ' . $name . ' on <' . $tag . '>', 'info', $path);
             }
+        }
+        foreach ($displaced as $name) {
+            $message = 'Dropped one ' . $name . ' on <figure>: the figure and its target both set ' . $name . ', and their two attribute lines merge into a single value';
+            $this->addImportDiagnostic($diagnostics, 'attribute-dropped', $message, 'info', $path);
         }
     }
 
@@ -1798,9 +2397,14 @@ class HtmlToCarve
         if (!$root instanceof DOMElement) {
             return;
         }
-        $tag = strtolower($root->tagName);
+        $tag = strtolower(HtmlDomLoader::elementName($root));
         $path = '/' . $tag . '[1]';
-        $this->inspectImportAttributes($root, $tag, $path, $diagnostics);
+        if (in_array($tag, ['head', 'body'], true) && $this->keepsDocumentContainerRaw($tag)) {
+            $this->inspectImportAttributeList($root, $tag, $path, $diagnostics, true);
+            $this->reportRawDocumentContainer($tag, $path, $diagnostics);
+        } else {
+            $this->inspectImportAttributes($root, $tag, $path, $diagnostics);
+        }
         if ($tag !== 'html') {
             return;
         }
@@ -1811,12 +2415,55 @@ class HtmlToCarve
             if (!$child instanceof DOMElement) {
                 continue;
             }
-            $childTag = strtolower($child->tagName);
+            $childTag = strtolower(HtmlDomLoader::elementName($child));
             if ($childTag !== 'head' && $childTag !== 'body') {
                 continue;
             }
-            $this->inspectImportAttributes($child, $childTag, $this->importChildPath($path, $child, $index), $diagnostics);
+            $childPath = $this->importChildPath($path, $child, $index);
+            if ($this->keepsDocumentContainerRaw($childTag)) {
+                $this->inspectImportAttributeList($child, $childTag, $childPath, $diagnostics, true);
+                $this->reportRawDocumentContainer($childTag, $childPath, $diagnostics);
+            } else {
+                $this->inspectImportAttributes($child, $childTag, $childPath, $diagnostics);
+            }
         }
+    }
+
+    /**
+     * Report a document container kept as raw HTML.
+     *
+     * @param string $tag
+     * @param string $path
+     * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
+     */
+    private function reportRawDocumentContainer(string $tag, string $path, array &$diagnostics): void
+    {
+        $this->addImportDiagnostic(
+            $diagnostics,
+            'raw-preserved',
+            'Preserved <' . $tag . '> as raw HTML',
+            'warning',
+            $path,
+        );
+    }
+
+    private function keepsDocumentContainerRaw(string $tag): bool
+    {
+        $root = $this->builtImportDocument?->getElementsByTagName('carve-import-root')->item(0);
+        if (!$root instanceof DOMElement || $this->keptRawImportElements === null) {
+            return false;
+        }
+        foreach ($root->childNodes as $child) {
+            if (
+                $child instanceof DOMElement
+                && strtolower(HtmlDomLoader::elementName($child)) === $tag
+                && isset($this->keptRawImportElements[$child])
+            ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1900,7 +2547,7 @@ class HtmlToCarve
      */
     protected function inspectImportListChildren(DOMElement $node, string $path, array &$diagnostics): void
     {
-        $tag = strtolower($node->tagName);
+        $tag = strtolower(HtmlDomLoader::elementName($node));
         $item = 0;
         $index = 0;
         foreach ($node->childNodes as $child) {
@@ -1908,7 +2555,7 @@ class HtmlToCarve
             if (!$child instanceof DOMElement) {
                 continue;
             }
-            if (strtolower($child->tagName) === 'li') {
+            if (strtolower(HtmlDomLoader::elementName($child)) === 'li') {
                 $item++;
                 $this->inspectImportNode($child, $path . '/li[' . $item . ']', $diagnostics);
 
@@ -1993,7 +2640,7 @@ class HtmlToCarve
         string $path,
         array &$diagnostics,
     ): void {
-        $childTag = strtolower($child->tagName);
+        $childTag = strtolower(HtmlDomLoader::elementName($child));
         if (in_array($childTag, self::ACTIVE_ELEMENTS, true)) {
             return;
         }
@@ -2022,7 +2669,7 @@ class HtmlToCarve
             if (!$child instanceof DOMElement) {
                 continue;
             }
-            $tag = strtolower($child->tagName);
+            $tag = strtolower(HtmlDomLoader::elementName($child));
             if ($tag === 'td' || $tag === 'th') {
                 $cell++;
                 $this->inspectImportNode($child, $path . '/' . $tag . '[' . $cell . ']', $diagnostics);
@@ -2036,18 +2683,24 @@ class HtmlToCarve
     /**
      * Whether this element sits directly inside a `<table>`.
      *
-     * The parser behind this importer is libxml's, which does not run the HTML5
-     * "in table" insertion mode, so it keeps a `<colgroup>` wherever the markup
-     * put one - including outside any table, where the element is genuinely
-     * unwrapped rather than dropped and its children still reach the output.
-     * The drop is a property of the table walk, so the report asks the same
-     * question the walk answers to rather than trusting the tag name alone.
+     * The report follows the parsed tree, including implied table containers.
      */
     protected function isDirectTableChild(DOMElement $node): bool
     {
         $parent = $node->parentNode;
 
-        return $parent instanceof DOMElement && strtolower($parent->tagName) === 'table';
+        return $parent instanceof DOMElement && strtolower(HtmlDomLoader::elementName($parent)) === 'table';
+    }
+
+    private function hasListItemChild(DOMElement $node): bool
+    {
+        foreach ($node->childNodes as $child) {
+            if ($child instanceof DOMElement && strtolower(HtmlDomLoader::elementName($child)) === 'li') {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -2083,7 +2736,31 @@ class HtmlToCarve
             return;
         }
 
+        if ($tier === 3) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'encoding-assumed',
+                "Read <math> through its fallback image's alt: nothing declares the encoding of alt, so TeX is assumed",
+                'info',
+                $path,
+            );
+
+            return;
+        }
+
         if ($this->trustedRoundTrip) {
+            return;
+        }
+
+        if (HtmlAstBuilder::linearMathText($node) !== null) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-unwrapped',
+                'Imported <math> as its text: no TeX annotation and no alttext, and its tokens read in order',
+                'warning',
+                $path,
+            );
+
             return;
         }
 
@@ -2124,7 +2801,7 @@ class HtmlToCarve
             if (!$child instanceof DOMElement) {
                 continue;
             }
-            $childTag = strtolower($child->tagName);
+            $childTag = strtolower(HtmlDomLoader::elementName($child));
             if ($childTag === 'caption') {
                 $captions++;
 
@@ -2152,7 +2829,7 @@ class HtmlToCarve
                 $path,
             );
         }
-        if ($footRows > 0) {
+        if ($footRows > 0 && !isset($this->astImportSession?->retainedTablePartitions[$path])) {
             $this->addImportDiagnostic(
                 $diagnostics,
                 'table-degraded',
@@ -2161,7 +2838,7 @@ class HtmlToCarve
                 $path,
             );
         }
-        if ($bodyGroups > 1) {
+        if ($bodyGroups > 1 && !isset($this->astImportSession?->retainedTablePartitions[$path])) {
             $this->addImportDiagnostic(
                 $diagnostics,
                 'table-degraded',
@@ -2209,7 +2886,7 @@ class HtmlToCarve
             $derived++;
         }
 
-        if ($declared === $derived) {
+        if ($declared === $derived || isset($this->astImportSession?->retainedTablePartitions[$path])) {
             return;
         }
 
@@ -2227,7 +2904,7 @@ class HtmlToCarve
     {
         $rows = 0;
         foreach ($section->childNodes as $child) {
-            if ($child instanceof DOMElement && strtolower($child->tagName) === 'tr') {
+            if ($child instanceof DOMElement && strtolower(HtmlDomLoader::elementName($child)) === 'tr') {
                 $rows++;
             }
         }
@@ -2246,7 +2923,7 @@ class HtmlToCarve
             if (!$child instanceof DOMElement) {
                 continue;
             }
-            $tag = strtolower($child->tagName);
+            $tag = strtolower(HtmlDomLoader::elementName($child));
             if ($tag === 'td') {
                 return false;
             }
@@ -2279,7 +2956,7 @@ class HtmlToCarve
     protected function tableCellSkipAttributes(DOMElement $cell): array
     {
         $skip = ['colspan', 'rowspan'];
-        if (strtolower($cell->tagName) !== 'th' || !$cell->hasAttribute('scope')) {
+        if (strtolower(HtmlDomLoader::elementName($cell)) !== 'th' || !$cell->hasAttribute('scope')) {
             return $skip;
         }
 
@@ -2300,7 +2977,7 @@ class HtmlToCarve
     protected function defaultCellScope(DOMElement $cell): string
     {
         for ($node = $cell->parentNode; $node instanceof DOMElement; $node = $node->parentNode) {
-            $tag = strtolower($node->tagName);
+            $tag = strtolower(HtmlDomLoader::elementName($node));
             if ($tag === 'thead') {
                 return 'col';
             }
@@ -2321,7 +2998,7 @@ class HtmlToCarve
             return 'row';
         }
         foreach ($section->childNodes as $sibling) {
-            if (!$sibling instanceof DOMElement || strtolower($sibling->tagName) !== 'tr') {
+            if (!$sibling instanceof DOMElement || strtolower(HtmlDomLoader::elementName($sibling)) !== 'tr') {
                 continue;
             }
 
@@ -2363,110 +3040,40 @@ class HtmlToCarve
      */
     protected function importAttributeIsReadNotWritten(string $tag, string $name): bool
     {
-        return str_starts_with($name, 'data-djot-')
+        return (str_starts_with($name, 'data-djot-')
+                && ($name !== 'data-djot-ref' || $this->importMode === 'roundtrip'))
             || ($tag === 'math' && in_array($name, ['display', 'alttext', 'xmlns'], true));
     }
 
     /**
-     * Did this attribute actually survive into the emitted document?
+     * Attributes whose presence the legacy parser represented by their name.
      *
-     * THE ONE RULE that replaced the position predicate. It asks the OUTPUT,
-     * so it is right about every route without naming any of them - including
-     * the routes that did not exist when it was written.
-     *
-     * The tally is consumed as it is read: each surviving `<tag name=…>` in
-     * the output answers for exactly one occurrence in the input, so a document
-     * with two cited quotes of which the serializer keeps one reports exactly
-     * one loss. The walk runs in document order, so the occurrence a given
-     * survivor is credited to may differ from the one a human would pair it
-     * with when the values differ; the COUNT of reported losses is exact
-     * either way, which is what the invariant is about.
-     *
-     * MATCHED ON THE VALUE, in an ATTRIBUTE position - not on the element it
-     * landed on, and not on the name it landed under.
-     *
-     * Not on the TAG, because this importer re-tags constantly and correctly. A
-     * `word` document's footnote definition is a `<div id="fn1">` on the way in
-     * and an `<li id="fn1">` on the way out; the `id` plainly survived, and a
-     * tag-keyed lookup would call it dropped purely because the element around
-     * it did its job.
-     *
-     * Not on the NAME, because Carve spells several imported attributes under a
-     * name of its own: `<dfn title="…">` is `{dfn="…"}` and reads back as a
-     * `dfn` attribute, so the author's `title` survives under another name. What
-     * the author wrote is the VALUE, and the value is what is looked for.
-     *
-     * IN AN ATTRIBUTE POSITION, which is the whole point. Characters can
-     * survive into a slot that cannot hold their meaning: a cited quote in a
-     * table caption is written through the caption-line slot, which carries
-     * inline content only, so the rendered document reads
-     * `<caption>{cite=u}</caption>` - the value `u` is right there in the text,
-     * and it means nothing. Searching the output for the characters calls that
-     * preserved; asking whether any element carries them AS AN ATTRIBUTE calls
-     * it lost, which is the truth.
-     *
-     * AN EMPTY VALUE HAS NOTHING TO LOSE, so it is never a drop. `<abbr
-     * title="">` and `<time datetime="">` come back as a bare `[E]{abbr}` and
-     * `[T]{time}`, which render as `<abbr>` and `<time>` with no attribute at
-     * all - and the shared cross-engine contract fixture
-     * `html-import/semantic-span-attributes` reports neither, because an empty
-     * value carried no information for the round trip to drop. Reporting them
-     * would put this engine's report at odds with carve-js and carve-rs over a
-     * pair of attributes that say nothing.
-     *
-     * SCOPED BY NAME, so an unrelated attribute cannot vouch for this one. A
-     * pooled by-value lookup let a generated `scope="col"` answer for a dropped
-     * `cite="col"` and report nothing, which is the false negative this whole
-     * rule exists to prevent - a coincidence of values is not survival.
-     *
-     * A VALUE THAT REPEATS ITS NAME IS SCOPED BY THE ELEMENT'S CONTENT TOO,
-     * which is the same sentence one level in: a coincidence of name AND value
-     * across two DIFFERENT elements is not survival either.
-     *
-     * That pair collides by construction rather than by accident. libxml
-     * normalizes an HTML boolean attribute to `name="name"`, so every authored
-     * `disabled`, `checked`, `readonly`, `multiple`, `hidden` and `open`
-     * arrives here spelled identically, and so does every one the RENDERER
-     * writes of its own accord. A task list renders a generated
-     * `disabled="disabled"` onto its checkbox, and with the budget tallied over
-     * the whole document that stood in for the authored `disabled` on a
-     * `<button>` elsewhere, so the button's real loss went unreported
-     * (carve-php#1379).
-     *
-     * The element's content tells those two apart: the checkbox carries none
-     * and the button carries its label. It is asked instead of the tag because
-     * this importer re-tags, and asked only of this class because a round trip
-     * may legitimately REWRITE content - a footnote's `<a href="#fnref1">back</a>`
-     * comes back as the renderer's own `↩` marker, and its `href` survived on
-     * an element whose words did not.
-     *
-     * Every other name/value pair keeps the document-wide budget it had. Two
-     * elements carrying the same non-boolean value are still pooled, and the
-     * COUNT of reported losses stays exact there, because both occurrences were
-     * authored - the boolean case is the one where an occurrence NOBODY
-     * authored joins the budget.
-     *
-     * WHAT THIS STILL DOES NOT SEPARATE: two CONTENTLESS elements. A
-     * `<button disabled></button>` and a generated checkbox both key on the
-     * empty string, so the checkbox can still answer for the button when the
-     * button carries no label. Content is a witness to an element's identity,
-     * not a name for it, and an element with no content leaves none. Closing
-     * that corner needs the writer to record which input node produced which
-     * output node, which is a correlation this report - which asks the emitted
-     * document rather than the conversion - does not have.
-     *
-     * `class` IS COMPARED BY TOKEN, because it is a token list and the round
-     * trip legitimately rewrites the string around the tokens: `{.a .b}` renders
-     * `class="a b"`, so an authored class whose tokens are separated by a run
-     * of spaces never matches whole, and a
-     * `<details class="x">` comes back as `class="details x"` with the
-     * extension's own token added. The author's tokens are what survived, and
-     * asking for the string instead reported an everyday paragraph as lossy.
+     * @var list<string>
+     */
+    private const PRESENCE_ATTRIBUTES = [
+        'checked', 'compact', 'declare', 'defer', 'disabled', 'ismap', 'multiple',
+        'nohref', 'noresize', 'noshade', 'nowrap', 'readonly', 'selected',
+    ];
+
+    /**
+     * Check whether the emitted HTML still carries this attribute value.
+     * Match values in attribute positions because the converter can change
+     * tags. Scope by attribute name so an unrelated attribute cannot answer
+     * for this one; an authored `title` may survive under a semantic span key.
+     * The tally is consumed in document order, one output occurrence per input.
+     * Empty values carry no loss. Values equal to their attribute name, as
+     * the legacy parser spelled boolean attributes, also use the element's content. This
+     * keeps a generated checkbox from answering for a labeled control.
+     * Two contentless elements can still collide without node provenance.
+     * Other attributes cannot use content as a key: a round trip may rewrite
+     * visible text while preserving their values.
+     * Classes are compared by token because the renderer may add tokens or
+     * normalize spacing.
      */
     protected function importAttributeSurvived(string $tag, string $name, string $value): bool
     {
         $value = trim($value);
-        if ($value === '') {
+        if ($value === '' && !in_array($name, self::PRESENCE_ATTRIBUTES, true)) {
             return true;
         }
 
@@ -2480,8 +3087,25 @@ class HtmlToCarve
         // Spent from the budget for the reason the element question above is:
         // one emitted `type="checkbox"` answers for one input.
         if ($this->inspectedConsumedCheckbox !== null && $name === 'type') {
+            if ($this->inspectedOrderedTaskCheckbox !== null) {
+                // No marker was written behind an ordered item, so there is no
+                // emitted `type="checkbox"` to spend. The bracket text carries
+                // what the box said, and the `structure-unspellable` row this
+                // input already owns carries what it lost (carve-php#2381).
+                return true;
+            }
             $this->consumeSurvivingAttribute($this->importSurvivorKey('type', 'checkbox'));
 
+            return true;
+        }
+
+        // THE BOX'S OWN STATE IS IN THE BRACKETS, on the input and on the item
+        // alike. Every other attribute keeps its ordinary treatment, so a `name`
+        // or a `value` on that same input still reports the loss it is.
+        if ($this->inspectedOrderedTaskCheckbox !== null && in_array($name, ['checked', 'disabled'], true)) {
+            return true;
+        }
+        if ($name === 'data-task-state' && $this->orderedTaskStateReachedTheBrackets()) {
             return true;
         }
 
@@ -2489,8 +3113,37 @@ class HtmlToCarve
             return $this->classTokensSurvived($value);
         }
 
+        // A URL-list attribute is kept in the source and only hardened by the
+        // renderer, which blanks a value with a denied token (carve-rs#2036).
+        if (
+            in_array($name, self::URL_LIST_ATTRIBUTES, true)
+            && ((new HtmlRenderer())->sanitizeAttributes([$name => $value])[$name] ?? '') === ''
+            && $this->inspectedElement !== null
+            && isset($this->urlListImportCarriers[$this->inspectedElement])
+            && $this->consumeSurvivingAttribute($name . "\0\0blanked")
+        ) {
+            return true;
+        }
+
         if ($this->consumeSurvivingAttribute($this->importSurvivorKey($name, $value))) {
             return true;
+        }
+
+        if (
+            in_array($name, ['align', 'valign'], true)
+            && $this->consumeSurvivingAttribute("\0css-slot\0" . $name . "\0" . strtolower($value) . "\0" . $tag . "\0" . $this->inspectedContentKey())
+        ) {
+            return true;
+        }
+
+        // A browser encodes a space in a URL as `%20` itself, so the writer's
+        // `a%20b` is the same destination. Not tabs or newlines: a browser
+        // deletes those, so their `%09`/`%0A` is a different URL.
+        if ((($tag === 'a' && $name === 'href') || ($tag === 'img' && $name === 'src')) && str_contains($value, ' ')) {
+            $encoded = str_replace(' ', '%20', $value);
+            if ($this->consumeSurvivingAttribute($this->importSurvivorKey($name, $encoded))) {
+                return true;
+            }
         }
 
         // `title` IS THE ONE AUTHORED NAME CARVE RESPELLS. An element's title
@@ -2505,9 +3158,8 @@ class HtmlToCarve
     /**
      * The budget key an attribute occurrence spends from.
      *
-     * A value that repeats its own name is the shape libxml gives every HTML
-     * boolean attribute, authored or generated alike, so that key carries the
-     * content of the element it sits on and answers only for that element. See
+     * Empty presence attributes and values that repeat their name carry the
+     * element's content in their budget key, so they answer only for that element. See
      * `importAttributeSurvived()` for why the rest stay document-wide.
      *
      * @param string $name
@@ -2518,6 +3170,9 @@ class HtmlToCarve
      */
     protected function importSurvivorKey(string $name, string $value, ?string $content = null): string
     {
+        if ($value === '' && in_array($name, self::PRESENCE_ATTRIBUTES, true)) {
+            $value = $name;
+        }
         $key = $name . "\0" . $value;
         if ($value !== $name) {
             return $key;
@@ -2601,12 +3256,14 @@ class HtmlToCarve
         // questions looking at an empty document rather than the last one.
         $this->emittedImportValues = [];
 
-        if (trim($carve) === '') {
+        if ($this->inspectedAst === null && trim($carve) === '') {
             return [];
         }
 
         try {
-            $html = (new CarveConverter())->convert($carve);
+            $html = $this->inspectedAst !== null
+                ? $this->inspectedAstHtml()
+                : (new CarveConverter())->convert($carve);
         } catch (Throwable) {
             return [];
         }
@@ -2615,14 +3272,7 @@ class HtmlToCarve
             return [];
         }
 
-        $doc = new DOMDocument();
-        $doc->encoding = 'UTF-8';
-        libxml_use_internal_errors(true);
-        $doc->loadHTML(
-            '<?xml encoding="UTF-8"><div>' . $html . '</div>',
-            LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD,
-        );
-        libxml_clear_errors();
+        $doc = HtmlDomLoader::fragment($html, 'div');
 
         $counts = [];
         $values = [];
@@ -2636,9 +3286,26 @@ class HtmlToCarve
             // the input side: only a value that repeats its name needs it.
             $content = null;
             foreach ($element->attributes as $attribute) {
-                $name = strtolower($attribute->name);
+                $name = strtolower(HtmlDomLoader::attributeName($attribute));
                 $value = trim($attribute->value);
-                if ($value === '') {
+                if ($name === 'style') {
+                    foreach ($this->styleDeclarations($value) as [$property, $styleValue]) {
+                        $slot = match ($property) {
+                            'text-align' => 'align',
+                            'vertical-align' => 'valign',
+                            default => null,
+                        };
+                        if ($slot !== null) {
+                            $content ??= $this->importElementContentKey($element);
+                            $key = "\0css-slot\0" . $slot . "\0" . $styleValue . "\0" . strtolower(HtmlDomLoader::elementName($element)) . "\0" . $content;
+                            $counts[$key] = ($counts[$key] ?? 0) + 1;
+                        }
+                    }
+                }
+                if ($value === '' && in_array($name, self::URL_LIST_ATTRIBUTES, true)) {
+                    $counts[$name . "\0\0blanked"] = ($counts[$name . "\0\0blanked"] ?? 0) + 1;
+                }
+                if ($value === '' && !in_array($name, self::PRESENCE_ATTRIBUTES, true)) {
                     continue;
                 }
 
@@ -2660,7 +3327,7 @@ class HtmlToCarve
                         $counts[$key] = ($counts[$key] ?? 0) + 1;
                     }
                 } else {
-                    if ($value === $name) {
+                    if ($value === $name || $value === '') {
                         $content ??= $this->importElementContentKey($element);
                     }
                     $key = $this->importSurvivorKey($name, $value, $content ?? '');
@@ -2741,13 +3408,17 @@ class HtmlToCarve
      * @param string $severity
      * @param string $message
      * @param string $code
-     *
-     * @throws \MarkupCarve\Carve\Converter\HtmlImportLimitException
      */
     protected function addImportDiagnostic(array &$diagnostics, string $code, string $message, string $severity, string $path): void
     {
         if (count($diagnostics) >= $this->maxDiagnostics) {
-            throw new HtmlImportLimitException('HTML import diagnostics limit exceeded');
+            $marker = new HtmlImportDiagnostic('diagnostics-truncated', 'HTML import diagnostics limit reached', 'error');
+            if ($diagnostics !== []) {
+                array_pop($diagnostics);
+            }
+            $diagnostics[] = $marker;
+
+            return;
         }
         $diagnostics[] = new HtmlImportDiagnostic($code, $message, $severity, $path);
     }
@@ -2825,7 +3496,6 @@ class HtmlToCarve
     protected array $skipAttributes = [
         'style', // CSS doesn't map to Carve
         'xmlns', // XML namespace
-        'role', // ARIA (could be kept, but often noise)
     ];
 
     /**
@@ -2839,14 +3509,7 @@ class HtmlToCarve
      */
     protected function isStrippedImportAttribute(string $name): bool
     {
-        $lower = strtolower($name);
-
-        return str_starts_with($lower, 'on')
-            || $lower === 'srcdoc'
-            || $lower === 'formaction'
-            || str_starts_with($lower, 'data-djot-')
-            || in_array($name, $this->skipAttributes, true)
-            || in_array($lower, $this->skipAttributes, true);
+        return HtmlAttributePolicy::isStripped($name, $this->importMode, $this->skipAttributes);
     }
 
     /**
@@ -2854,22 +3517,38 @@ class HtmlToCarve
      */
     public function convert(string $html): string
     {
+        $this->displacedImportFigureAttributes = [];
+        $this->usedStoredRoundTripSource = false;
+        $this->builtImportDocument = null;
+        $this->summaryImportTitles = null;
+        $this->keptRawImportElements = null;
+        $this->droppedEmptyImportElements = null;
+        $this->droppedEmptyImportHeadings = null;
+        $this->urlListImportCarriers = null;
+        $this->droppedBlankImportRows = null;
         if (preg_match('/^\s*<!doctype\b[^>]*>\s*$/iD', $html) === 1) {
             return '';
         }
         $normalized = $this->normalizeHtmlForDirectAst($html);
         $storedSource = $this->singleStoredRoundTripSource($normalized);
         if ($storedSource !== null) {
+            $this->usedStoredRoundTripSource = true;
+
             return rtrim($storedSource, "\n") . "\n";
         }
-        $tree = (new HtmlAstBuilder(
+        $builder = new HtmlAstBuilder(
             $this->listTableForBlockCells,
             $this->importMode,
             $this->trustedRoundTrip,
             true,
             $this->alignmentClasses,
             $this->labels,
-        ))->build($normalized, strlen($html));
+        );
+        $result = $builder->buildResult($normalized, strlen($html));
+        $tree = $result->tree;
+        if ($this->captureImportIdentity) {
+            $this->captureBuiltImport($result->session);
+        }
         $document = (new AstCodec())->decodeImporterTree($tree);
 
         return (new CarveRenderer())->render($document);
@@ -2880,14 +3559,7 @@ class HtmlToCarve
         if (!$this->trustedRoundTrip) {
             return null;
         }
-        $document = new DOMDocument();
-        $document->encoding = 'UTF-8';
-        libxml_use_internal_errors(true);
-        $document->loadHTML(
-            '<?xml encoding="UTF-8"><carve-import-root>' . $html . '</carve-import-root>',
-            LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD,
-        );
-        libxml_clear_errors();
+        $document = HtmlDomLoader::fragment($html);
         $root = $document->getElementsByTagName('carve-import-root')->item(0);
         if (!$root instanceof DOMElement) {
             return null;
@@ -2936,14 +3608,7 @@ class HtmlToCarve
         if (!in_array($this->importAdapter, self::FOOTNOTE_SHAPED_ADAPTERS, true)) {
             return $html;
         }
-        $document = new DOMDocument();
-        $document->encoding = 'UTF-8';
-        libxml_use_internal_errors(true);
-        $document->loadHTML(
-            '<?xml encoding="UTF-8"><carve-import-root>' . $html . '</carve-import-root>',
-            LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD,
-        );
-        libxml_clear_errors();
+        $document = HtmlDomLoader::fragment($html);
         $this->normalizeAdapterFootnotes($document);
         $root = $document->getElementsByTagName('carve-import-root')->item(0);
         if (!$root instanceof DOMElement) {
@@ -2951,7 +3616,7 @@ class HtmlToCarve
         }
         $normalized = '';
         foreach ($root->childNodes as $child) {
-            $normalized .= $document->saveHTML($child);
+            $normalized .= HtmlDomLoader::serialize($child);
         }
 
         return $normalized;
@@ -2995,6 +3660,21 @@ class HtmlToCarve
      * @var array<string, true>
      */
     protected array $consumedCheckboxInputs = [];
+
+    /**
+     * The paths of the consumed checkboxes an ORDERED item holds, whose box
+     * Carve has no marker for.
+     *
+     * @var array<string, true>
+     */
+    protected array $orderedTaskCheckboxInputs = [];
+
+    /**
+     * The path of the ordered item's checkbox currently being inspected, if any.
+     *
+     * @var string|null
+     */
+    protected ?string $inspectedOrderedTaskCheckbox = null;
 
     /**
      * The path of the consumed checkbox currently being inspected, if any.
@@ -3045,7 +3725,7 @@ class HtmlToCarve
             $sibling = $node->$direction;
             while ($sibling !== null) {
                 if ($sibling instanceof DOMElement) {
-                    if (in_array(strtolower($sibling->tagName), $this->blockElements, true)) {
+                    if (in_array(strtolower(HtmlDomLoader::elementName($sibling)), $this->blockElements, true)) {
                         break;
                     }
 
@@ -3072,6 +3752,17 @@ class HtmlToCarve
     protected function isLayoutOnlyText(string $text): bool
     {
         return $text === '' || strspn($text, " \t\n\r\f") === strlen($text);
+    }
+
+    /**
+     * A comment in a table cell is flattened into the cell's one line, so it
+     * takes the inline spelling even where it stands among blocks.
+     */
+    protected function commentSitsInACell(DOMComment $comment): bool
+    {
+        $cell = HtmlAstBuilder::enclosingCell($comment);
+
+        return $cell !== null && !$this->cellIsWrittenAsAListTableItem($cell);
     }
 
     /**
@@ -3167,23 +3858,7 @@ class HtmlToCarve
     }
 
     /**
-     * Is this an attribute the RENDERER writes back for this element?
-     *
-     * Asked by the report, and only by it. Every writer already drops these -
-     * the two accessible-name predicates below are the same ones the attribute
-     * loops consult, and `role` is on `$skipAttributes` for every element - so
-     * this answers the different question the report has: whether the drop
-     * COST anything.
-     *
-     * IT MUST NOT BE A SECOND POLICY. `isDerivedAccessibleName()` and
-     * `isConsumedTitleReference()` are called rather than re-derived, so a name
-     * this importer learns to recognize is one the report stops diagnosing in
-     * the same edit. A second copy is what carve-php#1337 and carve-php#1346
-     * each came back to.
-     *
-     * `role` HAS NO SUCH PREDICATE, because no writer needs one: the strip is
-     * unconditional. So the roles are read off the same shape test the name is,
-     * which is why `derivedElementNaming()` returns both.
+     * Is this an attribute reconstructed from the imported structure?
      */
     protected function isDerivedImportAttribute(DOMElement $node, string $name, string $value): bool
     {
@@ -3198,7 +3873,8 @@ class HtmlToCarve
             return false;
         }
 
-        return in_array(strtolower(trim($value)), $this->derivedElementNaming($node)['role'], true);
+        return HtmlAstBuilder::isDerivedRole($node, $value)
+            || (strtolower(HtmlDomLoader::elementName($node)) === 'section' && strtolower(trim($value)) === 'doc-endnotes');
     }
 
     /**
@@ -3211,14 +3887,13 @@ class HtmlToCarve
     }
 
     /**
-     * WHAT THE RENDERER DERIVES for this element: the `role` values it can
-     * write, and the accessible name it writes beside them.
+     * The accessible name the renderer derives for this element.
      *
-     * @return array{role: list<string>, aria-label: list<string>}
+     * @return array{aria-label: list<string>}
      */
     protected function derivedElementNaming(DOMElement $node): array
     {
-        $tag = strtolower($node->tagName);
+        $tag = strtolower(HtmlDomLoader::elementName($node));
         $classes = $this->getElementClassList($node);
         if ($this->structuralClassInProgress !== null) {
             $classes[] = $this->structuralClassInProgress;
@@ -3245,37 +3920,35 @@ class HtmlToCarve
                 if (isset($labels[$key])) {
                     // No role: `<aside>` already says what it is, so the core
                     // renderer writes the name alone.
-                    return ['role' => [], 'aria-label' => [$labels[$key]]];
+                    return ['aria-label' => [$labels[$key]]];
                 }
             }
         }
 
         // PART 9 §16: the endnotes section.
         if ($tag === 'section' && $node->getAttribute('role') === 'doc-endnotes') {
-            return ['role' => ['doc-endnotes'], 'aria-label' => [$labels['endnotes']]];
+            return ['aria-label' => [$labels['endnotes']]];
         }
 
         // Extensions §13: a tab set and a code group are named as a whole.
         if (in_array('tabs', $classes, true)) {
-            return ['role' => self::DERIVED_GROUP_ROLES, 'aria-label' => [$labels['tabsGroup']]];
+            return ['aria-label' => [$labels['tabsGroup']]];
         }
         if (in_array('code-group', $classes, true)) {
-            return ['role' => self::DERIVED_GROUP_ROLES, 'aria-label' => [$labels['codeGroup']]];
+            return ['aria-label' => [$labels['codeGroup']]];
         }
 
         // Extensions §13.2: a css-mode panel is named by its own tab, which is
         // the `<label>` that reveals it - the nearest preceding sibling one.
         if (in_array('tabs-panel', $classes, true) || in_array('code-group-panel', $classes, true)) {
             for ($prev = $node->previousSibling; $prev !== null; $prev = $prev->previousSibling) {
-                if ($prev instanceof DOMElement && strtolower($prev->tagName) === 'label') {
-                    return ['role' => self::DERIVED_PANEL_ROLES, 'aria-label' => [trim($prev->textContent)]];
+                if ($prev instanceof DOMElement && strtolower(HtmlDomLoader::elementName($prev)) === 'label') {
+                    return ['aria-label' => [trim($prev->textContent)]];
                 }
             }
 
-            // A panel cut from its controls derives no NAME - guessing one
-            // would drop a label nothing writes back - but it is still a panel,
-            // and the role is written from the shape rather than from the tab.
-            return ['role' => self::DERIVED_PANEL_ROLES, 'aria-label' => []];
+            // Without its control, a panel has no name to reconstruct.
+            return ['aria-label' => []];
         }
 
         // markup-carve/carve#1469: an index back-link is named by the label plus
@@ -3284,7 +3957,7 @@ class HtmlToCarve
         // href, so the whole name is reconstructible from the element.
         if ($tag === 'a' && in_array('index-backref', $classes, true)) {
             $parent = $node->parentNode;
-            if (!$parent instanceof DOMElement || strtolower($parent->tagName) !== 'li') {
+            if (!$parent instanceof DOMElement || strtolower(HtmlDomLoader::elementName($parent)) !== 'li') {
                 return self::DERIVES_NOTHING;
             }
             $term = '';
@@ -3303,20 +3976,20 @@ class HtmlToCarve
             foreach ($parent->childNodes as $child) {
                 if (
                     $child instanceof DOMElement
-                    && strtolower($child->tagName) === 'a'
+                    && strtolower(HtmlDomLoader::elementName($child)) === 'a'
                     && in_array('index-backref', $this->getElementClassList($child), true)
                 ) {
                     $total++;
                 }
             }
             if ($total === 1) {
-                return ['role' => [], 'aria-label' => [$lead . ' ' . $term]];
+                return ['aria-label' => [$lead . ' ' . $term]];
             }
             if (preg_match('/-(\d+)$/', $node->getAttribute('href'), $m) !== 1) {
                 return self::DERIVES_NOTHING;
             }
 
-            return ['role' => [], 'aria-label' => [$lead . ' ' . $term . ' ' . $m[1]]];
+            return ['aria-label' => [$lead . ' ' . $term . ' ' . $m[1]]];
         }
 
         if (
@@ -3324,7 +3997,7 @@ class HtmlToCarve
             && $classes !== []
             && strtolower($node->getAttribute('role')) === 'img'
         ) {
-            return ['role' => ['img'], 'aria-label' => [$classes[0]]];
+            return ['aria-label' => [$classes[0]]];
         }
 
         return self::DERIVES_NOTHING;
@@ -3342,7 +4015,7 @@ class HtmlToCarve
             if (!$child instanceof DOMElement) {
                 continue;
             }
-            if (strtolower($child->tagName) !== 'p' || !$this->hasClass($child, 'admonition-title')) {
+            if (strtolower(HtmlDomLoader::elementName($child)) !== 'p' || !$this->hasClass($child, 'admonition-title')) {
                 continue;
             }
             $id = $child->getAttribute('id');
@@ -3364,7 +4037,7 @@ class HtmlToCarve
     protected function isInsideTableCell(DOMElement $node): bool
     {
         for ($parent = $node->parentNode; $parent instanceof DOMElement; $parent = $parent->parentNode) {
-            if (in_array(strtolower($parent->tagName), ['td', 'th'], true)) {
+            if (in_array(strtolower(HtmlDomLoader::elementName($parent)), ['td', 'th'], true)) {
                 return true;
             }
         }
@@ -3375,26 +4048,18 @@ class HtmlToCarve
     /**
      * The quoted opener title this `<summary>` can be written as, or null.
      *
-     * Null keeps the summary as ordinary block content, which loses the label
-     * but never the text. Two summaries cannot be written:
-     *
-     * - one holding a `"`. The title is delimited by quotes and the delimiter
-     *   has no escape here: `::: details "He said \"hi\""` does not open a
-     *   fence at all, it degrades the whole block to a paragraph.
-     * - one whose content needs more than a line - a list, several paragraphs -
-     *   which an opener line cannot hold.
-     *
-     * Inline markup is fine: the extension renders the title through the
-     * inline path, so `"A *b*"` reaches the summary as emphasis.
+     * Tests the same text the builder's own refusal does, so the diagnostic
+     * fires exactly when the builder kept the summary as block content. A title
+     * holding a `"` cannot be written at all: the delimiter has no escape, so
+     * `::: details "He said \"hi\""` opens no fence and degrades to a paragraph.
      */
     protected function detailsSummaryTitle(DOMElement $summary): ?string
     {
-        $html = '';
-        foreach ($summary->childNodes as $child) {
-            $html .= $summary->ownerDocument?->saveHTML($child) ?? '';
+        if ($this->summaryImportTitles?->offsetExists($summary)) {
+            return $this->summaryImportTitles[$summary];
         }
-        $title = trim((new self())->convert($html));
-        if ($title === '' || str_contains($title, '"') || str_contains($title, "\n")) {
+        $title = $summary->textContent;
+        if (trim($title) === '' || str_contains($title, '"') || str_contains($title, "\n")) {
             return null;
         }
 
@@ -3457,7 +4122,7 @@ class HtmlToCarve
     protected function importParagraphIsWrittenAsABlock(DOMElement $node): bool
     {
         for ($current = $node->parentNode; $current instanceof DOMElement; $current = $current->parentNode) {
-            if (in_array(strtolower($current->tagName), self::IMPORT_INLINE_ONLY_SLOTS, true)) {
+            if (in_array(strtolower(HtmlDomLoader::elementName($current)), self::IMPORT_INLINE_ONLY_SLOTS, true)) {
                 return false;
             }
         }
@@ -3485,7 +4150,11 @@ class HtmlToCarve
      */
     protected function overwrittenImportImageAttributes(DOMElement $paragraph, DOMElement $image): array
     {
-        $imageNames = $this->writtenImportAttributeNames($image, ['src', 'alt', 'title', 'data-djot-ref']);
+        $skip = ['src', 'alt', 'title'];
+        if ($this->importMode === 'roundtrip') {
+            $skip[] = 'data-djot-ref';
+        }
+        $imageNames = $this->writtenImportAttributeNames($image, $skip);
         if ($imageNames === []) {
             return [];
         }
@@ -3525,7 +4194,7 @@ class HtmlToCarve
         }
         /** @var \DOMAttr $attr */
         foreach ($node->attributes as $attr) {
-            $name = $attr->name;
+            $name = HtmlDomLoader::attributeName($attr);
             if ($name === 'id' || $name === 'class') {
                 continue;
             }
@@ -3613,7 +4282,7 @@ class HtmlToCarve
     protected function emptyCodeSpanIsDropped(DOMElement $node): bool
     {
         $parent = $node->parentNode;
-        if ($parent instanceof DOMElement && strtolower($parent->tagName) === 'pre') {
+        if ($parent instanceof DOMElement && strtolower(HtmlDomLoader::elementName($parent)) === 'pre') {
             return false;
         }
 
@@ -3629,7 +4298,7 @@ class HtmlToCarve
         // list table writes each cell as its own block.
         for ($cell = $node->parentNode; $cell instanceof DOMElement; $cell = $cell->parentNode) {
             if (
-                in_array(strtolower($cell->tagName), ['td', 'th'], true)
+                in_array(strtolower(HtmlDomLoader::elementName($cell)), ['td', 'th'], true)
                 && !$this->cellEndsItsWrittenRow($cell)
                 && !$this->cellIsWrittenAsAListTableItem($cell)
             ) {
@@ -3642,7 +4311,7 @@ class HtmlToCarve
             if (!$parent instanceof DOMElement) {
                 return true;
             }
-            $tag = strtolower($parent->tagName);
+            $tag = strtolower(HtmlDomLoader::elementName($parent));
             if (
                 in_array($tag, static::EMPTY_CODE_OPEN_RUN_TAGS, true)
                 || ($tag === 'span' && $parent->attributes->length > 0)
@@ -3672,7 +4341,7 @@ class HtmlToCarve
     protected function cellEndsItsWrittenRow(DOMElement $cell): bool
     {
         $table = $cell->parentNode;
-        while ($table instanceof DOMElement && strtolower($table->tagName) !== 'table') {
+        while ($table instanceof DOMElement && strtolower(HtmlDomLoader::elementName($table)) !== 'table') {
             $table = $table->parentNode;
         }
         if (!$table instanceof DOMElement) {
@@ -3686,7 +4355,7 @@ class HtmlToCarve
             $passedCell = false;
             $logicalCol = 0;
             foreach ($tr->childNodes as $candidate) {
-                if (!$candidate instanceof DOMElement || !in_array(strtolower($candidate->tagName), ['td', 'th'], true)) {
+                if (!$candidate instanceof DOMElement || !in_array(strtolower(HtmlDomLoader::elementName($candidate)), ['td', 'th'], true)) {
                     continue;
                 }
                 if ($passedCell) {
@@ -3727,11 +4396,16 @@ class HtmlToCarve
     protected function hardBreakIsFlattened(DOMElement $node): bool
     {
         for ($ancestor = $node->parentNode; $ancestor instanceof DOMElement; $ancestor = $ancestor->parentNode) {
-            $tag = strtolower($ancestor->tagName);
+            $tag = strtolower(HtmlDomLoader::elementName($ancestor));
             if ($tag === 'pre') {
                 return false;
             }
             if ($tag === 'td' || $tag === 'th') {
+                $row = $ancestor->parentNode;
+                if ($row instanceof DOMElement && strtolower(HtmlDomLoader::elementName($row)) === 'tr' && $this->directAstBlankTableRow($row)) {
+                    return false;
+                }
+
                 return !$this->cellIsWrittenAsAListTableItem($ancestor);
             }
         }
@@ -3745,7 +4419,7 @@ class HtmlToCarve
             return false;
         }
         for ($table = $cell->parentNode; $table instanceof DOMElement; $table = $table->parentNode) {
-            if (strtolower($table->tagName) === 'table') {
+            if (strtolower(HtmlDomLoader::elementName($table)) === 'table') {
                 return $this->tableHasBlockContentCell($table);
             }
         }
@@ -3775,7 +4449,7 @@ class HtmlToCarve
 
     protected function formattingKind(DOMElement $node): ?string
     {
-        return match (strtolower($node->tagName)) {
+        return match (strtolower(HtmlDomLoader::elementName($node))) {
             'strong', 'b' => '*',
             'em', 'i' => '/',
             'u' => '_',
@@ -3788,18 +4462,6 @@ class HtmlToCarve
             default => null,
         };
     }
-
-    /**
-     * The character a sibling puts next to the delimiter, or '' when it puts
-     * none there.
-     *
-     * Mirrors `CarveRenderer::inlineBoundaryText`, which answers the same
-     * question one layer down: only a text run and a verbatim span contribute a
-     * character, and every other construct contributes its own closing
-     * punctuation, which never blocks a bare delimiter. An element that is not
-     * a construct here - an attribute-less `<span>`, a wrapper the walk does
-     * not know - flattens to its children, so the search descends into it.
-     */
 
     /**
      * Does this URL attribute name no destination at all?
@@ -3859,11 +4521,11 @@ class HtmlToCarve
     protected function resolveMathTex(DOMElement $node): array
     {
         foreach ($node->childNodes as $semantics) {
-            if (!$semantics instanceof DOMElement || strtolower($semantics->tagName) !== 'semantics') {
+            if (!$semantics instanceof DOMElement || strtolower(HtmlDomLoader::elementName($semantics)) !== 'semantics') {
                 continue;
             }
             foreach ($semantics->childNodes as $annotation) {
-                if (!$annotation instanceof DOMElement || strtolower($annotation->tagName) !== 'annotation') {
+                if (!$annotation instanceof DOMElement || strtolower(HtmlDomLoader::elementName($annotation)) !== 'annotation') {
                     continue;
                 }
                 $encoding = strtolower(trim($annotation->getAttribute('encoding')));
@@ -3881,8 +4543,12 @@ class HtmlToCarve
         if ($alttext !== '') {
             return ['tier' => 2, 'content' => $alttext];
         }
+        $alt = HtmlAstBuilder::hiddenFormulaImageAlt($node);
+        if ($alt !== '') {
+            return ['tier' => 3, 'content' => $alt];
+        }
 
-        return ['tier' => 3, 'content' => ''];
+        return ['tier' => 4, 'content' => ''];
     }
 
     /**
@@ -3929,14 +4595,14 @@ class HtmlToCarve
     {
         foreach ($this->getDirectTableRows($table) as $row) {
             foreach ($row->childNodes as $cell) {
-                if (!$cell instanceof DOMElement || !in_array(strtolower($cell->tagName), ['td', 'th'], true)) {
+                if (!$cell instanceof DOMElement || !in_array(strtolower(HtmlDomLoader::elementName($cell)), ['td', 'th'], true)) {
                     continue;
                 }
 
                 $paragraphs = 0;
 
                 foreach ($cell->getElementsByTagName('*') as $descendant) {
-                    $tag = strtolower($descendant->tagName);
+                    $tag = strtolower(HtmlDomLoader::elementName($descendant));
 
                     if (in_array($tag, ['ul', 'ol', 'pre', 'blockquote', 'table', 'dl'], true)) {
                         return true;
@@ -3964,7 +4630,7 @@ class HtmlToCarve
                 continue;
             }
 
-            $tag = strtolower($child->tagName);
+            $tag = strtolower(HtmlDomLoader::elementName($child));
             if ($tag === 'tr') {
                 $rows[] = $child;
 
@@ -3976,7 +4642,7 @@ class HtmlToCarve
             }
 
             foreach ($child->childNodes as $row) {
-                if ($row instanceof DOMElement && strtolower($row->tagName) === 'tr') {
+                if ($row instanceof DOMElement && strtolower(HtmlDomLoader::elementName($row)) === 'tr') {
                     $rows[] = $row;
                 }
             }
@@ -4017,6 +4683,140 @@ class HtmlToCarve
      * standing would let a later walk read the previous document's output.
      */
     protected ?string $inspectedCarve = null;
+
+    private ?HtmlImportSession $astImportSession = null;
+
+    private ?HtmlAstBuildResult $inspectedAst = null;
+
+    private ?string $inspectedAstHtml = null;
+
+    private ?string $inspectedContentKey = null;
+
+    private function inspectedAstHtml(): string
+    {
+        if ($this->inspectedAstHtml === null) {
+            try {
+                $this->inspectedAstHtml = $this->inspectedAst !== null
+                    ? (new HtmlRenderer())->render((new AstCodec())->decodeImporterTree($this->inspectedAst->tree))
+                    : '';
+            } catch (Throwable) {
+                $this->inspectedAstHtml = '';
+            }
+        }
+
+        return $this->inspectedAstHtml;
+    }
+
+    private ?DOMDocument $builtImportDocument = null;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, string|null>|null
+     */
+    private ?SplObjectStorage $summaryImportTitles = null;
+
+    private bool $captureImportIdentity = false;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, null>|null
+     */
+    private ?SplObjectStorage $keptRawImportElements = null;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, null>|null
+     */
+    private ?SplObjectStorage $droppedEmptyImportElements = null;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, null>|null
+     */
+    private ?SplObjectStorage $droppedEmptyImportHeadings = null;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, null>|null
+     */
+    private ?SplObjectStorage $urlListImportCarriers = null;
+
+    /**
+     * @var array<string>
+     */
+    private const URL_LIST_ATTRIBUTES = ['srcset', 'imagesrcset', 'ping', 'attributionsrc'];
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, null>|null
+     */
+    private ?SplObjectStorage $droppedBlankImportRows = null;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, null>|null
+     */
+    private ?SplObjectStorage $mergedImportDefinitionLists = null;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, null>|null
+     */
+    private ?SplObjectStorage $flattenedImportSummaryBlocks = null;
+
+    /**
+     * Paths of the `<dl>` elements left with no entry to write.
+     *
+     * @var array<string, true>
+     */
+    private array $entrylessImportDefinitionLists = [];
+
+    /**
+     * Attributes the element row being inspected already reports.
+     *
+     * @var array<string>
+     */
+    private array $coveredImportAttributes = [];
+
+    /**
+     * The `<dl>` a `<dd>` belongs to, directly or through a group `<div>`.
+     */
+    protected function enclosingDefinitionList(DOMElement $node): ?DOMElement
+    {
+        $parent = $node->parentNode;
+        if ($parent instanceof DOMElement && strtolower(HtmlDomLoader::elementName($parent)) === 'div') {
+            $parent = $parent->parentNode;
+        }
+
+        return $parent instanceof DOMElement && strtolower(HtmlDomLoader::elementName($parent)) === 'dl' ? $parent : null;
+    }
+
+    /**
+     * The names an element would write: id, class, then keys in element order.
+     *
+     * @return list<string>
+     */
+    protected function spelledAttributeNames(DOMElement $node): array
+    {
+        $names = [];
+        $keys = [];
+        foreach ($node->attributes as $attribute) {
+            $name = strtolower(HtmlDomLoader::attributeName($attribute));
+            if ($name === 'id' || $name === 'class') {
+                if ($name === 'id' || trim($attribute->value) !== '') {
+                    $names[$name] = true;
+                }
+            } elseif (
+                preg_match('/^[A-Za-z_][A-Za-z0-9_-]*$/D', $name) === 1
+                && !str_starts_with($name, 'on')
+                && $name !== 'style'
+                && preg_match('/[\r\n]/', $attribute->value) !== 1
+            ) {
+                $keys[] = $name;
+            }
+        }
+
+        return array_merge(array_keys(array_intersect_key(['id' => true, 'class' => true], $names)), $keys);
+    }
+
+    /**
+     * @var array<string, list<string>>
+     */
+    private array $displacedImportFigureAttributes = [];
+
+    private ?bool $emittedHasRawHtml = null;
 
     /**
      * How many of each `name`/`value`/`content` triple the emitted document has.
@@ -4068,7 +4868,7 @@ class HtmlToCarve
         $tagName = strtolower($tagName);
 
         foreach ($node->childNodes as $child) {
-            if ($child instanceof DOMElement && strtolower($child->tagName) === $tagName) {
+            if ($child instanceof DOMElement && strtolower(HtmlDomLoader::elementName($child)) === $tagName) {
                 return $child;
             }
         }
@@ -4090,7 +4890,7 @@ class HtmlToCarve
         // Cells are handled by extractTableCellAlignment(), which maps alignment
         // onto the native separator markers. Adding a class as well would emit
         // the same information twice, in two different mechanisms.
-        if ($node->tagName === 'td' || $node->tagName === 'th') {
+        if (HtmlDomLoader::elementName($node) === 'td' || HtmlDomLoader::elementName($node) === 'th') {
             return null;
         }
 
@@ -4104,7 +4904,7 @@ class HtmlToCarve
 
     protected function isTableCell(DOMElement $node): bool
     {
-        $tag = strtolower($node->tagName);
+        $tag = strtolower(HtmlDomLoader::elementName($node));
 
         return $tag === 'td' || $tag === 'th';
     }
@@ -4139,6 +4939,22 @@ class HtmlToCarve
     }
 
     /**
+     * @return array<string, true>
+     */
+    private function mappedImportStyleSlots(DOMElement $node): array
+    {
+        $slots = [];
+        foreach ($this->styleDeclarations($node->getAttribute('style')) as [$property, $value]) {
+            $slot = $this->mappedStyleSlot($node, $property, $value);
+            if ($slot !== null) {
+                $slots[$slot] = true;
+            }
+        }
+
+        return $slots;
+    }
+
+    /**
      * The Carve slot a CSS declaration reaches on this element, or null where
      * nothing in the language spells it.
      *
@@ -4155,7 +4971,7 @@ class HtmlToCarve
      */
     protected function mappedStyleSlot(DOMElement $node, string $property, string $value): ?string
     {
-        if ($this->importMode === 'safe') {
+        if ($this->importMode === 'safe' && !($this->isTableCell($node) && $property === 'text-align')) {
             return null;
         }
 
@@ -4198,21 +5014,12 @@ class HtmlToCarve
     }
 
     /**
-     * The tight alignment marker glued to a `|=` header cell: `<` left,
-     * `>` right, `~` center, empty for default.
-     */
-    /**
      * The parser that reads a cell, so this converter can ask it what a cell it
      * is about to write would come back as.
      *
      * @var \MarkupCarve\Carve\Parser\Block\TableParser|null
      */
     protected ?TableParser $cellReader = null;
-
-    /**
-     * The element kept BYTE FOR BYTE, where `roundtrip` is the mode and Carve
-     * has no construct for it (`markup-carve/carve-php#1713`).
-     */
 
     /**
      * The `#id` slot's key in the writer's slot map.
@@ -4327,7 +5134,7 @@ class HtmlToCarve
         }
 
         foreach ($elements as $element) {
-            if (strtolower($element->tagName) !== 'a') {
+            if (strtolower(HtmlDomLoader::elementName($element)) !== 'a') {
                 continue;
             }
             $name = $element->getAttribute('name');
@@ -4353,7 +5160,7 @@ class HtmlToCarve
         $anchors = [];
         $used = [];
         foreach ($elements as $element) {
-            if (strtolower($element->tagName) !== 'a') {
+            if (strtolower(HtmlDomLoader::elementName($element)) !== 'a') {
                 continue;
             }
             $href = $element->getAttribute('href');
@@ -4405,7 +5212,7 @@ class HtmlToCarve
     protected function resolveFootnoteDefinitionBlock(DOMElement $target, array $used): ?DOMElement
     {
         $block = $target;
-        while (!in_array(strtolower($block->tagName), self::FOOTNOTE_DEFINITION_BLOCKS, true)) {
+        while (!in_array(strtolower(HtmlDomLoader::elementName($block)), self::FOOTNOTE_DEFINITION_BLOCKS, true)) {
             $parent = $block->parentNode;
             if (!$parent instanceof DOMElement) {
                 return null;
@@ -4416,7 +5223,7 @@ class HtmlToCarve
         $parent = $block->parentNode;
         if (
             $parent instanceof DOMElement
-            && in_array(strtolower($parent->tagName), self::FOOTNOTE_WRAPPER_BLOCKS, true)
+            && in_array(strtolower(HtmlDomLoader::elementName($parent)), self::FOOTNOTE_WRAPPER_BLOCKS, true)
             && $parent->getAttribute('id') !== ''
             && $this->countFootnoteTargets($parent, $used) === 1
         ) {
@@ -4466,7 +5273,7 @@ class HtmlToCarve
             return true;
         }
 
-        if (strtolower($node->tagName) !== 'a') {
+        if (strtolower(HtmlDomLoader::elementName($node)) !== 'a') {
             return false;
         }
 
@@ -4654,7 +5461,7 @@ class HtmlToCarve
         $extra = [];
 
         foreach ($elements as $element) {
-            if (strtolower($element->tagName) !== 'a') {
+            if (strtolower(HtmlDomLoader::elementName($element)) !== 'a') {
                 continue;
             }
             $href = $element->getAttribute('href');
@@ -4819,7 +5626,9 @@ class HtmlToCarve
             $this->pruneEmptyFootnoteContainer($container);
         }
 
-        $host = $doc->getElementsByTagName('body')->item(0) ?? $doc->documentElement;
+        $host = $doc->getElementsByTagName('carve-import-root')->item(0)
+            ?? $doc->getElementsByTagName('body')->item(0)
+            ?? $doc->documentElement;
         $host?->appendChild($section);
     }
 
@@ -4843,7 +5652,7 @@ class HtmlToCarve
                 $previous = $previous->previousSibling;
             }
 
-            if ($previous instanceof DOMElement && in_array(strtolower($previous->tagName), ['hr', 'br'], true)) {
+            if ($previous instanceof DOMElement && in_array(strtolower(HtmlDomLoader::elementName($previous)), ['hr', 'br'], true)) {
                 $previous->parentNode?->removeChild($previous);
 
                 continue;
@@ -4854,7 +5663,7 @@ class HtmlToCarve
             }
 
             $parent = $node->parentNode;
-            if (!$parent instanceof DOMElement || in_array(strtolower($parent->tagName), ['body', 'html'], true)) {
+            if (!$parent instanceof DOMElement || in_array(strtolower(HtmlDomLoader::elementName($parent)), ['body', 'html'], true)) {
                 return;
             }
             $node = $parent;
@@ -4919,7 +5728,7 @@ class HtmlToCarve
             $anchor->parentNode?->removeChild($anchor);
             if (
                 $parent instanceof DOMElement
-                && in_array(strtolower($parent->tagName), ['sup', 'span'], true)
+                && in_array(strtolower(HtmlDomLoader::elementName($parent)), ['sup', 'span'], true)
                 && trim($parent->textContent) === ''
                 && $parent->getElementsByTagName('*')->length === 0
             ) {
@@ -4938,7 +5747,7 @@ class HtmlToCarve
     protected function footnoteReferenceSite(DOMElement $reference): DOMElement
     {
         $parent = $reference->parentNode;
-        if (!$parent instanceof DOMElement || strtolower($parent->tagName) !== 'sup') {
+        if (!$parent instanceof DOMElement || strtolower(HtmlDomLoader::elementName($parent)) !== 'sup') {
             return $reference;
         }
 
@@ -4965,14 +5774,14 @@ class HtmlToCarve
             if ($owner !== null && $node === $owner->documentElement) {
                 return;
             }
-            if (in_array(strtolower($node->tagName), ['body', 'html'], true)) {
+            if (in_array(strtolower(HtmlDomLoader::elementName($node)), ['body', 'html'], true)) {
                 return;
             }
             foreach ($node->childNodes as $child) {
                 if ($this->isFootnoteChromeText($child)) {
                     continue;
                 }
-                if ($child instanceof DOMElement && in_array(strtolower($child->tagName), ['hr', 'br'], true)) {
+                if ($child instanceof DOMElement && in_array(strtolower(HtmlDomLoader::elementName($child)), ['hr', 'br'], true)) {
                     continue;
                 }
 

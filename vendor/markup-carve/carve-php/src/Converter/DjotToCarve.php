@@ -108,7 +108,7 @@ class DjotToCarve
         [
             'id' => 'djot-emphasis-underscore',
             'family' => '_',
-            'pattern' => '/(?<![A-Za-z0-9_])_(?!\s)((?:(?!\n[ \t]*\n)[^_])+?)(?<!\s)_(?![A-Za-z0-9_])/',
+            'pattern' => '/(?<![A-Za-z0-9_])_(?!\s)((?:(?!\n[ \t]*\n)(?:\\\\(?!\n[ \t]*\n)[\s\S]|[^_\\\\]))+?)(?<!\s)_(?![A-Za-z0-9_])/',
             'open' => '/',
             'close' => '/',
         ],
@@ -130,7 +130,7 @@ class DjotToCarve
             // the correct one.
             'id' => 'djot-intraword-underscore',
             'family' => '_',
-            'pattern' => '/(?<=[A-Za-z0-9])_(?!\s)((?:(?!\n[ \t]*\n)[^_])+?)(?<!\s)_(?=[A-Za-z0-9])/',
+            'pattern' => '/(?<=[A-Za-z0-9])_(?!\s)((?:(?!\n[ \t]*\n)(?:\\\\(?!\n[ \t]*\n)[\s\S]|[^_\\\\]))+?)(?<!\s)_(?=[A-Za-z0-9])/',
             'open' => '{/',
             'close' => '/}',
         ],
@@ -150,9 +150,14 @@ class DjotToCarve
     {
         $source = str_replace(["\r\n", "\r"], "\n", $djot);
         [$frontmatter, $separator, $source] = $this->splitSiteFrontmatter($source);
+        $source = $this->foldHeadingContinuations($source);
         $source = $this->convertDjotBlockMarkers($source);
         $source = $this->convertDefinitionLists($source);
         $djotBody = $source;
+        $strongSpans = [];
+        $source = $this->protectAttributedStrong($source, $strongSpans);
+        $source = $this->protectAttributedWords($source, $strongSpans);
+        $source = $this->escapeInvalidAttributeHashes($source);
         $masked = $this->maskCodeAndDestinations($source);
         $source = $this->escapePlainDjotText($source, $masked);
         $masked = $this->maskCode($source);
@@ -214,14 +219,262 @@ class DjotToCarve
 
         $carve = $this->collapseFalseListBoundaries($this->normalizePlusBullets($source, $masked));
 
+        $carve = strtr($carve, $strongSpans);
         $carve = $this->applyHeadingIdPreservation($carve, $djotBody);
 
         return $frontmatter === '' ? $carve : $frontmatter . $separator . $carve;
     }
 
+    private function foldHeadingContinuations(string $source): string
+    {
+        $lines = explode("\n", $source);
+        $masked = explode("\n", $this->maskCodeAndDestinations($source));
+        $block = '/^(?:[#>|{]|[-*+][ \t]|[0-9]+[.)][ \t]|:[ \t]|:{2,}|\([0-9a-zA-Z]+\)[ \t]|[`~]{3,}|\^[ \t]|%{3,}|\[[^\]\n]*\]:|(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$)/';
+        $result = [];
+        $count = count($lines);
+        for ($i = 0; $i < $count; $i++) {
+            $line = $lines[$i];
+            if (($i > 0 && trim($lines[$i - 1]) !== '') || ($masked[$i][0] ?? '') !== '#' || preg_match('/^(#{1,6}) +\S/', $line, $heading) !== 1) {
+                $result[] = $line;
+
+                continue;
+            }
+            $prefix = $heading[1] . ' ';
+            while ($i + 1 < $count) {
+                if ((strlen($line) - strlen(rtrim($line, '\\'))) % 2 === 1) {
+                    break;
+                }
+                $next = ltrim($lines[$i + 1], " \t");
+                if (str_starts_with($next, $prefix)) {
+                    $part = ltrim(substr($next, strlen($prefix)), ' ');
+                    if (trim($part) === '') {
+                        break;
+                    }
+                } else {
+                    if (trim($next) === '' || preg_match($block, $next) === 1) {
+                        break;
+                    }
+                    $part = $next;
+                }
+                $line .= ' ' . $part;
+                $i++;
+            }
+            $result[] = $line;
+        }
+
+        return implode("\n", $result);
+    }
+
+    /**
+     * @param string $source
+     * @param array<string, string> $spans
+     */
+    private function protectAttributedStrong(string $source, array &$spans): string
+    {
+        if (!str_contains($source, '{')) {
+            return $source;
+        }
+        $masked = $this->maskCodeAndDestinations($source);
+        $attribute = '\{(?:\s*(?:[.#][^\s{}"=]+|[\w:-]+=(?:"(?:\\\\.|[^"\\\\])*"|[^\s{}"]+)))+\s*\}';
+        $pattern = '~(?<![\\\\*])\*(?![\s*])([^*\n{}]+)(' . $attribute . ')([^*\n{}]*)(?<!\s)\*(?!\*)~u';
+        $prefix = "\0DJOTSTRONG";
+        while (str_contains($source, $prefix)) {
+            $prefix .= "\0";
+        }
+
+        $token = "\0DJOTATTR\0";
+        while (str_contains($source, $token)) {
+            $token .= "\0";
+        }
+
+        return preg_replace_callback($pattern, function (array $match) use ($masked, $token, $prefix, &$spans): string {
+            if (
+                ($masked[$match[0][1]] ?? '') !== '*'
+                || ($masked[$match[0][1] + strlen($match[0][0]) - 1] ?? '') !== '*'
+                || str_ends_with($match[3][0], '\\')
+            ) {
+                return $match[0][0];
+            }
+            if (!preg_match('/[^\s*{}\[\]`_~^]+$/u', $match[1][0], $word, PREG_OFFSET_CAPTURE)) {
+                return $match[0][0];
+            }
+            $body = $this->convert(substr($match[1][0], 0, $word[0][1]) . '[' . $word[0][0] . ']' . $token . $match[3][0]);
+            $key = $prefix . count($spans) . "\0";
+            $spans[$key] = '{*' . str_replace($token, $match[2][0], $body) . '*}';
+
+            return $key;
+        }, $source, flags: PREG_OFFSET_CAPTURE) ?? $source;
+    }
+
+    /**
+     * @return array{end: int, source: string}|null
+     */
+    private function readDjotWordAttributes(string $source, int $start): ?array
+    {
+        $parts = [];
+        $length = strlen($source);
+        $i = $start + 1;
+        $quoteValue = static fn (string $value): string => '"' . str_replace(['\\', '"'], ['\\\\', '\\"'], $value) . '"';
+        while ($i < $length) {
+            while ($i < $length && str_contains(" \t\n\r", $source[$i])) {
+                if ($source[$i] === "\n" && preg_match('/\G[ \t]*\n/', $source, offset: $i + 1) === 1) {
+                    return null;
+                }
+                $i++;
+            }
+            if (($source[$i] ?? '') === '}') {
+                return $parts !== [] ? ['end' => $i + 1, 'source' => '{' . implode(' ', $parts) . '}'] : null;
+            }
+            if (($source[$i] ?? '') === '%') {
+                $end = $i + 1;
+                while ($end < $length && $source[$end] !== '%' && $source[$end] !== '}') {
+                    $end++;
+                }
+                if ($end === $length || preg_match('/\n[ \t]*\n/', substr($source, $i, $end - $i)) === 1) {
+                    return null;
+                }
+                $i = $source[$end] === '%' ? $end + 1 : $end;
+
+                continue;
+            }
+            if (($source[$i] ?? '') === '#' || ($source[$i] ?? '') === '.') {
+                $kind = $source[$i++];
+                $from = $i;
+                while ($i < $length && preg_match('/[\s{}%"\'=<>]/', $source[$i]) !== 1) {
+                    $i++;
+                }
+                if ($i === $from) {
+                    return null;
+                }
+                $value = substr($source, $from, $i - $from);
+                $parts[] = preg_match('/^[A-Za-z0-9_][\w-]*$/', $value) === 1
+                    ? $kind . $value
+                    : ($kind === '#' ? 'id' : 'class') . '=' . $quoteValue($value);
+            } else {
+                if (preg_match('/\G[A-Za-z][A-Za-z0-9_-]*=/', $source, $key, offset: $i) !== 1) {
+                    return null;
+                }
+                $i += strlen($key[0]);
+                $from = $i;
+                if (($source[$i] ?? '') === '"') {
+                    $i++;
+                    while ($i < $length && $source[$i] !== '"') {
+                        if ($source[$i] === "\n" || $source[$i] === "\r") {
+                            return null;
+                        }
+                        if ($source[$i] === '\\') {
+                            $i++;
+                        }
+                        $i++;
+                    }
+                    if (($source[$i] ?? '') !== '"') {
+                        return null;
+                    }
+                    $i++;
+                    $parts[] = $key[0] . substr($source, $from, $i - $from);
+                } else {
+                    while ($i < $length && preg_match('/[\s{}%"\'=<>]/', $source[$i]) !== 1) {
+                        $i++;
+                    }
+                    if ($i === $from) {
+                        return null;
+                    }
+                    $parts[] = $key[0] . $quoteValue(substr($source, $from, $i - $from));
+                }
+            }
+            if ($i < $length && preg_match('/[\s}%]/', $source[$i]) !== 1) {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param string $source
+     * @param array<string, string> $spans
+     */
+    private function protectAttributedWords(string $source, array &$spans): string
+    {
+        $masked = $this->maskCodeAndDestinations($source);
+        $prefix = "\0DJOTWORD";
+        while (str_contains($source, $prefix)) {
+            $prefix .= "\0";
+        }
+        $output = '';
+        $cursor = 0;
+        $lastClose = strrpos($source, '}');
+        $lastDelimiters = [];
+        foreach (str_split('_*~^') as $delimiter) {
+            $lastDelimiters[$delimiter] = strrpos($source, $delimiter);
+        }
+        for ($i = 0; $lastClose !== false && $i <= $lastClose; $i++) {
+            if ($source[$i] !== '{' || $masked[$i] !== '{') {
+                continue;
+            }
+            $slashes = 0;
+            for ($at = $i - 1; $at >= 0 && $source[$at] === '\\'; $at--) {
+                $slashes++;
+            }
+            if ($slashes % 2 !== 0) {
+                continue;
+            }
+            $attrs = $this->readDjotWordAttributes($source, $i);
+            if ($attrs === null) {
+                continue;
+            }
+            $start = $i;
+            if ($i > 0 && $masked[$i - 1] === $source[$i - 1] && !str_contains('`*_~^]}>', $source[$i - 1])) {
+                while ($start > $cursor && $masked[$start - 1] === $source[$start - 1] && !str_contains(" \t\n\r\v\f\"'{}[]`\0)>|", $source[$start - 1])) {
+                    $start--;
+                }
+                if ($start < $i && preg_match('/[^\s]+$/u', substr($source, $start, $i - $start), $word, PREG_OFFSET_CAPTURE) === 1) {
+                    $start += $word[0][1];
+                } else {
+                    $start = $i;
+                }
+                $closer = $source[$attrs['end']] ?? '';
+                if ($closer !== '' && str_contains('_*~^', $closer)) {
+                    for ($at = $i - 1; $at >= $start; $at--) {
+                        if ($source[$at] !== $closer) {
+                            continue;
+                        }
+                        $escapes = 0;
+                        for ($back = $at - 1; $back >= 0 && $source[$back] === '\\'; $back--) {
+                            $escapes++;
+                        }
+                        if ($escapes % 2 === 0) {
+                            $start = $at + 1;
+
+                            break;
+                        }
+                    }
+                } elseif ($start < $i && str_contains('_*~^', $source[$start]) && $lastDelimiters[$source[$start]] >= $attrs['end']) {
+                    $start = $i;
+                }
+                if ($start > 0 && $source[$start - 1] === '{' && str_contains('+-=', $source[$start] ?? '')) {
+                    $start++;
+                }
+            }
+            if ($start < $i) {
+                $token = $prefix . count($spans) . "\0";
+                $body = substr($this->convert('x ' . substr($source, $start, $i - $start)), 2);
+                if (str_starts_with($body, '^')) {
+                    $body = '\\' . $body;
+                }
+                $spans[$token] = '[' . $body . ']' . $attrs['source'];
+                $output .= substr($source, $cursor, $start - $cursor) . $token;
+                $cursor = $attrs['end'];
+            }
+            $i = $attrs['end'] - 1;
+        }
+
+        return $output . substr($source, $cursor);
+    }
+
     public function convertWithFidelityReport(string $djot): MigrationResult
     {
-        return $this->unverifiedMigrationResult($this->convert($djot), 'djot');
+        return $this->assessedMigrationResult($djot, $this->convert($djot), 'djot');
     }
 
     /**
@@ -437,6 +690,90 @@ class DjotToCarve
         }
 
         return $bytes;
+    }
+
+    private function escapeInvalidAttributeHashes(string $source): string
+    {
+        $masked = preg_replace_callback('~<[A-Za-z][A-Za-z0-9+.-]*:[^<>\s]*>~', static fn (array $match): string => str_repeat(' ', strlen($match[0])), $this->maskCodeAndDestinations($source)) ?? $source;
+        $escapes = [];
+        $length = strlen($source);
+        for ($i = 0; $i < $length; $i++) {
+            if ($source[$i] !== '{' || $masked[$i] !== '{') {
+                continue;
+            }
+            $slashes = 0;
+            for ($before = $i - 1; $before >= 0 && $source[$before] === '\\'; $before--) {
+                $slashes++;
+            }
+            if ($slashes % 2 !== 0) {
+                continue;
+            }
+            $quote = false;
+            $comment = false;
+            $invalid = false;
+            for ($end = $i + 1; $end < $length; $end++) {
+                $char = $source[$end];
+                if ($char === "\n" && preg_match('/\G[ \t]*\n/', $source, offset: $end + 1) === 1) {
+                    break;
+                }
+                if ($quote) {
+                    if ($char === '\\' && ($source[$end + 1] ?? '') !== "\n") {
+                        $end++;
+                    } elseif ($char === '"') {
+                        $quote = false;
+                    }
+
+                    continue;
+                }
+                if ($masked[$end] !== $source[$end]) {
+                    $invalid = true;
+
+                    continue;
+                }
+                if ($char === '\\') {
+                    $invalid = true;
+                    if (($source[$end + 1] ?? '') !== "\n") {
+                        $end++;
+                    }
+
+                    continue;
+                }
+                if ($char === '}') {
+                    break;
+                }
+                if ($char === '%') {
+                    $comment = !$comment;
+
+                    continue;
+                }
+                if ($comment) {
+                    continue;
+                }
+                if ($char === '"') {
+                    $quote = true;
+
+                    continue;
+                }
+                if ($char === '{') {
+                    break;
+                }
+                if ($char === '<' || $char === '>') {
+                    $invalid = true;
+                }
+            }
+            if (($source[$i + 1] ?? '') === '#' && (($source[$end] ?? '') !== '}' || $invalid)) {
+                $escapes[] = $i;
+            }
+            $i = max($i, $end - (($source[$end] ?? '') === '{' ? 1 : 0));
+        }
+        $output = '';
+        $cursor = 0;
+        foreach ($escapes as $at) {
+            $output .= substr($source, $cursor, $at - $cursor) . '\\{\\#';
+            $cursor = $at + 2;
+        }
+
+        return $output . substr($source, $cursor);
     }
 
     protected function escapePlainDjotText(string $source, string $masked): string

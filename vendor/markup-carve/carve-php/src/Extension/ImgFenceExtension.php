@@ -6,6 +6,7 @@ namespace MarkupCarve\Carve\Extension;
 
 use InvalidArgumentException;
 use MarkupCarve\Carve\CarveConverter;
+use MarkupCarve\Carve\CodePayload;
 use MarkupCarve\Carve\Event\RenderEvent;
 use MarkupCarve\Carve\Node\Block\CodeBlock;
 use MarkupCarve\Carve\Renderer\HtmlRenderer;
@@ -142,7 +143,7 @@ class ImgFenceExtension implements StaticRenderExtensionInterface
      */
     protected function renderCodeBlock(CodeBlock $node, HtmlRenderer $renderer): string
     {
-        $result = SvgSanitizer::sanitize($node->getContent(), $this->options);
+        $result = SvgSanitizer::sanitize(CodePayload::joinedLines($node->getContent()), $this->options);
         if (!$result['ok']) {
             return $this->sourceFallback($node);
         }
@@ -212,11 +213,11 @@ class ImgFenceExtension implements StaticRenderExtensionInterface
         }
 
         $attrs = [];
-        foreach ($node->getAttributes() as $name => $value) {
+        foreach ($node->getAttributeEntries() as $name => $value) {
             if (in_array(strtolower((string)$name), $drop, true)) {
                 continue;
             }
-            $attrs[(string)$name] = (string)$value;
+            $attrs[(string)$name] = $value;
         }
 
         // Always-on hardening, then optional safe-mode name filtering — matching
@@ -225,10 +226,6 @@ class ImgFenceExtension implements StaticRenderExtensionInterface
         $safeMode = $renderer->getSafeMode();
         if ($safeMode !== null) {
             $attrs = $safeMode->filterAttributes($attrs);
-        }
-        if (isset($attrs['class']) && $attrs['class'] !== '') {
-            $classes = preg_split('/\s+/', trim($attrs['class'])) ?: [];
-            $attrs['class'] = implode(' ', array_values(array_unique($classes)));
         }
 
         return $renderer->renderAttributeArray($attrs);
@@ -244,7 +241,7 @@ class ImgFenceExtension implements StaticRenderExtensionInterface
             ? ' class="language-' . StringUtil::escapeHtml($lang) . '"'
             : '';
 
-        return '<pre><code' . $langAttr . '>' . StringUtil::escapeHtml($node->getContent()) . "\n</code></pre>\n";
+        return '<pre><code' . $langAttr . '>' . StringUtil::escapeHtml(CodePayload::joinedLines($node->getContent())) . "\n</code></pre>\n";
     }
 
     /**

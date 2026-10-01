@@ -4,10 +4,16 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Node;
 
+use InvalidArgumentException;
 use MarkupCarve\Carve\Ast\SourceSpan;
+use OutOfBoundsException;
 
 /**
- * Base class for all AST nodes
+ * Base class for all AST nodes.
+ *
+ * A child belongs to one parent. Attaching it elsewhere moves it out of its
+ * old parent's child list. Bulk operations reject duplicate children and all
+ * attachment methods reject cycles before changing either tree.
  */
 abstract class Node
 {
@@ -29,6 +35,11 @@ abstract class Node
      * @var list<string>
      */
     protected array $attributeOrder = [];
+
+    /**
+     * @var list<string>
+     */
+    protected array $classEntries = [];
 
     /**
      * Import-only source details that are not part of the public AST.
@@ -54,6 +65,16 @@ abstract class Node
     }
 
     /**
+     * Whether any render hint is set on this node.
+     *
+     * @internal
+     */
+    public function hasRenderHints(): bool
+    {
+        return $this->renderHints !== [];
+    }
+
+    /**
      * Where this node came from, when the parser recorded it.
      *
      * Null is a real answer, not a placeholder: PART 12 §4 forbids emitting a
@@ -74,12 +95,16 @@ abstract class Node
 
     public function appendChild(Node $child): void
     {
+        $this->assertCanAdopt($child);
+        $child->parent?->removeChild($child);
         $child->parent = $this;
         $this->children[] = $child;
     }
 
     public function prependChild(Node $child): void
     {
+        $this->assertCanAdopt($child);
+        $child->parent?->removeChild($child);
         $child->parent = $this;
         array_unshift($this->children, $child);
     }
@@ -104,10 +129,83 @@ abstract class Node
      */
     public function setChildren(array $children): void
     {
+        $incoming = $this->validateChildren($children);
+        $this->detachChildrenFromOtherParents($children, $incoming);
+        foreach ($this->children as $child) {
+            $child->parent = null;
+        }
         foreach ($children as $child) {
             $child->parent = $this;
         }
         $this->children = array_values($children);
+    }
+
+    /**
+     * @param array<\MarkupCarve\Carve\Node\Node> $children
+     *
+     * @throws \InvalidArgumentException
+     *
+     * @return array<int, true>
+     */
+    private function validateChildren(array $children): array
+    {
+        $incoming = [];
+        $ancestors = null;
+        foreach ($children as $child) {
+            if ($child === $this || isset($incoming[spl_object_id($child)])) {
+                throw new InvalidArgumentException('A child must be distinct from its parent and siblings.');
+            }
+            if ($child->parent !== $this && $child->hasChildren()) {
+                if ($ancestors === null) {
+                    $ancestors = [];
+                    for ($ancestor = $this->parent; $ancestor !== null; $ancestor = $ancestor->parent) {
+                        $ancestors[spl_object_id($ancestor)] = true;
+                    }
+                }
+                if (isset($ancestors[spl_object_id($child)])) {
+                    throw new InvalidArgumentException('A node cannot contain its ancestor.');
+                }
+            }
+            $incoming[spl_object_id($child)] = true;
+        }
+
+        return $incoming;
+    }
+
+    /**
+     * @param array<\MarkupCarve\Carve\Node\Node> $children
+     * @param array<int, true> $incoming
+     */
+    private function detachChildrenFromOtherParents(array $children, array $incoming): void
+    {
+        $parents = [];
+        foreach ($children as $child) {
+            if ($child->parent !== null && $child->parent !== $this) {
+                $parents[spl_object_id($child->parent)] = $child->parent;
+            }
+        }
+        // Remove moved children in one pass per old parent.
+        foreach ($parents as $parent) {
+            $parent->children = array_values(array_filter(
+                $parent->children,
+                static fn (Node $child): bool => !isset($incoming[spl_object_id($child)]),
+            ));
+        }
+    }
+
+    private function assertCanAdopt(Node $child): void
+    {
+        if ($child === $this) {
+            throw new InvalidArgumentException('A node cannot contain itself.');
+        }
+        if ($child->parent === $this || !$child->hasChildren()) {
+            return;
+        }
+        for ($ancestor = $this->parent; $ancestor !== null; $ancestor = $ancestor->parent) {
+            if ($ancestor === $child) {
+                throw new InvalidArgumentException('A node cannot contain its ancestor.');
+            }
+        }
     }
 
     public function getParent(): ?Node
@@ -122,8 +220,28 @@ abstract class Node
 
     public function replaceChild(int $index, Node $child): void
     {
-        $child->parent = $this;
+        if (!isset($this->children[$index])) {
+            throw new OutOfBoundsException('The child index does not exist.');
+        }
+        $oldChild = $this->children[$index];
+        if ($oldChild === $child) {
+            return;
+        }
+        $this->assertCanAdopt($child);
+        if ($child->parent === $this) {
+            $previousIndex = array_search($child, $this->children, true);
+            if ($previousIndex !== false) {
+                array_splice($this->children, (int)$previousIndex, 1);
+                if ($previousIndex < $index) {
+                    $index--;
+                }
+            }
+        } else {
+            $child->parent?->removeChild($child);
+        }
         $this->children[$index] = $child;
+        $oldChild->parent = null;
+        $child->parent = $this;
     }
 
     /**
@@ -136,9 +254,7 @@ abstract class Node
             return false;
         }
 
-        $newChild->parent = $this;
-        $this->children[$index] = $newChild;
-        $oldChild->parent = null;
+        $this->replaceChild((int)$index, $newChild);
 
         return true;
     }
@@ -156,12 +272,35 @@ abstract class Node
             return false;
         }
 
-        foreach ($newChildren as $child) {
-            $child->parent = $this;
-        }
+        if (count($newChildren) === 1) {
+            $this->replaceChild((int)$index, $newChildren[0]);
 
-        array_splice($this->children, (int)$index, 1, $newChildren);
-        $oldChild->parent = null;
+            return true;
+        }
+        $incoming = $this->validateChildren($newChildren);
+        $movesSibling = false;
+        foreach ($newChildren as $child) {
+            $movesSibling = $movesSibling || $child->parent === $this;
+        }
+        if (!$movesSibling) {
+            $this->detachChildrenFromOtherParents($newChildren, $incoming);
+            foreach ($newChildren as $child) {
+                $child->parent = $this;
+            }
+            array_splice($this->children, (int)$index, 1, $newChildren);
+            $oldChild->parent = null;
+
+            return true;
+        }
+        $children = [];
+        foreach ($this->children as $child) {
+            if ($child === $oldChild) {
+                array_push($children, ...$newChildren);
+            } elseif (!isset($incoming[spl_object_id($child)])) {
+                $children[] = $child;
+            }
+        }
+        $this->setChildren($children);
 
         return true;
     }
@@ -198,9 +337,26 @@ abstract class Node
         return $child;
     }
 
-    public function setAttribute(string $key, string $value): void
+    /**
+     * @param string $key
+     * @param list<string>|string $value
+     *
+     * @throws \InvalidArgumentException
+     */
+    public function setAttribute(string $key, array|string $value): void
     {
+        if (is_array($value)) {
+            if ($key !== 'class') {
+                throw new InvalidArgumentException('Only class accepts a list of values.');
+            }
+            $this->setClassList($value);
+
+            return;
+        }
         $this->attributes[$key] = $value;
+        if ($key === 'class') {
+            $this->classEntries = [$value];
+        }
         $this->recordAttributeSlot($key === 'id' ? '#id' : ($key === 'class' ? '.class' : $key));
     }
 
@@ -220,10 +376,17 @@ abstract class Node
     public function setSynthesizedAttribute(string $key, string $value): void
     {
         $this->attributes[$key] = $value;
+        if ($key === 'class') {
+            $this->classEntries = [$value];
+        }
     }
 
     public function getAttribute(string $key): ?string
     {
+        if ($key === 'class' && isset($this->attributes['class'])) {
+            return implode(' ', $this->classEntries);
+        }
+
         return $this->attributes[$key] ?? null;
     }
 
@@ -232,15 +395,64 @@ abstract class Node
      */
     public function getAttributes(): array
     {
-        return $this->attributes;
+        $attributes = $this->attributes;
+        if (isset($attributes['class'])) {
+            $attributes['class'] = implode(' ', $this->classEntries);
+        }
+
+        return $attributes;
     }
 
     /**
-     * @param array<string, string> $attributes
+     * Attribute values with the class slot kept as authored entries.
+     *
+     * @return array<string, string|list<string>>
+     */
+    public function getAttributeEntries(): array
+    {
+        $attributes = $this->attributes;
+        if (isset($attributes['class'])) {
+            $attributes['class'] = $this->classEntries;
+        }
+
+        return $attributes;
+    }
+
+    /**
+     * @param list<string> $classes
+     */
+    public function setClassList(array $classes): void
+    {
+        $this->classEntries = $classes;
+        if ($classes === []) {
+            unset($this->attributes['class']);
+        } else {
+            $this->attributes['class'] = '';
+            $this->recordAttributeSlot('.class');
+        }
+    }
+
+    /**
+     * @param array<string, string|list<string>> $attributes
+     */
+    private function storeAttributes(array $attributes): void
+    {
+        foreach ($attributes as $key => $value) {
+            if ($key === 'class') {
+                $this->classEntries = is_array($value) ? $value : [$value];
+                $this->attributes['class'] = '';
+            } elseif (is_string($value)) {
+                $this->attributes[$key] = $value;
+            }
+        }
+    }
+
+    /**
+     * @param array<string, string|list<string>> $attributes
      */
     public function setAttributes(array $attributes): void
     {
-        $this->attributes = array_merge($this->attributes, $attributes);
+        $this->storeAttributes($attributes);
         foreach ($attributes as $key => $_value) {
             $name = (string)$key;
             $this->recordAttributeSlot($name === 'id' ? '#id' : ($name === 'class' ? '.class' : $name));
@@ -248,12 +460,12 @@ abstract class Node
     }
 
     /**
-     * @param array<string, string> $attributes
+     * @param array<string, string|list<string>> $attributes
      * @param list<string> $order
      */
     public function setAttributesWithOrder(array $attributes, array $order): void
     {
-        $this->attributes = array_merge($this->attributes, $attributes);
+        $this->storeAttributes($attributes);
         foreach ($order as $slot) {
             $this->recordAttributeSlot($slot);
         }
@@ -291,7 +503,7 @@ abstract class Node
      * when a `{#id}` line precedes a single-image paragraph, so the id lands on
      * the promoted bare `<img>` (matching carve-js / carve-rs).
      *
-     * @param array<string, string> $attributes
+     * @param array<string, string|list<string>> $attributes
      * @param list<string> $order
      */
     public function mergeLeadingAttributes(array $attributes, array $order): void
@@ -299,14 +511,15 @@ abstract class Node
         if ($attributes === []) {
             return;
         }
-        $own = $this->attributes;
+        $own = $this->getAttributeEntries();
         $ownOrder = $this->attributeOrder;
         // Classes accumulate leading-then-own.
         if (isset($attributes['class'], $own['class'])) {
-            $own['class'] = trim($attributes['class'] . ' ' . $own['class']);
+            $own['class'] = array_merge((array)$attributes['class'], (array)$own['class']);
         }
         // Leading provides values the node lacks; the node's own win on conflict.
-        $this->attributes = array_merge($attributes, $own);
+        $this->attributes = [];
+        $this->storeAttributes(array_merge($attributes, $own));
         // Order: leading slots first, then the node's own not-yet-present slots.
         $merged = $order;
         foreach ($ownOrder as $slot) {
@@ -325,6 +538,9 @@ abstract class Node
     public function removeAttribute(string $key): void
     {
         unset($this->attributes[$key]);
+        if ($key === 'class') {
+            $this->classEntries = [];
+        }
     }
 
     /**
@@ -337,8 +553,7 @@ abstract class Node
             return;
         }
 
-        $classes = (string)($this->getAttribute('class') ?? '');
-        $classList = $classes !== '' ? (preg_split('/\s+/', trim($classes)) ?: []) : [];
+        $classList = $this->classEntries;
 
         // addClass() is the PROGRAMMATIC path (extensions, default attributes);
         // it stays idempotent. Source-order accumulation WITHOUT de-dup (grammar
@@ -348,7 +563,7 @@ abstract class Node
         }
 
         $classList[] = $class;
-        $this->setAttribute('class', implode(' ', $classList));
+        $this->setClassList($classList);
     }
 
     /**
@@ -358,12 +573,9 @@ abstract class Node
      */
     public function appendClass(string $class): void
     {
-        $class = trim($class);
-        if ($class === '') {
-            return;
-        }
-        $classes = (string)($this->getAttribute('class') ?? '');
-        $this->setAttribute('class', $classes === '' ? $class : $classes . ' ' . $class);
+        $this->classEntries[] = $class;
+        $this->attributes['class'] = '';
+        $this->recordAttributeSlot('.class');
     }
 
     protected function recordAttributeSlot(string $slot): void
@@ -394,20 +606,13 @@ abstract class Node
     }
 
     /**
-     * Get all CSS classes as an array
+     * Get authored class entries, including internal whitespace and empty values.
      *
      * @return list<string>
      */
     public function getClassList(): array
     {
-        $classes = $this->getAttribute('class') ?? '';
-        if ($classes === '') {
-            return [];
-        }
-
-        $classList = preg_split('/\s+/', trim($classes)) ?: [];
-
-        return array_values(array_filter($classList, fn ($c) => $c !== ''));
+        return $this->classEntries;
     }
 
     /**

@@ -163,6 +163,7 @@ class Profile
                 NodeType::MENTION,
                 NodeType::CODE,
                 NodeType::LINK,
+                NodeType::NON_BREAKING_SPACE,
                 NodeType::SOFT_BREAK,
                 NodeType::HARD_BREAK,
                 NodeType::DELETE,
@@ -243,6 +244,7 @@ class Profile
                 NodeType::INSERT,
                 NodeType::SUPERSCRIPT,
                 NodeType::SUBSCRIPT,
+                NodeType::NON_BREAKING_SPACE,
                 NodeType::SOFT_BREAK,
                 NodeType::HARD_BREAK,
             ])
@@ -506,6 +508,13 @@ class Profile
         if ($node instanceof Link && $node->isAutolink()) {
             return NodeType::AUTOLINK;
         }
+        // Asked BEFORE the callout question, in the clause's own order. The two
+        // lists do not overlap, so nothing turns on it, but a reader checking
+        // CARVE-P12-057 against this finds the three branches in the order the
+        // clause names them.
+        if ($node instanceof Div && $node->directiveKind() !== null) {
+            return NodeType::DIRECTIVE;
+        }
         if ($node instanceof Div && $node->admonitionKind() !== null) {
             return NodeType::ADMONITION;
         }
@@ -529,6 +538,12 @@ class Profile
         return match ($type) {
             NodeType::AUTOLINK => [NodeType::AUTOLINK, NodeType::LINK],
             NodeType::ADMONITION => [NodeType::ADMONITION, NodeType::DIV],
+            // `::: toc` classified as `div` before the split, through the
+            // not-a-Tier-1-kind branch. Without the supertype, splitting the
+            // type would let it through every deny list that already names
+            // `div` - a widening nobody asked for. It stays deniable under its
+            // own name too, which the vocabulary already promised.
+            NodeType::DIRECTIVE => [NodeType::DIRECTIVE, NodeType::DIV],
             default => [$type],
         };
     }
@@ -565,6 +580,13 @@ class Profile
     private const NON_DENIABLE_TYPES = [
         'raw_text',
         'document',
+        // A caption belongs to its host, so denying `figure`, `figure_group` or
+        // `table` is what denies a caption and there is nothing separate left to
+        // refuse (carve#2207, carve#2239). Only this engine's parse tree holds a
+        // Caption block at all; asking about it reported a violation under a name
+        // no host can act on, and turned an allowed figure's `<figcaption>` into
+        // a paragraph.
+        NodeType::CAPTION,
     ];
 
     /**

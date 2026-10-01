@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Ast;
 
+use InvalidArgumentException;
 use JsonException;
 use MarkupCarve\Carve\CarveConverter;
 use MarkupCarve\Carve\Exception\AstDecodeException;
+use MarkupCarve\Carve\Node\Block\BlockExtension;
 use MarkupCarve\Carve\Node\Block\Comment;
 use MarkupCarve\Carve\Node\Block\Div;
 use MarkupCarve\Carve\Node\Block\Footnote as FootnoteBlock;
 use MarkupCarve\Carve\Node\Block\Heading;
+use MarkupCarve\Carve\Node\Block\LineBlock;
 use MarkupCarve\Carve\Node\Block\ListBlock;
 use MarkupCarve\Carve\Node\Block\ListItem;
 use MarkupCarve\Carve\Node\Block\Paragraph;
@@ -19,11 +22,13 @@ use MarkupCarve\Carve\Node\Block\TableCell;
 use MarkupCarve\Carve\Node\Block\TableRow;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Node\Inline\Abbreviation;
+use MarkupCarve\Carve\Node\Inline\CitationGroup;
 use MarkupCarve\Carve\Node\Inline\FootnoteRef;
 use MarkupCarve\Carve\Node\Inline\InlineFootnote;
 use MarkupCarve\Carve\Node\Inline\Link;
 use MarkupCarve\Carve\Node\Inline\Mention;
 use MarkupCarve\Carve\Node\Inline\RawText;
+use MarkupCarve\Carve\Node\Inline\Ruby;
 use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Inline\UnresolvedReference;
 use MarkupCarve\Carve\Node\Node;
@@ -65,13 +70,18 @@ class AstCodec
     /**
      * Node types this engine has and the wire does not, and what each publishes.
      *
+     * `section` LEFT this list with the pin that reached carve#2207: the wire
+     * now has the type, and flattening it to a `div` on the way out was the
+     * loss that clause exists to stop - the ProseMirror bridge builds a
+     * section, so the nesting really did arrive and really did get thrown away.
+     * No parse produces one, so nothing else about the encoder moves.
+     *
      * @var array<string, string>
      */
     public const NOT_ON_THE_WIRE = [
         'caption' => 'paragraph',
         'substitution_half' => 'span',
         'raw_text' => 'text',
-        'section' => 'div',
     ];
 
     /**
@@ -106,6 +116,12 @@ class AstCodec
     public const HAND_WRITTEN_FIELDS = [
         'abbreviation' => ['abbr'],
         'admonition' => ['kind'],
+        // Same derivation as an admonition's: the opener word, which this engine
+        // keeps as the first class rather than as a field.
+        'directive' => ['kind'],
+        // The extension's data, kept out of the reflection walk so a `type` key
+        // inside an opaque payload is not read as a node.
+        'block_extension' => ['payload'],
         'autolink' => ['text'],
         'comment' => ['block'],
         // `caption` is a FIELD holding inline content, not a child container -
@@ -116,15 +132,10 @@ class AstCodec
         'mention' => ['user'],
         // The halves are FIELDS holding inline content, not child containers.
         'substitution' => ['old', 'new'],
-        'table_cell' => ['header'],
+        'table_cell' => ['header', 'rowspan', 'colspan', 'blocks'],
         'tag' => ['name'],
     ];
 
-    /**
-     * Fields the reference publishes even when they hold this engine's default.
-     *
-     * @var array<string>
-     */
     /**
      * Fields the reference publishes on EVERY node of that type, so this engine
      * must too - even when the value equals this engine's property default.
@@ -147,7 +158,14 @@ class AstCodec
     private const ALWAYS_PUBLISHED = [
         'abbreviation.abbr', 'abbreviation.expansion', 'abbreviation_def.abbr',
         'abbreviation_def.expansion', 'admonition.children', 'admonition.kind',
-        'autolink.href', 'autolink.text', 'block_quote.children',
+        'autolink.href', 'autolink.text',
+        // `directive.kind` and `directive.children` are produced from source.
+        // The rest are interchange-only types this engine never builds. The
+        // entries keep the list a faithful copy of the schema's `required`,
+        // which is what RequiredFieldsAreAlwaysPublishedTest compares.
+        'block_extension.fallback', 'block_extension.name', 'directive.children', 'directive.kind',
+        'ruby.pairs', 'section.children', 'small_caps.children',
+        'block_quote.children',
         'citation.key', 'citation.pos', 'citation.suppressAuthor',
         'citation_definition.children', 'citation_definition.key',
         'citation_group.items', 'citation_group.raw',
@@ -159,7 +177,7 @@ class AstCodec
         'document.srcByteLength', 'emphasis.children', 'escaped_text.value',
         'figure.caption', 'figure.target', 'figure_group.children',
         'footnote.children',
-        'footnote.label', 'footnote_ref.id',
+        'footnote.label', 'footnote_ref.label',
         'frontmatter.content', 'frontmatter.format',
         'heading.children', 'heading.level', 'heading_ref.target',
         'highlight.children', 'image.alt', 'image.src',
@@ -190,6 +208,7 @@ class AstCodec
         'children',
         'attributes',
         'attributeOrder',
+        'classEntries',
         // Handled explicitly rather than by the reflection walk: PART 12 §4
         // gives `pos` a defined shape, so it converts to and from the value
         // object instead of being assigned raw.
@@ -302,9 +321,8 @@ class AstCodec
      * this runs, every caption in a position the reference names is a field, so
      * a `caption` node reaching here is one the reference has no home for.
      *
-     * `attrs` and `pos` hold named slots rather than nodes, and a `keyValues`
-     * entry can be spelled `type` - descending into them would rename an
-     * attribute.
+     * `attrs` and `pos` hold named slots rather than nodes. An extension's
+     * `payload` is opaque and may also contain a key spelled `type`.
      *
      * @param array<mixed> $encoded
      *
@@ -324,7 +342,11 @@ class AstCodec
         }
 
         foreach ($encoded as $key => $value) {
-            if ($key === 'attrs' || $key === 'pos' || !is_array($value)) {
+            if (
+                in_array($key, ['attrs', 'headAttrs', 'footAttrs', 'pos'], true)
+                || ($encoded['type'] ?? null) === 'block_extension' && $key === 'payload'
+                || !is_array($value)
+            ) {
                 continue;
             }
             $encoded[$key] = self::mapInternalTypes($value);
@@ -332,26 +354,6 @@ class AstCodec
 
         return $encoded;
     }
-
-    /**
-     * Move abbreviation definitions off the ROOT and into the tree.
-     *
-     * PART 12 §7 fixes the root at `type`, `children` and `srcByteLength`, and
-     * this engine kept two more fields there: the `abbr => expansion` map and a
-     * flag recording whether the definitions preceded the body. Both are
-     * authored content - dropping them would lose every `*[ABBR]: ...` line -
-     * so they move into `abbreviation_def` block nodes, which is where the
-     * reference publishes them.
-     *
-     * The flag does not need a field of its own: it says WHERE the definitions
-     * were, and the nodes are now somewhere. Publishing them first or last says
-     * the same thing, and `decode` reads it back off the placement - the same
-     * trick `comment.block` uses for a fence width.
-     *
-     * @param array<string, mixed> $encoded
-     *
-     * @return array<string, mixed>
-     */
 
     /**
      * @param array<string, mixed> $encoded
@@ -424,6 +426,28 @@ class AstCodec
     }
 
     /**
+     * @param array<mixed> $value
+     *
+     * @return array<mixed>
+     */
+    private static function jsonSectionObjects(array $value): array
+    {
+        foreach ($value as $key => $item) {
+            if ($key === 'payload' || !is_array($item)) {
+                continue;
+            }
+            $item = self::jsonSectionObjects($item);
+            if (($key === 'headAttrs' || $key === 'footAttrs' || $key === 'attrs' || $key === 'keyValues') && $item === []) {
+                $value[$key] = (object)[];
+            } else {
+                $value[$key] = $item;
+            }
+        }
+
+        return $value;
+    }
+
+    /**
      * The inverse: `abbreviation_def` children back onto the document.
      *
      * `abbreviationsBeforeBody` is DERIVED from where they sat - before any
@@ -479,7 +503,7 @@ class AstCodec
         // structural levels on the wire. Left at the default, this threw on a
         // document the parser had just produced.
         return (string)json_encode(
-            $this->encode($document),
+            self::jsonSectionObjects($this->encode($document)),
             $flags | JSON_THROW_ON_ERROR,
             self::MAX_JSON_DEPTH,
         );
@@ -495,7 +519,7 @@ class AstCodec
         // FIRST, ahead of every other question this method asks. `decodeJson`
         // is bounded for free because `json_decode` takes a depth argument;
         // this entry point is handed a structure somebody else decoded, and
-        // everything below here - `refuseRetiredShapes`, `verifyNoUnnamedSlots`,
+        // everything below here - `verifyNoUnnamedSlots`,
         // `AstSchema::firstViolation`, `decodeNode` - is plain recursion. A
         // payload past the bound exhausts the C stack, and a segmentation fault
         // is not a depth check failing, it is the absence of one.
@@ -563,19 +587,6 @@ class AstCodec
             }
         }
 
-        // The five pre-PART 12 §7 spellings this codec used to normalize on the
-        // way in (carve-php#1002). They are refused now, and each one is a
-        // shape the schema would refuse anyway - a root field §7 does not name,
-        // a `footnote` missing `label`, a type the vocabulary does not hold. It
-        // is asked FIRST so the answer names the spelling and the one-shot
-        // migration rather than reporting the same payload as an anonymous
-        // schema violation a reader cannot act on.
-        //
-        // None of the sixteen rows §12(d) tabulates carries one of these, so
-        // this cannot answer in their place - PayloadIsValidatedAgainstTheSchema
-        // Test measures that rather than assuming it.
-        self::refuseRetiredShapes($data);
-
         // PART 12 §11, and on the payload as the CALLER wrote it: everything
         // below rewrites `$data`, and a check asking afterwards would be asking
         // about a payload this method produced. Before the decode as well as
@@ -631,6 +642,10 @@ class AstCodec
         // other block, so a tree survives the round trip (PART 12 §6).
         [$data, $abbreviations, $beforeBody, $authoredAbbreviations] = self::liftAbbreviationDefs($data);
 
+        $rootType = $data['type'] ?? null;
+        if (is_string($rootType) && $rootType !== 'document' && isset(self::classMap()[ReferenceShape::classTypeFor($rootType)])) {
+            throw new AstDecodeException('The payload root must be a document node');
+        }
         $node = $this->decodeNode($data);
         if (!$node instanceof Document) {
             throw new AstDecodeException('The payload root must be a document node');
@@ -910,72 +925,7 @@ class AstCodec
 
     /**
      * Re-encode what was just decoded and complain if a field went missing.
-     */
-
-    /**
-     * PART 12 §7's shape, and only it: refuse the five pre-§7 spellings this
-     * codec used to normalize on the way in, and the node types this engine
-     * used to publish that the vocabulary has never held.
      *
-     * Every one of them is refused by the schema too - §7 fixes the root at
-     * three fields, `label` is required on a `footnote`, and `raw_text`,
-     * `caption` and `section` are types it does not list - so this adds no NEW
-     * refusal. What it adds is the report: the spelling by name, and the one
-     * command that converts a stored payload. Told only that a payload "does
-     * not satisfy the AST schema", an application holding documents written by
-     * an older version of this package would have to work out for itself that
-     * the fix is a rewrite rather than a re-parse.
-     *
-     * @param array<mixed> $payload
-     *
-     * @throws \MarkupCarve\Carve\Exception\AstDecodeException
-     */
-    private static function refuseRetiredShapes(array $payload): void
-    {
-        $children = $payload['children'] ?? null;
-        $arrayIsListFunction = function (array $array): bool {
-            if (function_exists('array_is_list')) {
-                return array_is_list($array);
-            }
-            if ($array === []) {
-                return true;
-            }
-            $current_key = 0;
-            foreach ($array as $key => $noop) {
-                if ($key !== $current_key) {
-                    return false;
-                }
-                ++$current_key;
-            }
-            return true;
-        };
-        if (!is_array($children) || !$arrayIsListFunction($children)) {
-            // A root with no usable `children` is refused by §12(a) or (d), and
-            // the upgrade cannot place a node in something that is not a list -
-            // so answering here would send a caller to a migration that returns
-            // the payload unchanged, and the second decode would say the same
-            // thing again. Let the clause that can be acted on answer.
-            return;
-        }
-
-        $found = StoredPayloadUpgrade::retiredShapesIn($payload);
-        if ($found === []) {
-            return;
-        }
-
-        throw new AstDecodeException(sprintf(
-            'The payload carries %s, which this engine no longer reads. PART 12 §7 fixes the '
-                . 'wire shape and §12(d) validates a payload as written, so a spelling that '
-                . 'predates §7 is refused rather than normalized on the way in, and a node type '
-                . 'the vocabulary has never held is refused rather than read back. Convert a '
-                . 'stored payload once with %s::upgrade(), which needs the payload only and not '
-                . 'the source it was parsed from.',
-            implode(', ', $found),
-            StoredPayloadUpgrade::class,
-        ));
-    }
-
-    /**
      * @param array<string, mixed> $input
      * @param \MarkupCarve\Carve\Node\Document $document
      *
@@ -1156,6 +1106,10 @@ class AstCodec
 
         foreach ($data as $key => $value) {
             if (!is_array($value)) {
+                continue;
+            }
+
+            if ($type === 'block_extension' && $key === 'payload') {
                 continue;
             }
 
@@ -1364,7 +1318,9 @@ class AstCodec
             throw $e;
         }
 
-        return $this->decode($data);
+        $raw = json_decode($json, false, self::MAX_JSON_DEPTH, JSON_THROW_ON_ERROR);
+
+        return $this->decode(OpaqueJsonPayloads::restore($data, $raw));
     }
 
     /**
@@ -1372,9 +1328,8 @@ class AstCodec
      *
      * PART 12 §12(d) already answers this question once: a type registered with
      * `register()` and ITS SUBTREE are outside the schema by construction, so
-     * the rule has nothing to decide about them. The passes that rewrite an
-     * encoded tree - publishing an internal type under a vocabulary name, and
-     * the stored-payload upgrade - draw the same line, and for the same reason:
+     * the rule has nothing to decide about them. The pass that publishes an
+     * internal type under a vocabulary name draws the same line for the same reason:
      * an application node's state is an array whose keys this package did not
      * choose, so a key spelled `type` there is data rather than a node
      * (carve-php#1002).
@@ -1434,13 +1389,17 @@ class AstCodec
             }
             $schema[$type] = ['fields' => $fields, 'required' => $required];
         }
-        // `citation` has no PHP Node class: it cannot occur outside a
-        // citation_group, and keeping it as an item map avoids a second owner
-        // for its prefix/locator/suffix nodes. It is nevertheless a typed node
-        // on the PART 12 wire and belongs in the advertised vocabulary.
+        // `citation` has no PHP Node class: parsed citations stay inside a
+        // citation_group as item maps. The schema also permits one as a direct
+        // inline child, which this decoder refuses (docs/ast-json.md).
+        // `pos` is NOT required: the wire made it optional on a citation an
+        // importer or an editing API synthesized (markup-carve/carve#2192), and
+        // this list mirrors the wire rather than a PHP property's default. This
+        // engine still publishes it on every citation it parses, which is what
+        // ALWAYS_PUBLISHED states.
         $schema['citation'] = [
-            'fields' => ['key', 'prefix', 'locator', 'locatorLabel', 'locatorValue', 'suffix', 'suppressAuthor', 'number', 'useIndex', 'pos'],
-            'required' => ['key', 'suppressAuthor', 'pos'],
+            'fields' => ['key', 'prefix', 'locator', 'locatorLabel', 'locatorValue', 'suffix', 'suppressAuthor', 'mode', 'number', 'useIndex', 'pos'],
+            'required' => ['key', 'suppressAuthor'],
         ];
         ksort($schema);
 
@@ -1448,12 +1407,34 @@ class AstCodec
     }
 
     /**
+     * Whether `title` must survive the default suppression above.
+     *
+     * An explicitly empty `""` opener title still counts as a supplied title
+     * (grammar 14-semantics-blocks.ebnf), and `title` is the only field that
+     * says so - `header` is internal. Suppressing the empty array made a
+     * supplied-but-empty title indistinguishable from none, so a JSON round
+     * trip rendered `aria-label` where a direct render rendered
+     * `aria-labelledby` and an empty title paragraph (carve-php#2459).
+     *
+     * Only the two wire types the schema gives a `title`: `div` forbids the
+     * field with `additionalProperties: false`, and no `:::` opener can give one
+     * a header anyway.
+     */
+    private static function publishesAnEmptyTitle(Node $node, string $type, string $field): bool
+    {
+        return $field === 'title'
+            && ($type === 'admonition' || $type === 'directive')
+            && $node instanceof Div
+            && $node->getHeader() !== null;
+    }
+
+    /**
      * Drop the opener word from a typed div's `class` attribute.
      *
-     * @param array<string, string> $attributes
+     * @param array<string, string|list<string>> $attributes
      * @param string|null $kind
      *
-     * @return array<string, string>
+     * @return array<string, string|list<string>>
      */
     private static function withoutOpenerClass(array $attributes, ?string $kind): array
     {
@@ -1461,7 +1442,7 @@ class AstCodec
             return $attributes;
         }
 
-        $classes = preg_split('/\s+/', trim($attributes['class'])) ?: [];
+        $classes = (array)$attributes['class'];
         $first = array_search($kind, $classes, true);
         if ($first !== false) {
             unset($classes[$first]);
@@ -1473,7 +1454,7 @@ class AstCodec
             return $attributes;
         }
 
-        $attributes['class'] = implode(' ', $classes);
+        $attributes['class'] = array_values($classes);
 
         return $attributes;
     }
@@ -1489,7 +1470,7 @@ class AstCodec
      */
     private static function openerKind(Div $node): ?string
     {
-        $classes = preg_split('/\s+/', trim((string)($node->getAttributes()['class'] ?? ''))) ?: [];
+        $classes = $node->getClassList();
 
         return ($classes[0] ?? '') === '' ? null : $classes[0];
     }
@@ -1507,7 +1488,7 @@ class AstCodec
      * `order` is not reconstructed - it is already recorded, because the
      * formatter needs the author's slot order to reproduce a source line.
      *
-     * @param array<string, string> $attributes
+     * @param array<string, string|list<string>> $attributes
      * @param list<string> $order
      *
      * @return array<string, mixed>
@@ -1518,10 +1499,8 @@ class AstCodec
         if (isset($attributes['id'])) {
             $wire['id'] = $attributes['id'];
         }
-        if (isset($attributes['class']) && $attributes['class'] !== '') {
-            // A class attribute holds a whitespace-separated list; the reference
-            // publishes it split, which is also how a consumer wants it.
-            $wire['classes'] = preg_split('/\s+/', trim($attributes['class'])) ?: [];
+        if (isset($attributes['class'])) {
+            $wire['classes'] = (array)$attributes['class'];
         }
 
         $keyValues = [];
@@ -1550,7 +1529,7 @@ class AstCodec
      *
      * @param array<string, mixed> $wire
      *
-     * @return array{0: array<string, string>, 1: list<string>}
+     * @return array{0: array<string, string|list<string>>, 1: list<string>}
      */
     private static function attrsFromWire(array $wire): array
     {
@@ -1563,7 +1542,7 @@ class AstCodec
         if (is_array($wire['classes'] ?? null)) {
             $classes = array_filter($wire['classes'], 'is_string');
             if ($classes !== []) {
-                $attrs['class'] = implode(' ', $classes);
+                $attrs['class'] = array_values($classes);
             }
         }
         if (is_array($wire['keyValues'] ?? null)) {
@@ -1613,7 +1592,7 @@ class AstCodec
         // Rebuild the map in the AUTHOR'S order, not the order this function
         // happened to collect the slots in. The renderer emits attributes in
         // storage order, so `{key=c .a #b}` came back as `{#b .a key=c}` and
-        // six corpus documents round-tripped to different HTML.
+        // authored attribute order was lost on round trip.
         //
         // An attribute the order does not name is STRUCTURAL rather than
         // authored - an admonition's kind class is set by the parser, not
@@ -1795,7 +1774,7 @@ class AstCodec
                 $type . '.' . $field,
                 self::ALWAYS_PUBLISHED,
                 true,
-            );
+            ) || self::publishesAnEmptyTitle($node, $type, $field);
             if (!$alwaysPublished && $default['has'] && $value === $default['value']) {
                 continue;
             }
@@ -1820,7 +1799,7 @@ class AstCodec
             $encoded[$field] = $this->encodeValue($value);
         }
 
-        $attributes = $node->getAttributes();
+        $attributes = $node->getAttributeEntries();
         if ($node instanceof Div && $node->isTyped()) {
             // The opener word is published as `kind` and is NOT an attribute the
             // author wrote in a block, so it must not appear in `attrs.classes`
@@ -1849,6 +1828,17 @@ class AstCodec
         }
 
         $children = $node->getChildren();
+        if ($node instanceof Ruby) {
+            // The same inlines are exposed as children for ordinary tree walks.
+            // The wire owns them only through pairs, never through children.
+            $children = [];
+        }
+        if ($node instanceof BlockExtension) {
+            // The fallback is exposed as the single child so every tree walk
+            // reaches it. The wire owns it through `fallback`, and the schema
+            // gives this type no `children` at all.
+            $children = [];
+        }
         if ($node instanceof Abbreviation) {
             // `abbr` carries the abbreviation and `expansion` what it stands
             // for; the Text child holds the abbreviation again, and publishing
@@ -1873,7 +1863,11 @@ class AstCodec
         // no children, and dropping the key made it differ from every other cell
         // in field set rather than in content.
         $container = ReferenceShape::containerFor($type);
-        if ($children === [] && in_array($type . '.' . $container, self::ALWAYS_PUBLISHED, true)) {
+        if ($node instanceof TableCell && $node->hasBlockContent()) {
+            $container = 'blocks';
+            unset($encoded['children']);
+        }
+        if ($children === [] && ($container === 'blocks' || in_array($type . '.' . $container, self::ALWAYS_PUBLISHED, true))) {
             $encoded[$container] = [];
         }
         if ($children !== []) {
@@ -2059,11 +2053,6 @@ class AstCodec
     }
 
     /**
-     * Node-valued state (a div's header nodes, a table caption) is encoded the
-     * same way as children, so nothing in the tree needs a second format.
-     */
-
-    /**
      * Fields the reference derives from state this engine keeps differently.
      *
      * `ordered` is a boolean over a `listType` string, `checked` comes from a
@@ -2091,6 +2080,12 @@ class AstCodec
             // (carve-php#552). carve-js and carve-rs publish `kind: "note"`
             // with the extra class left in `attrs.classes`.
             return ['kind' => self::openerKind($node) ?? ''];
+        }
+
+        if ($node instanceof BlockExtension) {
+            $payload = $node->getPayload();
+
+            return $payload === null ? [] : ['payload' => $payload];
         }
 
         if ($node instanceof Abbreviation) {
@@ -2130,7 +2125,20 @@ class AstCodec
         }
 
         if ($node instanceof TableCell) {
-            return ['header' => $node->isHeader()];
+            $fields = ['header' => $node->isHeader()];
+            // PART 9 §13 T5 puts the resolved extent on the ORIGIN cell,
+            // alongside the `^` / `<` markers that extended it rather than
+            // instead of them. The schema's minimum is 2 and PART 12 §22 says
+            // an ingested 1 normalizes away, so a cell spanning one row or
+            // column publishes neither field (carve#2204).
+            if ($node->getRowspan() > 1) {
+                $fields['rowspan'] = $node->getRowspan();
+            }
+            if ($node->getColspan() > 1) {
+                $fields['colspan'] = $node->getColspan();
+            }
+
+            return $fields;
         }
 
         if ($node instanceof Comment) {
@@ -2154,6 +2162,16 @@ class AstCodec
             $abbr = $data['abbr'] ?? null;
             if (is_string($abbr) && $abbr !== '') {
                 $node->appendChild(new Text($abbr));
+            }
+        }
+
+        if ($node instanceof BlockExtension && is_array($data['payload'] ?? null)) {
+            /** @var array<string, mixed> $payload */
+            $payload = $data['payload'];
+            try {
+                $node->setPayload($payload);
+            } catch (InvalidArgumentException $exception) {
+                throw new AstDecodeException($exception->getMessage(), previous: $exception);
             }
         }
 
@@ -2208,11 +2226,11 @@ class AstCodec
                 // because that slot arrives in the wire's `order` and is
                 // restored below.
                 $order = $node->getAttributeOrder();
-                $classes = preg_split('/\s+/', trim((string)($node->getAttribute('class') ?? '')), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+                $classes = $node->getClassList();
                 if (!in_array($kind, $classes, true)) {
                     array_unshift($classes, $kind);
                 }
-                $node->setAttribute('class', implode(' ', $classes));
+                $node->setClassList($classes);
                 $node->setAttributeOrder($order);
             }
             // Falls through to the Div branch below, which recomputes the raw
@@ -2263,8 +2281,11 @@ class AstCodec
             // has no field for this engine's raw title string. Rather than
             // export an internal (PART 12 §3) or lose the title (§6), the raw
             // form is recomputed by writing the nodes back to Carve source.
+            // A PRESENT key decides it, not a non-empty one: `"title": []` is an
+            // explicitly empty `""` opener title, and reading it as no title at
+            // all dropped the author's own `""` (carve-php#2459).
             $title = $node->getHeaderNodes();
-            if ($title !== [] && $node->getHeader() === null) {
+            if (array_key_exists('title', $data) && $node->getHeader() === null) {
                 self::writeProperty($node, 'header', self::sourceFor($title));
             }
 
@@ -2273,8 +2294,13 @@ class AstCodec
 
         if ($node instanceof TableRow) {
             // The reference has no row flag: a header row is one whose cells are
-            // header cells, so recompute rather than invent a field.
-            $cells = $node->getChildren();
+            // header cells, so recompute rather than invent a field. PART 11 §10n
+            // gives a placeholder to the cell whose span covers it, so its own
+            // flag does not vote.
+            $cells = array_filter(
+                $node->getChildren(),
+                static fn ($cell): bool => !$cell instanceof TableCell || $cell->getSpanMarker() === null,
+            );
             $allHeaders = $cells !== [];
             foreach ($cells as $cell) {
                 if (!$cell instanceof TableCell || !$cell->isHeader()) {
@@ -2454,10 +2480,6 @@ class AstCodec
     private static function citationFromWire(array $data): array
     {
         if (($data['type'] ?? null) === 'citation_group') {
-            if (array_key_exists('mode', $data)) {
-                $data['integral'] = $data['mode'] === 'integral';
-                unset($data['mode']);
-            }
             // Internally these remain group-owned maps. Removing only the wire
             // discriminator prevents decodeValue() from treating them as
             // independently constructible PHP nodes; citationShape() restores
@@ -2470,7 +2492,73 @@ class AstCodec
                 }
                 unset($item);
             }
+            $data = self::citationModeOntoItems($data);
+            // The group flag is DERIVED from the items, so it is never assigned
+            // from the wire - `CitationGroup::setItems()` recomputes it after
+            // the property walk. Assigning it here is what would let a group's
+            // summary contradict its own items.
+            unset($data['mode']);
         }
+
+        return $data;
+    }
+
+    /**
+     * Read a group's `mode` onto every item that spells none.
+     *
+     * PART 12 §31 calls the group's flag the AUTHORED SHORTHAND for a per-item
+     * fact: `[+@a; @b]` is the only spelling Carve source has and it applies to
+     * the whole group. So a tree carrying only the summary - every tree this
+     * engine wrote before the ruling - has it read down onto the items.
+     *
+     * The back-fill runs ONLY where no item spells anything, so an importer's
+     * mixed group is never flattened onto one value. Where the two disagree the
+     * ITEM is authoritative, because it is the finer statement.
+     *
+     * @param array<string, mixed> $data
+     *
+     * @throws \MarkupCarve\Carve\Exception\AstDecodeException
+     *
+     * @return array<string, mixed>
+     */
+    private static function citationModeOntoItems(array $data): array
+    {
+        if (($data['mode'] ?? null) !== 'integral' || !is_array($data['items'] ?? null)) {
+            return $data;
+        }
+
+        $spelled = 0;
+        foreach ($data['items'] as $item) {
+            if (is_array($item) && ($item['mode'] ?? null) === 'integral') {
+                $spelled++;
+            }
+        }
+        if ($spelled !== 0) {
+            // A summary this engine cannot keep. The flag says every item is
+            // integral and at least one of them says it is not; §31 makes the
+            // ITEM authoritative, so honouring the tree means discarding the
+            // flag. This engine derives the flag rather than storing it, so
+            // there is no place to keep the contradiction and no way to report
+            // dropping it - and §12 asks for an error naming what was wrong
+            // rather than a silent repair.
+            if ($spelled !== count($data['items'])) {
+                throw new AstDecodeException(
+                    'A citation group carries `mode: "integral"` while not every item does. PART 12 '
+                        . '§31 makes the ITEM authoritative, so the group flag is the summary of its '
+                        . 'items and cannot disagree with them. Publish the mode on each integral item '
+                        . 'and leave the group flag off.',
+                );
+            }
+
+            return $data;
+        }
+
+        foreach ($data['items'] as &$item) {
+            if (is_array($item)) {
+                $item['mode'] = 'integral';
+            }
+        }
+        unset($item);
 
         return $data;
     }
@@ -2636,6 +2724,10 @@ class AstCodec
 
         $class = self::classMap()[ReferenceShape::classTypeFor($type)] ?? null;
         if ($class === null) {
+            if ($type === 'citation') {
+                throw new AstDecodeException('Standalone citation nodes are not supported; use citation_group.items');
+            }
+
             throw new AstDecodeException(sprintf(
                 'Unknown node type: %s. Application node types must be registered with %s::register().',
                 $type,
@@ -2658,7 +2750,24 @@ class AstCodec
 
                 continue;
             }
-            $property->setValue($node, $this->decodeValue($data[$name], $property));
+            $property->setValue($node, $name === 'rowGroups' && $node instanceof Table ? $data[$name] : $this->decodeValue($data[$name], $property));
+        }
+        if ($node instanceof Ruby) {
+            try {
+                $node->setPairs($node->getPairs());
+            } catch (InvalidArgumentException $exception) {
+                throw new AstDecodeException($exception->getMessage(), previous: $exception);
+            }
+        }
+        if ($node instanceof BlockExtension) {
+            // The property walk set `fallback` without going through the setter
+            // that also makes it the node's child.
+            $node->setFallback($node->getFallback());
+        }
+        if ($node instanceof CitationGroup) {
+            // `integral` is the summary of the items, and the property walk set
+            // the items without going through the setter that derives it.
+            $node->setItems($node->getItems());
         }
 
         /** @var array<string, mixed> $wire */
@@ -2679,7 +2788,7 @@ class AstCodec
         [$attrs, $order] = self::attrsFromWire($wire);
         if ($this->decodeImporterHints) {
             foreach ($attrs as $name => $value) {
-                if (!str_starts_with($name, "\0carve-")) {
+                if (!str_starts_with($name, "\0carve-") || !is_string($value)) {
                     continue;
                 }
                 $node->setRenderHint($name, $value);
@@ -2692,10 +2801,47 @@ class AstCodec
         }
 
         $container = ReferenceShape::containerFor($type);
+        if ($node instanceof TableCell && array_key_exists('blocks', $data)) {
+            $container = 'blocks';
+            $node->setBlockContent(true);
+        }
         /** @var array<int, array<string, mixed>> $children */
         $children = is_array($data[$container] ?? null) ? $data[$container] : [];
         foreach ($children as $child) {
             $node->appendChild($this->decodeNode($child));
+        }
+        if ($node instanceof Table && $node->getRowGroups() !== null) {
+            $groups = $node->getRowGroups();
+            $remaining = count($children);
+            foreach (array_merge([$groups['headRows'], $groups['footRows']], array_merge(...array_map(static fn (array $body): array => [$body['headRows'], $body['bodyRows']], $groups['bodies']))) as $count) {
+                if ($count > $remaining) {
+                    throw new AstDecodeException('table.rowGroups must partition every row exactly once');
+                }
+                $remaining -= $count;
+            }
+            if ($remaining !== 0) {
+                throw new AstDecodeException('table.rowGroups must partition every row exactly once');
+            }
+        }
+        if ($node instanceof LineBlock && $node->getLines() !== null) {
+            $lines = $node->getLines();
+            if (count($lines) !== count($node->getChildren())) {
+                throw new AstDecodeException('line_block.lines must have one entry per child stanza');
+            }
+            foreach ($lines as $index => $stanza) {
+                if (end($stanza) !== '/children/-') {
+                    throw new AstDecodeException('Each line_block.lines entry must end at /children/-');
+                }
+                $boundaries = [];
+                self::collectLineBoundaries($children[$index], '', $boundaries);
+                $previous = -1;
+                foreach (array_slice($stanza, 0, -1) as $pointer) {
+                    if (!isset($boundaries[$pointer]) || $boundaries[$pointer] <= $previous) {
+                        throw new AstDecodeException('line_block.lines boundaries must name hard_break nodes in document order');
+                    }
+                    $previous = $boundaries[$pointer];
+                }
+            }
         }
 
         $this->applyDerivedFields($node, $data);
@@ -2711,6 +2857,25 @@ class AstCodec
         }
 
         return $node;
+    }
+
+    /**
+     * @param array<string|int, mixed> $value
+     * @param string $path
+     * @param array<string, int> $boundaries
+     */
+    private static function collectLineBoundaries(array $value, string $path, array &$boundaries): void
+    {
+        if (($value['type'] ?? null) === 'hard_break') {
+            $boundaries[$path] = count($boundaries);
+        }
+        foreach ($value as $key => $child) {
+            if (!is_array($child) || ($key !== 'children' && !is_int($key))) {
+                continue;
+            }
+            $segment = str_replace(['~', '/'], ['~0', '~1'], (string)$key);
+            self::collectLineBoundaries($child, $path . '/' . $segment, $boundaries);
+        }
     }
 
     /**

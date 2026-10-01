@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Renderer;
 
 use Closure;
+use MarkupCarve\Carve\CodePayload;
 use MarkupCarve\Carve\Event\RenderEvent;
 use MarkupCarve\Carve\Exception\RenderDepthExceededException;
+use MarkupCarve\Carve\Extension\Frontmatter;
 use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
+use MarkupCarve\Carve\Node\Block\BlockNode;
 use MarkupCarve\Carve\Node\Block\BlockQuote;
 use MarkupCarve\Carve\Node\Block\Caption;
 use MarkupCarve\Carve\Node\Block\CitationDefinition;
@@ -26,12 +29,15 @@ use MarkupCarve\Carve\Node\Block\ListBlock;
 use MarkupCarve\Carve\Node\Block\ListItem;
 use MarkupCarve\Carve\Node\Block\Paragraph;
 use MarkupCarve\Carve\Node\Block\RawBlock;
+use MarkupCarve\Carve\Node\Block\Section;
 use MarkupCarve\Carve\Node\Block\Table;
 use MarkupCarve\Carve\Node\Block\TableCell;
+use MarkupCarve\Carve\Node\Block\TableRow;
 use MarkupCarve\Carve\Node\Block\ThematicBreak;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Node\Inline\Abbreviation;
 use MarkupCarve\Carve\Node\Inline\CaptionNumber;
+use MarkupCarve\Carve\Node\Inline\CitationGroup;
 use MarkupCarve\Carve\Node\Inline\Code;
 use MarkupCarve\Carve\Node\Inline\CriticComment;
 use MarkupCarve\Carve\Node\Inline\Delete;
@@ -49,8 +55,11 @@ use MarkupCarve\Carve\Node\Inline\Link;
 use MarkupCarve\Carve\Node\Inline\LiteralInline;
 use MarkupCarve\Carve\Node\Inline\Math;
 use MarkupCarve\Carve\Node\Inline\Mention;
+use MarkupCarve\Carve\Node\Inline\NonBreakingSpace;
 use MarkupCarve\Carve\Node\Inline\RawInline;
 use MarkupCarve\Carve\Node\Inline\RawText;
+use MarkupCarve\Carve\Node\Inline\Ruby;
+use MarkupCarve\Carve\Node\Inline\SmallCaps;
 use MarkupCarve\Carve\Node\Inline\SmartPunctuation;
 use MarkupCarve\Carve\Node\Inline\SoftBreak;
 use MarkupCarve\Carve\Node\Inline\Span;
@@ -68,13 +77,16 @@ use MarkupCarve\Carve\Renderer\Utility\AbbreviationBudgetTrait;
 use MarkupCarve\Carve\Renderer\Utility\DerivedLabelTrait;
 use MarkupCarve\Carve\Renderer\Utility\DocumentSentinels;
 use MarkupCarve\Carve\Renderer\Utility\EventDispatcherTrait;
+use MarkupCarve\Carve\Renderer\Utility\TableCellBlockFlattener;
 use MarkupCarve\Carve\Util\StringUtil;
+use Normalizer;
 
 /**
  * Renders AST to Markdown (CommonMark compatible where possible)
  */
-class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInterface
+class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInterface, ConversionDiagnosticCollector
 {
+    use ConversionDiagnosticCollectorTrait;
     use RenderLossCollectorTrait;
     use AbbreviationBudgetTrait;
     use DerivedLabelTrait;
@@ -152,6 +164,49 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
     private const AUTHORED_DECIDED = ['#'];
 
     /**
+     * Characters whose escape PART 11 §8d-§8f and §8i decide by what the
+     * EMITTED line carries around them, across node boundaries.
+     *
+     * @var list<string>
+     */
+    private const LOOKAHEAD_CHARACTERS = ['<', '&', '!', ':', '.', '@'];
+
+    /**
+     * The GFM autolink starters of PART 11 §8i. Only a text `:` or `.` that
+     * could still complete a form on the line becomes a sentinel, so a `1.`
+     * or a `[x]:` reaches the line rules as itself. Every text `@` waits for
+     * the emitted line, where E1 can recognize addresses across spans.
+     *
+     * @var string
+     */
+    private const AUTOLINK_CANDIDATE = '/@|(?<=[A-Za-z]|^):(?=\/\/|\/?$)|(?<=www)\.|^w{0,2}\K\./';
+
+    /**
+     * The openers this target emits that interrupt a paragraph, matched against
+     * the EMITTED LINE rather than answered by node kind. A thematic break
+     * writes `---`, which under a paragraph line is a SETEXT HEADING and changes
+     * what that paragraph is instead of interrupting it; an empty bullet
+     * underlines the same way. `***` and `___` would interrupt, and no node
+     * emits them.
+     *
+     * @var array<string>
+     */
+    protected const PARAGRAPH_INTERRUPTERS = [
+        '/^>/',
+        '/^\#{1,6}(?:[ \t]|$)/',
+        '/^(?:`{3,}|~{3,})/',
+        '/^[-*+][ \t]+\S/',
+        '/^1[.)][ \t]+\S/',
+    ];
+
+    /**
+     * A GFM delimiter row, which is what promotes the row above it to a header.
+     *
+     * @var string
+     */
+    protected const DELIMITER_ROW = '/^\|(?:[ \t]*:?-+:?[ \t]*\|)+$/';
+
+    /**
      * The first code point of the run picked for the narrowed-escape sentinels.
      *
      * @var int
@@ -204,7 +259,66 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      *
      * @var string
      */
-    protected string $narrowedSentinelClass = '[\x{E004}-\x{E007}]';
+    protected string $narrowedSentinelClass = '[\x{E004}-\x{E00D}]';
+
+    /**
+     * Sentinels for the characters PART 11 §8d-§8f decide by lookahead.
+     *
+     * @var array<string, string>
+     */
+    protected array $lookaheadSentinels = [
+        '<' => "\u{E008}",
+        '&' => "\u{E009}",
+        '!' => "\u{E00A}",
+        ':' => "\u{E00B}",
+        '.' => "\u{E00C}",
+        '@' => "\u{E00D}",
+    ];
+
+    /**
+     * The sentinel that ends a code fence's opener line and its closer line, so
+     * the blank-line collapse can tell a payload from the space between blocks.
+     *
+     * Picked in the same run as the families above and stripped right after the
+     * collapse, before the escape resolve reads the run as a character class.
+     *
+     * @var string
+     */
+    protected string $fenceSentinel = "\u{E00E}";
+
+    /**
+     * How many links' text is being rendered: GFM builds no link inside a
+     * link, so §8i escapes nothing there.
+     *
+     * @var int
+     */
+    protected int $linkTextDepth = 0;
+
+    /**
+     * GFM slug of every heading this target writes, keyed by its Carve id
+     * (PART 11 §11).
+     *
+     * @var array<string, string>
+     */
+    protected array $gfmSlugs = [];
+
+    /**
+     * Kind and marker of the list written last in the current block sequence,
+     * for PART 11 §10o.
+     *
+     * @var array{0: string, 1: string}|null
+     */
+    protected ?array $previousList = null;
+
+    /**
+     * The marker the next list must take instead of its usual one (§10o).
+     */
+    protected ?string $listMarkerOverride = null;
+
+    /**
+     * The marker renderList() wrote last.
+     */
+    protected string $lastListMarker = '-';
 
     protected int $listDepth = 0;
 
@@ -239,6 +353,11 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      * @var array<string, true>
      */
     protected array $headingIds = [];
+
+    /**
+     * Nonzero while rendering a table cell's content.
+     */
+    protected int $tableCellDepth = 0;
 
     protected SmartTypographyMode $smartTypography = SmartTypographyMode::Glyph;
 
@@ -334,10 +453,6 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
     }
 
     /**
-     * Every abbreviation definition the author wrote, as source lines.
-     */
-
-    /**
      * Definitions the document holds only as map entries (the API path, see
      * Document::getAbbreviationDefinitionsNotInTree). They have no source line
      * of their own, so they are written together at the end the document flag
@@ -379,6 +494,11 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         $referencedIds = [];
         $this->collectHeadingAndRefIds($document, $referencedIds);
         $this->referencedHeadingIds = array_intersect_key($this->headingIds, $referencedIds);
+        $this->gfmSlugs = [];
+        $slugCounts = [];
+        $this->collectGfmSlugs($document, $slugCounts);
+        $this->previousList = null;
+        $this->listMarkerOverride = null;
 
         // The definition renders WHERE IT WAS WRITTEN, from its node, because
         // the dispatch above has an arm for it. This used to place the whole set
@@ -396,8 +516,8 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
                 : $markdown . "\n" . $residual;
         }
 
-        // Normalize multiple blank lines
-        $markdown = preg_replace("/\n{3,}/", "\n\n", $markdown) ?? $markdown;
+        // Normalize multiple blank lines, OUTSIDE a fenced payload.
+        $markdown = $this->collapseBlankRunsOutsideFences($markdown);
 
         $markdown = trim($markdown, StringUtil::TRIMMABLE_WHITESPACE) . "\n";
 
@@ -409,7 +529,63 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         // survives a re-render as `&nbsp;` and is never mistaken for an indented
         // code-block prefix the way ordinary leading spaces would be. Done after
         // trimming so placeholder-derived leading indentation survives.
-        return str_replace("\u{E000}", "\u{00A0}", $markdown);
+        return $this->prependFrontmatter($document, $markdown);
+    }
+
+    /**
+     * Collapse runs of blank lines to one, except inside a fenced payload.
+     *
+     * A blank line between two blocks is spacing a reader can supply again; a
+     * blank line between two fence delimiters is CONTENT, and squeezing a run of
+     * them rewrote the payload the writer had just emitted correctly
+     * (carve-php#2736). renderCodeBlock() ends both delimiter lines with a
+     * sentinel, so the regions are exact rather than guessed off the text.
+     *
+     * The opener's own newline stays outside the region and is never collapsed
+     * with the payload below it: a delimiter line's last character before its
+     * sentinel is a backtick or an info byte, never a newline.
+     */
+    protected function collapseBlankRunsOutsideFences(string $markdown): string
+    {
+        $sentinel = preg_quote($this->fenceSentinel, '/');
+
+        // A PAYLOAD IS CONSUMED WHOLE, so a run inside one is never reached. The
+        // first branch is ordered ahead of the second and matches from the
+        // opener's sentinel, which stands BEFORE the payload's newlines. The
+        // negated class rather than a lazy `.*?` keeps a long payload linear and
+        // clear of the backtrack limit.
+        return (string)preg_replace_callback(
+            '/' . $sentinel . '[^' . $sentinel . ']*' . $sentinel . '|\n{3,}/su',
+            fn (array $match): string => $match[0][0] === "\n"
+                ? "\n\n"
+                : str_replace($this->fenceSentinel, '', $match[0]),
+            $markdown,
+        );
+    }
+
+    /**
+     * PART 11 §10r: frontmatter is emitted first, with the format token wherever
+     * the format is not `yaml`, and the content verbatim.
+     *
+     * Prepended after the body is normalized, because the blank-line collapse
+     * and the escape resolution above must not reach metadata the clause
+     * requires verbatim. Only the Trojan-Source overrides and isolates go, which
+     * is what this target removes from every other byte it emits.
+     */
+    protected function prependFrontmatter(Document $document, string $markdown): string
+    {
+        $node = $document->getChildren()[0] ?? null;
+        if (!$node instanceof Frontmatter) {
+            return $markdown;
+        }
+
+        $format = $node->getFormat() === 'yaml' ? '' : $node->getFormat();
+        $content = (string)preg_replace('/[\x{202A}-\x{202E}\x{2066}-\x{2069}]/u', '', $node->getContent());
+        $block = '---' . $format . "\n" . $content . "\n---";
+
+        // A document that is only frontmatter has no body to separate it from,
+        // and the trim above leaves a bare newline for one.
+        return $markdown === "\n" ? $block . "\n" : $block . "\n\n" . $markdown;
     }
 
     /**
@@ -470,9 +646,14 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         $positional = count(self::AUTHORED_POSITIONAL);
         $run = DocumentSentinels::pick(
             DocumentSentinels::collectStrings($document),
-            $narrowed + $positional + count(self::AUTHORED_DECIDED),
+            $narrowed + $positional + count(self::AUTHORED_DECIDED) + count(self::LOOKAHEAD_CHARACTERS) + 1,
             self::NARROWED_SENTINEL_FIRST,
         );
+        // LAST IN THE RUN, and outside the class below. The fence sentinel is
+        // gone before resolveNarrowedEscapes() runs, so widening the class to
+        // cover it would only give that pass a character it has no mapping for.
+        $this->fenceSentinel = $run[count($run) - 1];
+        $run = array_slice($run, 0, -1);
 
         // ONE RUN, TWO FAMILIES. Picked together so the collision search runs
         // once and the two families are guaranteed contiguous, which is what
@@ -485,9 +666,14 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
             self::AUTHORED_POSITIONAL,
             array_slice($run, $narrowed, $positional),
         );
+        $decided = count(self::AUTHORED_DECIDED);
         $this->authoredKeptSentinels = array_combine(
             self::AUTHORED_DECIDED,
-            array_slice($run, $narrowed + $positional),
+            array_slice($run, $narrowed + $positional, $decided),
+        );
+        $this->lookaheadSentinels = array_combine(
+            self::LOOKAHEAD_CHARACTERS,
+            array_slice($run, $narrowed + $positional + $decided),
         );
         $this->authoredHashes = 0;
         $this->narrowedSentinelClass = '[' . $run[0] . '-' . $run[count($run) - 1] . ']';
@@ -507,7 +693,8 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         $character = array_flip($this->narrowedSentinels);
         $authored = array_flip($this->authoredSentinels);
         $kept = array_flip($this->authoredKeptSentinels);
-        $character += $authored + $kept;
+        $lookahead = array_flip($this->lookaheadSentinels);
+        $character += $authored + $kept + $lookahead;
 
         // THE LINE AS IT READS IF NOTHING IS ESCAPED. Every candidate is
         // resolved to its BARE character first, so a neighbour that is itself a
@@ -545,18 +732,118 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
             // settled where the writer prefixed it, while the prefix was still
             // separable from the content (markup-carve/carve#1330), and arrives
             // carrying that answer.
-            $keep = isset($kept[$sentinel])
+            $keep = isset($lookahead[$sentinel])
+                ? $this->lookaheadEscapes($char, $line, $at, substr($markdown, $offset + strlen($sentinel), 1))
+                : isset($kept[$sentinel])
                 || (isset($authored[$sentinel])
                     ? $this->opensAnAtxHeading($line, $at)
                     : $this->adjacentToLiveDelimiter($line, $at, $char)
                         || ($char === '_' && isset($pairs[$at])));
 
             $out .= substr($markdown, $read, $offset - $read);
-            $out .= $keep ? '\\' . $char : $char;
+            $out .= $keep ? ($char === '@' ? '<!---->@' : '\\' . $char) : $char;
             $read = $offset + strlen($sentinel);
         }
 
         return $out . substr($markdown, $read);
+    }
+
+    /**
+     * Every sentinel this document uses, mapped to the character it stands for.
+     *
+     * @return array<string, string>
+     */
+    protected function sentinelCharacters(): array
+    {
+        return array_flip($this->narrowedSentinels) + array_flip($this->authoredSentinels)
+            + array_flip($this->authoredKeptSentinels) + array_flip($this->lookaheadSentinels);
+    }
+
+    /**
+     * Match GFM's email extension at a text @ on the emitted line (§8i E1).
+     */
+    protected function gfmEmailAt(string $line, int $at): bool
+    {
+        $start = $at;
+        $xmpp = false;
+        while ($start > 0) {
+            $char = $line[$start - 1];
+            if (ctype_alnum($char) || str_contains('.+-_', $char)) {
+                $start--;
+
+                continue;
+            }
+            if ($char === ':') {
+                foreach (['mailto:', 'xmpp:'] as $protocol) {
+                    $before = $start - strlen($protocol);
+                    if (
+                        $before >= 0 && substr($line, $before, strlen($protocol)) === $protocol
+                        && ($before === 0 || !ctype_alnum($line[$before - 1]))
+                    ) {
+                        $xmpp = $xmpp || $protocol === 'xmpp:';
+                        $start--;
+
+                        continue 2;
+                    }
+                }
+            }
+
+            break;
+        }
+        if ($start === $at) {
+            return false;
+        }
+
+        $dots = 0;
+        $end = $at + 1;
+        $length = strlen($line);
+        for (; $end < $length; $end++) {
+            $char = $line[$end];
+            if (ctype_alnum($char) || $char === '-' || $char === '_' || ($xmpp && $char === '/')) {
+                continue;
+            }
+            if ($char === '@') {
+                return false;
+            }
+            if ($char === '.' && $end + 1 < $length && ctype_alnum($line[$end + 1])) {
+                $dots++;
+
+                continue;
+            }
+
+            break;
+        }
+
+        return $dots > 0 && ctype_alpha($line[$end - 1]);
+    }
+
+    /**
+     * Whether a lookahead character is escaped (PART 11 §8d-§8f), decided on
+     * what the emitted line carries after it.
+     *
+     * @param string $char The bare character.
+     * @param string $line The document with every candidate resolved bare.
+     * @param int $at The character's offset in `$line`.
+     * @param string $nextRaw The next byte of the document as written, so a
+     *   `[` the writer emitted as markup is told apart from a text `[`, which
+     *   is still a sentinel there.
+     */
+    protected function lookaheadEscapes(string $char, string $line, int $at, string $nextRaw): bool
+    {
+        return match ($char) {
+            '@' => $this->gfmEmailAt($line, $at),
+            '<' => preg_match('/[A-Za-z\/!?]/', $line[$at + 1] ?? '') === 1,
+            '&' => preg_match(
+                '/\G&(?:#[0-9]{1,7};|#[xX][0-9a-fA-F]{1,6};|[A-Za-z][A-Za-z0-9]*;)/',
+                $line,
+                offset: $at,
+            ) === 1,
+            ':' => substr($line, $at + 1, 2) === '//'
+                && preg_match('/(?<![A-Za-z])(?:https?|ftp)$/i', substr($line, max(0, $at - 6), min($at, 6))) === 1,
+            '.' => $at >= 3 && substr($line, $at - 3, 3) === 'www'
+                && ($at === 3 || !ctype_alnum($line[$at - 4])),
+            default => $nextRaw === '[',
+        };
     }
 
     /**
@@ -612,7 +899,8 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         $undecided = array_flip($this->authoredSentinels);
         $character = array_flip($this->narrowedSentinels)
             + $undecided
-            + array_flip($this->authoredKeptSentinels);
+            + array_flip($this->authoredKeptSentinels)
+            + array_flip($this->lookaheadSentinels);
 
         $line = (string)preg_replace_callback(
             $pattern,
@@ -798,8 +1086,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      * does carry. This writer separates a heading from the block below it with
      * a blank line in every container except a tight list item, where the item
      * marker is the separator -- so both rules above already cut there, and a
-     * heading case would be a branch that cannot fire. Measured over the
-     * 1707-document corpus and four inline matrices: removing it moves no byte.
+     * heading case would be a branch that cannot fire.
      *
      * @return array<int, array<int, array{int, int}>>
      */
@@ -1102,133 +1389,215 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
         $this->renderDepth++;
         try {
-            $eventName = 'render.' . $node->getType();
-            if ($this->hasListenersFor($eventName)) {
-                $event = new RenderEvent($node);
-                $this->dispatchEvent($eventName, $event);
-                $this->dispatchEvent('render.*', $event);
+            if ($node instanceof ListBlock) {
+                return $this->renderTrackedList($node);
+            }
+            if ($node instanceof BlockNode && !$this->isTransparentBlock($node)) {
+                $previous = $this->previousList;
+                $this->previousList = null;
+                $out = $this->renderNodeBody($node);
+                $this->previousList = $out === '' ? $previous : null;
 
-                if ($event->isDefaultPrevented()) {
-                    return $event->getHtml() ?? '';
-                }
+                return $out;
             }
 
-            // An unresolved reference renders as the source the author
-            // wrote, never as a link (PART 12 section 3a).
-            // PART 9 §23: a comment LINE publishes nothing, so the stored
-            // source is emptied of them here rather than in the stored value -
-            // `rawRef` stays the authored source verbatim for the canonical
-            // writer (PART 12 §3a, carve-php#1417).
-            $rawReference = UnresolvedReference::renderedSourceOf($node);
-
-            return match (true) {
-                $node instanceof Document => $this->renderChildren($node),
-                // A BLOCK-position image needs the separator a paragraph would
-                // have added. Decided by position, not by class: this match
-                // covers inline nodes too, and a bare `instanceof Image` arm
-                // here appended the separator to every inline image as well -
-                // `see ![a](x.png) here` came out split across three lines.
-                $node instanceof Image && $this->isBlockPositionImage($node)
-                => $this->renderImage($node) . "\n\n",
-                $node instanceof Paragraph => $this->renderParagraph($node),
-                $node instanceof Heading => $this->renderHeading($node),
-                $node instanceof CodeBlock => $this->renderCodeBlock($node),
-                $node instanceof Comment => '', // Skip comments
-                // PART 12 §18. The definition renders nothing where it sits
-                // on every target; its entry renders in the references list the
-                // Citations extension builds. Without this arm the default
-                // branch renders the entry's children into the flow, which is
-                // rendered output moving on a tree change that must not move it
-                // (markup-carve/carve#1276).
-                $node instanceof CitationDefinition => '',
-                $node instanceof AbbreviationDefinition
-                => $this->renderAbbreviationDefinition($node),
-                $node instanceof RawBlock => $this->renderRawBlock($node),
-                $node instanceof BlockQuote => $this->renderBlockQuote($node),
-                $node instanceof ListBlock => $this->renderList($node),
-                $node instanceof ListItem => $this->renderListItem($node),
-                $node instanceof DefinitionList => $this->renderDefinitionList($node),
-                $node instanceof DefinitionTerm => $this->renderDefinitionTerm($node),
-                $node instanceof DefinitionDescription => $this->renderDefinitionDescription($node),
-                // Always `---`, not the authored marker. The marker is not part
-                // of the canonical AST -- carve-js, whose shape PART 12 pins, has
-                // no field for it -- and this engine's OWN canonical writer
-                // normalizes it too, so reproducing it here made the Markdown
-                // target disagree with the Carve target of the same document
-                // (carve#352, corpus 34 and 130). All three markers render as one
-                // `<hr>`, so nothing is lost.
-                $node instanceof ThematicBreak => "---\n\n",
-                $node instanceof Div => $this->renderDiv($node),
-                $node instanceof Table => $this->renderTable($node),
-                $node instanceof LineBlock => $this->renderLineBlock($node),
-                $node instanceof Footnote => $this->renderFootnote($node),
-                $node instanceof Text => $this->escapeUnresolvedCrossrefs($this->stripControls($node->getContent())),
-                // Keep the backslash so the literal stays literal when re-parsed as
-                // Markdown: a bare `.` from `\.` would turn `1\. x` back into an
-                // ordered list. EscapedText only ever holds escaped ASCII
-                // punctuation, all of which CommonMark allows a `\` before.
-                $node instanceof EscapedText => $this->renderEscapedText($node),
-                $node instanceof FigureGroup => $this->renderFigureGroup($node),
-                $node instanceof Figure => $this->renderFigure($node),
-                $node instanceof Caption => $this->renderCaption($node),
-                $node instanceof Abbreviation => $this->renderAbbreviation($node),
-                $node instanceof Emphasis => $this->renderEmphasis($node),
-                $node instanceof Strong => $this->renderStrong($node),
-                $node instanceof Underline => $this->renderUnderline($node),
-                $node instanceof Strike => $this->renderStrike($node),
-                $node instanceof Code => $this->renderCode($node),
-                $node instanceof Mention => $this->renderMention($node),
-                $rawReference !== null => $this->escapeText($this->stripControls($rawReference)),
-                $node instanceof Link => $this->renderLink($node),
-                $node instanceof Image => $this->renderImage($node),
-                // A BACKSLASH, not two trailing spaces (PART 11 section 9). Both
-                // mean `<br />` to a CommonMark reader, but trailing whitespace is
-                // removed by editors that strip on save, by
-                // `git apply --whitespace=fix` and by CI whitespace checks -- and
-                // losing ONE of the two spaces is enough for the break to vanish
-                // rather than degrade, silently, in a file nobody edited.
-                $node instanceof HardBreak => "\\\n",
-                $node instanceof SoftBreak => match ($this->softBreakMode) {
-                    SoftBreakMode::Newline => "\n",
-                    SoftBreakMode::Space => ' ',
-                    SoftBreakMode::Break => "  \n",
-                },
-                $node instanceof Superscript => $this->renderSuperscript($node),
-                $node instanceof Subscript => $this->renderSubscript($node),
-                $node instanceof Highlight => $this->renderHighlight($node),
-                $node instanceof Insert => $this->renderInsert($node),
-                $node instanceof Delete => $this->renderDelete($node),
-                $node instanceof Substitution => $this->renderSubstitution($node),
-                // Markdown has no critic syntax, so the text is what degrades
-                // gracefully. Dropping it would make two targets of one engine
-                // disagree about whether the document says it.
-                $node instanceof CriticComment => $this->escapeText($this->stripControls($node->getContent())),
-                $node instanceof Span => $this->renderSpan($node),
-                $node instanceof Math => $this->renderMath($node),
-                $node instanceof Symbol => ':' . $this->stripControls($node->getName()) . ':',
-                $node instanceof InlineFootnote => '^[' . $this->renderChildren($node) . ']',
-                $node instanceof FootnoteRef && $node->isUnresolved()
-                => '\\[^' . $this->escapeHtml($this->stripControls($node->getLabel())) . '\\]',
-                // Escaped like the definition, so the pair still matches. The
-                // UNRESOLVED branch above already escapes, through escapeText()
-                // (carve-php#1063).
-                $node instanceof FootnoteRef
-                => '[^' . $this->escapeHtml($this->stripControls($node->getLabel())) . ']',
-                $node instanceof HeadingRef => $this->renderHeadingRef($node),
-                $node instanceof CaptionNumber => $node->getNumber() === null ? '#' : (string)$node->getNumber(),
-                $node instanceof RawInline => $this->renderRawInline($node),
-                // §27: emitted by EVERY renderer, never dropped. It is prose,
-                // not code, so no code fence -- the content becomes literal
-                // text with Markdown metacharacters escaped so `*not bold*`
-                // stays visible as authored.
-                $node instanceof LiteralInline => $this->escapeText($this->stripControls($node->getContent())),
-                $node instanceof RawText => $this->escapeText($this->stripControls($node->getContent())),
-                $node instanceof SmartPunctuation => $this->renderSmartPunctuation($node),
-                default => $this->renderChildren($node),
-            };
+            return $this->renderNodeBody($node);
         } finally {
             $this->renderDepth--;
         }
+    }
+
+    /**
+     * Render one node without the list-adjacency bookkeeping of renderNode().
+     */
+    protected function renderNodeBody(Node $node): string
+    {
+        $eventName = 'render.' . $node->getType();
+        if ($this->hasListenersFor($eventName)) {
+            $event = new RenderEvent($node);
+            $this->dispatchEvent($eventName, $event);
+            $this->dispatchEvent('render.*', $event);
+
+            if ($event->isDefaultPrevented()) {
+                return $event->getHtml() ?? '';
+            }
+        }
+
+        // An unresolved reference renders as the source the author
+        // wrote, never as a link (PART 12 section 3a).
+        // PART 9 §23: a comment LINE publishes nothing, so the stored
+        // source is emptied of them here rather than in the stored value -
+        // `rawRef` stays the authored source verbatim for the canonical
+        // writer (PART 12 §3a, carve-php#1417).
+        $rawReference = UnresolvedReference::renderedSourceOf($node);
+
+        return match (true) {
+            $node instanceof Document => $this->renderChildren($node),
+            // A BLOCK-position image needs the separator a paragraph would
+            // have added. Decided by position, not by class: this match
+            // covers inline nodes too, and a bare `instanceof Image` arm
+            // here appended the separator to every inline image as well -
+            // `see ![a](x.png) here` came out split across three lines.
+            $node instanceof Image && $this->isBlockPositionImage($node)
+            => $this->renderImage($node) . "\n\n",
+            $node instanceof Paragraph => $this->renderParagraph($node),
+            $node instanceof Heading => $this->renderHeading($node),
+            $node instanceof CodeBlock => $this->renderCodeBlock($node),
+            $node instanceof Comment => '', // Skip comments
+            // PART 12 §18. The definition renders nothing where it sits
+            // on every target; its entry renders in the references list the
+            // Citations extension builds. Without this arm the default
+            // branch renders the entry's children into the flow, which is
+            // rendered output moving on a tree change that must not move it
+            // (markup-carve/carve#1276).
+            $node instanceof CitationDefinition => '',
+            $node instanceof AbbreviationDefinition
+            => $this->renderAbbreviationDefinition($node),
+            $node instanceof RawBlock => $this->renderRawBlock($node),
+            $node instanceof BlockQuote => $this->renderBlockQuote($node),
+            $node instanceof ListBlock => $this->renderList($node),
+            $node instanceof ListItem => $this->renderListItem($node),
+            $node instanceof DefinitionList => $this->renderDefinitionList($node),
+            $node instanceof DefinitionTerm => $this->renderDefinitionTerm($node),
+            $node instanceof DefinitionDescription => $this->renderDefinitionDescription($node),
+            // Always `---`, not the authored marker. The marker is not part
+            // of the canonical AST -- carve-js, whose shape PART 12 pins, has
+            // no field for it -- and this engine's OWN canonical writer
+            // normalizes it too, so reproducing it here made the Markdown
+            // target disagree with the Carve target of the same document
+            // (carve#352, corpus 34 and 130). All three markers render as one
+            // `<hr>`, so nothing is lost.
+            $node instanceof ThematicBreak => "---\n\n",
+            $node instanceof Div => $this->renderDiv($node),
+            $node instanceof Section => $this->renderChildren($node),
+            $node instanceof Table => $this->renderTable($node),
+            $node instanceof LineBlock => $this->renderLineBlock($node),
+            $node instanceof Footnote => $this->renderFootnote($node),
+            $node instanceof Text => $this->escapeUnresolvedCrossrefs($this->stripControls($node->getContent())),
+            // Keep the backslash so the literal stays literal when re-parsed as
+            // Markdown: a bare `.` from `\.` would turn `1\. x` back into an
+            // ordered list. EscapedText only ever holds escaped ASCII
+            // punctuation, all of which CommonMark allows a `\` before.
+            $node instanceof EscapedText => $this->renderEscapedText($node),
+            $node instanceof FigureGroup => $this->renderFigureGroup($node),
+            $node instanceof Figure => $this->renderFigure($node),
+            $node instanceof Caption => $this->renderCaption($node),
+            $node instanceof Abbreviation => $this->renderAbbreviation($node),
+            $node instanceof Emphasis => $this->renderEmphasis($node),
+            $node instanceof Strong => $this->renderStrong($node),
+            $node instanceof Underline => $this->renderUnderline($node),
+            $node instanceof Strike => $this->renderStrike($node),
+            $node instanceof Code => $this->renderCode($node),
+            $node instanceof Mention => $this->renderMention($node),
+            // No Citations extension: the verbatim raw rather than
+            // nothing, as carve-js and carve-rs emit here (#2289).
+            $node instanceof CitationGroup => $node->getRaw(),
+            $rawReference !== null => $this->escapeText($this->stripControls($rawReference)),
+            $node instanceof Link => $this->renderLink($node),
+            $node instanceof Image => $this->renderImage($node),
+            // A BACKSLASH, not two trailing spaces (PART 11 section 9). Both
+            // mean `<br />` to a CommonMark reader, but trailing whitespace is
+            // removed by editors that strip on save, by
+            // `git apply --whitespace=fix` and by CI whitespace checks -- and
+            // losing ONE of the two spaces is enough for the break to vanish
+            // rather than degrade, silently, in a file nobody edited.
+            // In a table cell the newline would end the GFM row (PART 11
+            // section 9a).
+            $node instanceof HardBreak => $this->tableCellDepth > 0 ? '<br>' : "\\\n",
+            $node instanceof NonBreakingSpace => "\u{00A0}",
+            $node instanceof SoftBreak => $this->renderSoftBreak(),
+            $node instanceof Superscript => $this->renderSuperscript($node),
+            $node instanceof Subscript => $this->renderSubscript($node),
+            $node instanceof Highlight => $this->renderHighlight($node),
+            $node instanceof Insert => $this->renderInsert($node),
+            $node instanceof Delete => $this->renderDelete($node),
+            $node instanceof Substitution => $this->renderSubstitution($node),
+            // Markdown has no critic syntax, so the text is what degrades
+            // gracefully. Dropping it would make two targets of one engine
+            // disagree about whether the document says it.
+            $node instanceof CriticComment => $this->escapeText($this->stripControls($node->getContent())),
+            $node instanceof Span => $this->renderSpan($node),
+            $node instanceof Ruby => $this->renderRuby($node),
+            $node instanceof SmallCaps => $this->renderSmallCaps($node),
+            $node instanceof Math => $this->renderMath($node),
+            $node instanceof Symbol => ':' . $this->stripControls($node->getName()) . ':',
+            $node instanceof InlineFootnote => '^[' . $this->renderChildren($node) . ']',
+            $node instanceof FootnoteRef && $node->isUnresolved()
+            => '\\[^' . $this->escapeHtml($this->stripControls($node->getLabel())) . '\\]',
+            // Escaped like the definition, so the pair still matches. The
+            // UNRESOLVED branch above already escapes, through escapeText()
+            // (carve-php#1063).
+            $node instanceof FootnoteRef
+            => '[^' . $this->escapeHtml($this->stripControls($node->getLabel())) . ']',
+            $node instanceof HeadingRef => $this->renderHeadingRef($node),
+            $node instanceof CaptionNumber => $node->getNumber() === null ? '#' : (string)$node->getNumber(),
+            $node instanceof RawInline => $this->renderRawInline($node),
+            // §27: emitted by EVERY renderer, never dropped. It is prose,
+            // not code, so no code fence -- the content becomes literal
+            // text with Markdown metacharacters escaped so `*not bold*`
+            // stays visible as authored.
+            $node instanceof LiteralInline => $this->escapeText($this->stripControls($node->getContent())),
+            $node instanceof RawText => $this->escapeText($this->stripControls($node->getContent())),
+            $node instanceof SmartPunctuation => $this->renderSmartPunctuation($node),
+            default => $this->renderChildren($node),
+        };
+    }
+
+    /**
+     * A block this target writes as nothing but its children: two lists on
+     * either side of its boundary meet in the output (PART 11 §10o).
+     */
+    protected function isTransparentBlock(Node $node): bool
+    {
+        return $node instanceof Section
+            || $node instanceof LineBlock
+            || $node instanceof DefinitionList
+            || $node instanceof DefinitionDescription
+            || ($node instanceof Div && !$this->divWritesOwnLines($node));
+    }
+
+    /**
+     * Whether a div writes a line of its own (a title, a label or an HTML
+     * wrapper), which separates a list above it from one inside it.
+     */
+    protected function divWritesOwnLines(Div $node): bool
+    {
+        if (is_string($node->getHeader())) {
+            return true;
+        }
+        $label = $node->getLabel();
+        if ($label !== null && $label !== '') {
+            return true;
+        }
+
+        return $this->attributeFallback === AttributeFallback::Html && $this->htmlAttributes($node) !== '';
+    }
+
+    /**
+     * Render a list, taking the other marker of its kind when the block the
+     * target wrote just before it is a list of the same kind (PART 11 §10o).
+     */
+    protected function renderTrackedList(ListBlock $node): string
+    {
+        $previous = $this->previousList;
+        $kind = $node->getListType() === ListBlock::TYPE_ORDERED ? 'ordered' : 'bullet';
+        $this->listMarkerOverride = $previous !== null && $previous[0] === $kind
+            ? $this->otherListMarker($kind, $previous[1])
+            : null;
+        $this->previousList = null;
+        $out = $this->renderNodeBody($node);
+        $this->previousList = $out === '' ? $previous : [$kind, $this->lastListMarker];
+
+        return $out;
+    }
+
+    protected function otherListMarker(string $kind, string $marker): string
+    {
+        if ($kind === 'ordered') {
+            return $marker === '.' ? ')' : '.';
+        }
+
+        return $marker === '-' ? '*' : '-';
     }
 
     protected function renderHeadingRef(HeadingRef $node): string
@@ -1238,6 +1607,12 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         // `</#getting-started>` resolves to a case-preserved id and the emitted
         // href uses the ACTUAL id (matches HtmlRenderer).
         $id = $this->headingIdTracker->findIdCaseInsensitive($target);
+        if ($id !== null && !$this->labelExpansionStillAffordable($id)) {
+            // Ask the budget before doing the work it would reject
+            // (carve-php#2647).
+            return $this->headingRefLink($id, $this->escapeText($target));
+        }
+
         $label = $id === null ? null : $this->headingIdTracker->getTextForId($id, $this->smartTypography);
         if ($id === null || $label === null) {
             // Unresolved target: keep the literal source (matches HtmlRenderer).
@@ -1265,12 +1640,23 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         $rendered = $nodes === null
             ? $this->escapeText($label)
             : $this->renderDerivedLabel($nodes);
-        if (!$this->chargeExpansion($rendered)) {
+        // Charged as the characters it resolves to: a sentinel is three bytes
+        // standing for one.
+        if (!$this->chargeLabelExpansion($id, strtr($rendered, $this->sentinelCharacters()))) {
             $rendered = $this->escapeText($target);
         }
 
-        if (isset($this->headingIds[$id])) {
-            return '[' . $rendered . '](' . $this->markdownFragmentDestination($id) . ')';
+        return $this->headingRefLink($id, $rendered);
+    }
+
+    /**
+     * A heading target gets a real link; a caption target has no Markdown
+     * anchor to point at, so its label stays plain text.
+     */
+    protected function headingRefLink(string $id, string $rendered): string
+    {
+        if (isset($this->gfmSlugs[$id])) {
+            return '[' . $rendered . '](#' . $this->gfmSlugs[$id] . ')';
         }
 
         return $rendered;
@@ -1799,7 +2185,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      */
     protected function flankCharacter(string $character): string
     {
-        foreach ([$this->narrowedSentinels, $this->authoredSentinels, $this->authoredKeptSentinels] as $map) {
+        foreach ([$this->narrowedSentinels, $this->authoredSentinels, $this->authoredKeptSentinels, $this->lookaheadSentinels] as $map) {
             $found = array_search($character, $map, true);
             if ($found !== false) {
                 return (string)$found;
@@ -1861,10 +2247,24 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
     {
         $codeFence = 0;
         $lines = explode("\n", $text);
-        foreach ($lines as &$line) {
+        $bare = $this->sentinelCharacters();
+        $first = true;
+        foreach ($lines as $lineIndex => &$line) {
+            $atFirst = $first;
+            $first = false;
+            if (trim($line, " \t") === '') {
+                // A blank line ends the paragraph even inside a code span, so a
+                // line left empty is dropped (PART 11 §10m).
+                unset($lines[$lineIndex]);
+                $first = $atFirst;
+
+                continue;
+            }
             if ($codeFence === 0) {
-                $line = (string)preg_replace('/^([ \t]{0,3})([-+])(?=[ \t])/', '$1\\\\$2', $line);
-                $line = (string)preg_replace('/^([ \t]{0,3}\d{1,9})([.)])(?=[ \t])/', '$1\\\\$2', $line);
+                // PART 11 §10m: a reader strips edge whitespace anyway, except
+                // where four columns of it open indented code.
+                $line = ltrim($line, " \t");
+                $line = $this->protectLineShape($line, $atFirst, $bare);
             }
 
             $length = strlen($line);
@@ -1891,10 +2291,70 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
                 }
                 $i += $run;
             }
+
+            if ($codeFence === 0) {
+                // Two trailing spaces before a line ending are a hard break. A
+                // hard-break backslash stays last on its line.
+                $line = rtrim($line, " \t");
+                $line = (string)preg_replace('/(?<!\\\\)[ \t]+(\\\\)$/', '$1', $line);
+            }
         }
         unset($line);
 
         return implode("\n", $lines);
+    }
+
+    /**
+     * Keep one paragraph line, already trimmed on the left, from reading as a
+     * list item, a block quote, a thematic break or a setext underline (PART 11
+     * §8a M1c, §8d, §8g).
+     *
+     * @param string $line
+     * @param bool $first Whether this is the paragraph's first line.
+     * @param array<string, string> $bare Sentinel to the character it stands for.
+     */
+    protected function protectLineShape(string $line, bool $first, array $bare): string
+    {
+        $line = (string)preg_replace('/^([-+])(?=[ \t])/', '\\\\$1', $line);
+        // A text `.` may still be a §8i sentinel here; it opens a list all the same.
+        $dot = preg_quote($this->lookaheadSentinels['.'], '/');
+        $line = (string)preg_replace_callback(
+            '/^(\d{1,9})([.)]|' . $dot . ')(?=[ \t])/u',
+            fn (array $m): string => $m[1] . '\\' . ($m[2] === ')' ? ')' : '.'),
+            $line,
+        );
+        $line = (string)preg_replace('/^>/', '\\\\>', $line);
+
+        $view = strtr($line, $bare);
+        if (preg_match('/^([-_*])[ \t]*(?:\1[ \t]*){2,}$/', $view) === 1) {
+            return $this->escapeFirstCharacter($line);
+        }
+        if (!$first && preg_match('/^(?:=+|-+)[ \t]*$/', $view) === 1) {
+            return '\\' . $line;
+        }
+        if ($first && preg_match('/^[-+][ \t]*$/', $view) === 1) {
+            return '\\' . $line;
+        }
+        if ($first && preg_match('/^\d{1,9}[.)][ \t]*$/', $view) === 1) {
+            return (string)preg_replace('/^(\d{1,9})/', '$1\\\\', $line);
+        }
+
+        return $line;
+    }
+
+    /**
+     * Escape a line's first character: ASCII punctuation, or the sentinel
+     * standing for one.
+     */
+    protected function escapeFirstCharacter(string $line): string
+    {
+        foreach ($this->narrowedSentinels as $char => $sentinel) {
+            if (str_starts_with($line, $sentinel)) {
+                return '\\' . $char . substr($line, strlen($sentinel));
+            }
+        }
+
+        return '\\' . $line;
     }
 
     /**
@@ -1938,6 +2398,68 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         }
     }
 
+    /**
+     * Give every heading this target writes its GFM slug, in written order
+     * (PART 11 §11 G1-G5). A heading inside a table cell is flattened, not
+     * written as a heading, so the walk does not enter tables.
+     *
+     * @param \MarkupCarve\Carve\Node\Node $node
+     * @param array<string, int> $counts
+     * @param int $depth
+     *
+     * @throws \MarkupCarve\Carve\Exception\RenderDepthExceededException
+     */
+    protected function collectGfmSlugs(Node $node, array &$counts, int $depth = 0): void
+    {
+        if ($depth >= self::MAX_RENDER_DEPTH) {
+            throw new RenderDepthExceededException(self::MAX_RENDER_DEPTH, 'Markdown');
+        }
+        if ($node instanceof Table || ($node instanceof Div && $this->listTableAsTable($node) !== null)) {
+            return;
+        }
+        if ($node instanceof Heading) {
+            $id = $this->headingIdTracker->getIdForHeading($node);
+            $text = $this->headingIdTracker->getTextForId($id, $this->smartTypography)
+                ?? $this->headingIdTracker->getPlainText($node);
+            $slug = $this->gfmSlug($text, $counts);
+            if (!isset($this->gfmSlugs[$id])) {
+                $this->gfmSlugs[$id] = $slug;
+            }
+
+            return;
+        }
+        foreach ($node->getChildren() as $child) {
+            $this->collectGfmSlugs($child, $counts, $depth + 1);
+        }
+    }
+
+    /**
+     * The GFM slug of one heading's text, deduplicated against `$counts` the
+     * way github-slugger does it (PART 11 §11 G1-G5).
+     *
+     * @param string $text
+     * @param array<string, int> $counts
+     */
+    protected function gfmSlug(string $text, array &$counts): string
+    {
+        if (class_exists(Normalizer::class)) {
+            $text = (string)Normalizer::normalize($text, Normalizer::FORM_C);
+        }
+        $text = (string)preg_replace('/^\s+|\s+$/u', '', $text);
+        $text = mb_strtolower($text, 'UTF-8');
+        $text = (string)preg_replace('/[^\p{L}\p{M}\p{N}\p{Pc} -]/u', '', $text);
+        $base = str_replace(' ', '-', $text);
+
+        $slug = $base;
+        while (isset($counts[$slug])) {
+            $counts[$base] = ($counts[$base] ?? 0) + 1;
+            $slug = $base . '-' . $counts[$base];
+        }
+        $counts[$slug] = 0;
+
+        return $slug;
+    }
+
     protected function renderHeading(Heading $node): string
     {
         $prefix = str_repeat('#', $node->getLevel()) . ' ';
@@ -1948,12 +2470,10 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
             (string)preg_replace('/[ \t\r\n]*\n[ \t\r\n]*/', ' ', $this->renderChildren($node)),
             StringUtil::TRIMMABLE_WHITESPACE,
         );
-        $id = $this->headingIdTracker->getIdForHeading($node);
-        // A referenced heading carries an explicit `{#id}` (pandoc/kramdown) so
-        // the `[label](#id)` link pointing at it resolves to a real anchor.
-        $suffix = isset($this->referencedHeadingIds[$id]) ? ' {#' . $id . '}' : '';
 
-        return $prefix . ($suffix === '' ? $this->keepTrailingHashRun($text) : $text) . $suffix . "\n\n";
+        // No `{#id}` suffix: GFM has no heading-id syntax, and a link to this
+        // heading is written with its GFM slug instead (PART 11 §11).
+        return $prefix . $this->keepTrailingHashRun($text) . "\n\n";
     }
 
     /**
@@ -2027,7 +2547,21 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
             $info .= ' [' . str_replace(['[', ']', '`'], '', $this->stripControls($label)) . ']';
         }
 
-        return $backticks . $info . "\n" . $content . "\n" . $backticks . "\n\n";
+        // The separator a payload of no lines does not own, and an all-blank one
+        // already carries; the same rule the Carve target reads
+        // (carve-php#2726).
+        $closerSeparator = CodePayload::terminated($content) ? '' : "\n";
+
+        // The two sentinels bracket the payload for the blank-line collapse in
+        // render(). Every blank line between the delimiters is content, and the
+        // collapse has no other way to tell it from the space between blocks
+        // (carve-php#2736). They end the delimiter lines rather than opening the
+        // payload, so no payload byte moves and the container passes that split
+        // this string on newlines still see the lines they saw.
+        $sentinel = $this->fenceSentinel;
+
+        return $backticks . $info . $sentinel . "\n"
+            . $content . $closerSeparator . $backticks . $sentinel . "\n\n";
     }
 
     protected function renderBlockQuote(BlockQuote $node): string
@@ -2049,58 +2583,89 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
     protected function renderList(ListBlock $node): string
     {
+        $override = $this->listMarkerOverride;
+        $this->listMarkerOverride = null;
         $this->listDepth++;
         $output = '';
         $counter = $node->getStart();
 
+        $tight = $node->isTight();
+        $items = [];
         foreach ($node->getChildren() as $child) {
             if ($child instanceof ListItem) {
-                if ($node->getListType() === ListBlock::TYPE_ORDERED) {
-                    // Normalize to standard Markdown: numeric with . or )
-                    // Roman/alpha styles and (n) format are Carve-specific
-                    $marker = $node->getMarker();
-                    if ($marker === '()' || $marker === null) {
-                        $marker = '.';
-                    }
-                    $prefix = $counter . $marker . ' ';
-                    $counter++;
-                } elseif ($node->getListType() === ListBlock::TYPE_TASK) {
-                    $marker = $node->getMarker() ?? '-';
-                    $checkbox = $child->getChecked() ? '[x] ' : '[ ] ';
-                    $prefix = $marker . ' ' . $checkbox;
-                } else {
-                    $marker = $node->getMarker() ?? '-';
-                    $prefix = $marker . ' ';
-                }
+                $items[] = $child;
+            }
+        }
+        $last = count($items) - 1;
 
-                $content = $this->containerContent(fn (): string => $this->renderChildren($child));
-                // Handle multi-line list items
-                $lines = explode("\n", $content);
-                $firstLine = array_shift($lines);
-                $output .= ($firstLine === '' ? rtrim($prefix, ' ') : $prefix . $firstLine) . "\n";
-
-                if ($lines) {
-                    // Every continuation line moves to this item's content
-                    // column, and a nested list is one of them: the child list
-                    // emits its markers flush and THIS pad is what nests it.
-                    // Padding by the list's own depth as well indented each
-                    // level twice, which put a third level ten columns in -
-                    // four past its parent's content column, where a reader
-                    // opens an indented verbatim block instead of a list.
-                    //
-                    // A line with no content takes no padding: PART 11 section
-                    // 7 emits such a line empty, and trailing whitespace is
-                    // what editors and `git apply --whitespace=fix` rewrite
-                    // behind the writer.
-                    $continuation = str_repeat(' ', strlen($prefix));
-                    foreach ($lines as $line) {
-                        $output .= ($line === '' ? '' : $continuation . $line) . "\n";
-                    }
+        foreach ($items as $index => $child) {
+            if ($node->getListType() === ListBlock::TYPE_ORDERED) {
+                // Normalize to standard Markdown: numeric with . or )
+                // Roman/alpha styles and (n) format are Carve-specific
+                $marker = $node->getMarker();
+                if ($marker === '()' || $marker === null) {
+                    $marker = '.';
                 }
+                $marker = $override ?? $marker;
+                $prefix = $counter . $marker . ' ';
+                $contentColumn = strlen($prefix);
+                $counter++;
+            } elseif ($node->getListType() === ListBlock::TYPE_TASK) {
+                $marker = $override ?? $node->getMarker() ?? '-';
+                $checkbox = $child->getChecked() ? '[x] ' : '[ ] ';
+                $prefix = $marker . ' ' . $checkbox;
+                // The checkbox is the item's first inline content, not part of
+                // its marker, so it does not move the content column (carve#413).
+                $contentColumn = strlen($marker) + 1;
+            } else {
+                $marker = $override ?? $node->getMarker() ?? '-';
+                $prefix = $marker . ' ';
+                $contentColumn = strlen($prefix);
+            }
+
+            // PART 11 §10o: a list item is a prefixed container, so it starts a
+            // fresh run and its nested list cannot alternate the next item's.
+            $previousList = $this->previousList;
+            $this->previousList = null;
+            try {
+                $content = $this->containerContent(fn (): string => $this->renderItemBlocks($child, $tight));
+            } finally {
+                $this->previousList = $previousList;
+            }
+            // Handle multi-line list items
+            $lines = explode("\n", $content);
+            $firstLine = array_shift($lines);
+            $output .= ($firstLine === '' ? rtrim($prefix, ' ') : $prefix . $firstLine) . "\n";
+
+            if ($lines) {
+                // Every continuation line moves to this item's content
+                // column, and a nested list is one of them: the child list
+                // emits its markers flush and THIS pad is what nests it.
+                // Padding by the list's own depth as well indented each
+                // level twice, which put a third level ten columns in -
+                // four past its parent's content column, where a reader
+                // opens an indented verbatim block instead of a list.
+                //
+                // A line with no content takes no padding: PART 11 section
+                // 7 emits such a line empty, and trailing whitespace is
+                // what editors and `git apply --whitespace=fix` rewrite
+                // behind the writer.
+                $continuation = str_repeat(' ', $contentColumn);
+                foreach ($lines as $line) {
+                    $output .= ($line === '' ? '' : $continuation . $line) . "\n";
+                }
+            }
+
+            // A blank line between items is the only thing that spells a loose
+            // list to a CommonMark reader, and the looseness of `- a`, blank,
+            // `- b` lives in that boundary and nowhere else (CARVE-P11-047).
+            if (!$tight && $index < $last) {
+                $output .= "\n";
             }
         }
 
         $this->listDepth--;
+        $this->lastListMarker = $marker ?? '-';
 
         return $output . ($this->listDepth === 0 ? "\n" : '');
     }
@@ -2110,32 +2675,212 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         return $this->renderChildren($node);
     }
 
+    /**
+     * One list item's blocks, with the separator blank dropped wherever the
+     * block below can stand without it.
+     *
+     * Every block leaves one blank line behind it, and inside a list item that
+     * blank is what makes the item LOOSE to a CommonMark reader:
+     * `<li><p>parent</p>` where the document says `<li>parent`. So a TIGHT item
+     * drops it where the block below opens a construct that interrupts a
+     * paragraph on its own. The question is asked per block rather than
+     * answered by never writing a separator, because two shapes need the blank
+     * to stay blocks at all (CARVE-P11-047).
+     */
+    protected function renderItemBlocks(ListItem $node, bool $tight): string
+    {
+        $children = array_values($node->getChildren());
+        $parts = [];
+        foreach ($children as $child) {
+            $parts[] = $this->renderNode($child);
+        }
+        $this->separateBlocksBelowANestedList($children, $parts);
+        if ($tight) {
+            // The seam is read off the text as it stands, not off the sibling
+            // index: a child this target drops writes nothing, so the block
+            // ABOVE the separator can be two positions back.
+            $written = '';
+            $above = null;
+            $aboveRendered = '';
+            $carrier = null;
+            foreach ($children as $index => $child) {
+                if (
+                    $carrier !== null
+                    && substr($written, -2) === "\n\n"
+                    && $this->separatorCanGo($parts[$index], $above, $aboveRendered)
+                ) {
+                    $parts[$carrier] = substr($parts[$carrier], 0, -1);
+                    $written = substr($written, 0, -1);
+                }
+                $written .= $parts[$index];
+                if ($parts[$index] !== '') {
+                    $above = $child;
+                    $aboveRendered = $parts[$index];
+                    $carrier = $index;
+                }
+            }
+        }
+
+        return $this->reflankRuns($children, array_values($parts));
+    }
+
+    /**
+     * A nested list writes no blank line after itself, so a sibling block below
+     * it sits directly under the last sublist item and a reader takes it as
+     * that item's lazy continuation - the block is absorbed into the item's
+     * paragraph and its own node is gone. Put the blank in wherever that can
+     * happen (carve#2446).
+     *
+     * It can only happen while the sublist's last WRITTEN line still holds an
+     * open paragraph, and only for a block that does not interrupt a paragraph
+     * on its own. Writing the blank anywhere else would loosen this item for
+     * nothing.
+     *
+     * @param array<\MarkupCarve\Carve\Node\Node> $children
+     * @param array<int, string> $parts
+     */
+    protected function separateBlocksBelowANestedList(array $children, array &$parts): void
+    {
+        foreach ($children as $index => $child) {
+            $below = $parts[$index + 1] ?? '';
+            if (
+                !$child instanceof ListBlock
+                || $parts[$index] === ''
+                || $below === ''
+                || !str_ends_with($parts[$index], "\n")
+                || str_ends_with($parts[$index], "\n\n")
+                || !$this->lastWrittenLineTakesLazyText($parts[$index])
+                || $this->opensWithParagraphInterrupter(explode("\n", $below)[0])
+            ) {
+                continue;
+            }
+            $parts[$index] .= "\n";
+        }
+    }
+
+    /**
+     * Whether the last line a nested list WROTE can take a lazy continuation.
+     *
+     * Read off the emitted text rather than off the node tree, for the same
+     * reason the seam above it is: a child this target drops writes nothing, so
+     * the item whose last child it is still leaves its paragraph open. Asking
+     * the tree asked the comment instead and answered no, and corpus
+     * `512-a-comment-span-s-closer-column-does-not-move-the-item-s-ownership-9`
+     * handed its outer item's `tail` to the inner one (carve-php#2728).
+     *
+     * A bare marker and a thematic break hold no text for a lazy line to join,
+     * and a line opening one of `#>|`~=` starts a construct of its own.
+     */
+    protected function lastWrittenLineTakesLazyText(string $rendered): bool
+    {
+        $tail = ltrim($this->lastNonBlankLine($rendered), " \t");
+        if (preg_match('/^(?:[-*+]|\d+[.)]) *$/', $tail) === 1 || preg_match('/^(-+|\*+|_+)[ \t]*$/', $tail) === 1) {
+            return false;
+        }
+        $text = (string)preg_replace('/^(?:[-*+]|\d+[.)]) +/', '', $tail);
+
+        return $text !== '' && !str_contains('#>|`~=', $text[0]);
+    }
+
+    /**
+     * Whether the separator between two of a tight item's blocks can go.
+     *
+     * CARVE-P11-047 asks whether the block below OPENS with something that
+     * interrupts a paragraph, and the nested list and block quote the clause
+     * names are examples of that property rather than the whole of it (ruled on
+     * markup-carve/carve-rs#1914). Every answer here comes off the emitted
+     * lines, because that is what a reader sees.
+     *
+     * @param string $rendered The block below the seam, already written.
+     * @param \MarkupCarve\Carve\Node\Node|null $above The last block that wrote something.
+     * @param string $aboveRendered That block, already written.
+     */
+    protected function separatorCanGo(string $rendered, ?Node $above, string $aboveRendered): bool
+    {
+        $lines = explode("\n", $rendered);
+        $first = $lines[0];
+        if (str_starts_with($first, '|')) {
+            // A row is paragraph continuation text until a delimiter row
+            // promotes it, so a headerless table glues itself to the block above
+            // instead of opening one, and a container above takes the row
+            // lazily - a table above takes it as one more row of its own.
+            return preg_match(self::DELIMITER_ROW, $lines[1] ?? '') === 1
+                && ($above instanceof Paragraph
+                    || $above instanceof Heading
+                    || $above instanceof CodeBlock
+                    || $above instanceof ThematicBreak);
+        }
+        // An unseparated `>` under an OPEN quote continues that quote.
+        if (str_starts_with($first, '>') && str_starts_with($this->lastNonBlankLine($aboveRendered), '>')) {
+            return false;
+        }
+
+        return $this->opensWithParagraphInterrupter($first);
+    }
+
+    /**
+     * Whether this line opens a construct that interrupts a paragraph, so a
+     * block starting with it is not read as the continuation of one.
+     */
+    protected function opensWithParagraphInterrupter(string $line): bool
+    {
+        foreach (self::PARAGRAPH_INTERRUPTERS as $opener) {
+            if (preg_match($opener, $line) === 1) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    protected function lastNonBlankLine(string $rendered): string
+    {
+        $lines = array_values(array_filter(explode("\n", $rendered), fn (string $line): bool => trim($line) !== ''));
+
+        return $lines === [] ? '' : $lines[count($lines) - 1];
+    }
+
     protected function renderDefinitionList(DefinitionList $node): string
     {
-        // Markdown doesn't have native definition lists
-        // Use HTML or approximate with bold term
+        // GFM has no definition list and reads a `: ` marker as text, so each
+        // term is a strong paragraph and each description's blocks follow it
+        // as ordinary blocks (PART 11 §10p).
         $output = '';
         foreach ($node->getChildren() as $child) {
             $output .= $this->renderNode($child);
         }
 
-        return $output . "\n";
+        // Each term and description already ends in a blank line, so a tight
+        // item can drop that one separator before an interrupting block.
+        return $output;
     }
 
     protected function renderDefinitionTerm(DefinitionTerm $node): string
     {
-        return $this->padOutsideOnItsOwnLine($this->renderChildren($node), '**', '<strong>', '</strong>') . "\n";
+        return $this->padOutsideOnItsOwnLine($this->renderChildren($node), '**', '<strong>', '</strong>') . "\n\n";
     }
 
     protected function renderDefinitionDescription(DefinitionDescription $node): string
     {
         $content = $this->containerContent(fn (): string => $this->renderChildren($node));
 
-        return ':' . ($content === '' ? '' : ' ' . $content) . "\n";
+        return $content === '' ? '' : $content . "\n\n";
     }
 
     protected function renderDiv(Div $node): string
     {
+        $listTable = $this->listTableAsTable($node);
+        if ($listTable !== null) {
+            $label = $node->getLabel();
+            $prefix = $label === null || $label === '' ? '' : $this->padOutsideOnItsOwnLine(
+                $this->escapeText($this->stripControls($label)),
+                '**',
+                '<strong>',
+                '</strong>',
+            ) . "\n\n";
+
+            return $prefix . $this->renderTable($listTable);
+        }
         // Divs/admonitions don't exist in Markdown; render the content. An
         // admonition's quoted opener header would otherwise be lost; preserve
         // it as a leading bold line.
@@ -2226,12 +2971,158 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         return $flat;
     }
 
+    protected function renderTableCellContent(TableCell $cell): string
+    {
+        $this->tableCellDepth++;
+        try {
+            $content = $this->renderChildren($cell->hasBlockContent() ? TableCellBlockFlattener::flatten($cell, true) : $cell);
+        } finally {
+            $this->tableCellDepth--;
+        }
+
+        return $this->escapeCellPipes(trim($content, StringUtil::TRIMMABLE_WHITESPACE));
+    }
+
+    /**
+     * Escape every `|` a cell carries as content (PART 11 §8h): GFM splits the
+     * row on it before it reads any inline, a code span included. One already
+     * behind an odd run of backslashes is escaped once, not twice.
+     */
+    protected function escapeCellPipes(string $content): string
+    {
+        if (!str_contains($content, '|')) {
+            return $content;
+        }
+        $out = '';
+        $backslashes = 0;
+        $length = strlen($content);
+        for ($i = 0; $i < $length; $i++) {
+            $char = $content[$i];
+            if ($char === '|' && $backslashes % 2 === 0) {
+                $out .= '\\';
+            }
+            $backslashes = $char === '\\' ? $backslashes + 1 : 0;
+            $out .= $char;
+        }
+
+        return $out;
+    }
+
+    /**
+     * The pipe table a `::: list-table` is equivalent to (PART 11 §10q,
+     * CARVE-P11-059), or null when its body is not a grid.
+     *
+     * @param \MarkupCarve\Carve\Node\Block\Div $node
+     */
+    protected function listTableAsTable(Div $node): ?Table
+    {
+        if (!$node->isTyped() || ($node->getClassList()[0] ?? null) !== 'list-table') {
+            return null;
+        }
+        $body = $node->getChildren();
+        if (count($body) !== 1 || !$body[0] instanceof ListBlock) {
+            return null;
+        }
+        $rowItems = [];
+        foreach ($body[0]->getChildren() as $row) {
+            if (!$row instanceof ListItem) {
+                continue;
+            }
+            if (!(($row->getChildren()[0] ?? null) instanceof ListBlock)) {
+                return null;
+            }
+            $rowItems[] = $row;
+        }
+        $count = static function (?string $value): int {
+            if ($value === null) {
+                return 0;
+            }
+
+            return trim($value) === '' ? 1 : max(0, (int)$value);
+        };
+        $headerRows = $count($node->getAttribute('header-rows'));
+        $headerCols = $count($node->getAttribute('header-cols'));
+        $aligns = $node->getAttribute('aligns');
+        $aligns = $aligns === null ? [] : array_map('trim', explode(',', $aligns));
+        $alignments = [TableCell::ALIGN_LEFT, TableCell::ALIGN_RIGHT, TableCell::ALIGN_CENTER];
+
+        $table = new Table();
+        foreach ($rowItems as $r => $row) {
+            // Every list in the row gives cells; any other block joins the cell before it.
+            $items = [];
+            $blockLists = [];
+            foreach ($row->getChildren() as $block) {
+                if ($block instanceof ListBlock) {
+                    foreach ($block->getChildren() as $item) {
+                        if ($item instanceof ListItem) {
+                            $items[] = $item;
+                            $blockLists[] = array_values($item->getChildren());
+                        }
+                    }
+                } elseif ($blockLists !== []) {
+                    $blockLists[count($blockLists) - 1][] = $block;
+                }
+            }
+            $headerRow = $r < $headerRows || ($items[0] ?? null)?->getAttribute('header-row') !== null;
+            $cells = [];
+            $allHeader = true;
+            $anyHeader = false;
+            foreach ($items as $c => $item) {
+                $blocks = $blockLists[$c];
+                $only = count($blocks) === 1 && $blocks[0] instanceof Paragraph ? $blocks[0] : null;
+                $text = $only !== null && count($only->getChildren()) === 1 ? $only->getChildren()[0] : null;
+                if ($item->getAttributes() === [] && $only?->getAttributes() === [] && $text instanceof Text && $text->getAttributes() === []) {
+                    $marker = trim($text->getContent());
+                    if ($marker === '^' || $marker === '<') {
+                        $cells[] = new TableCell(false, TableCell::ALIGN_DEFAULT, 1, 1, $marker);
+
+                        continue;
+                    }
+                }
+                $align = null;
+                foreach ([$item->getAttribute('align'), $aligns[$c] ?? null] as $candidate) {
+                    if ($candidate !== null && in_array($candidate, $alignments, true)) {
+                        $align = $candidate;
+
+                        break;
+                    }
+                }
+                $header = $headerRow || $c < $headerCols || $item->getAttribute('header') !== null;
+                $allHeader = $allHeader && $header;
+                $anyHeader = $anyHeader || $header;
+                $cell = new TableCell($header, $align ?? TableCell::ALIGN_DEFAULT);
+                $content = $only !== null ? $only->getChildren() : $blocks;
+                $cell->setBlockContent($only === null && $blocks !== []);
+                foreach ($content as $child) {
+                    $cell->appendChild(clone $child);
+                }
+                $cells[] = $cell;
+            }
+            $tableRow = new TableRow($allHeader && $anyHeader);
+            foreach ($cells as $cell) {
+                $tableRow->appendChild($cell);
+            }
+            $table->appendChild($tableRow);
+        }
+        $title = $node->getHeaderNodes();
+        if ($title !== []) {
+            $caption = new Caption();
+            foreach ($title as $inline) {
+                $caption->appendChild(clone $inline);
+            }
+            $table->setCaption($caption);
+        }
+
+        return $table;
+    }
+
     protected function renderTable(Table $node): string
     {
+        $this->recordUnspellableTableSectionAttributes($node);
         $layout = TableLayout::expand(
             $node,
             fn (TableCell $cell): array => [
-                'content' => trim($this->renderChildren($cell), StringUtil::TRIMMABLE_WHITESPACE),
+                'content' => $this->renderTableCellContent($cell),
                 'alignment' => $cell->getAlignment(),
             ],
         );
@@ -2239,6 +3130,8 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         $headerCells = null;
         $bodyRows = [];
         $alignments = [];
+        $bodyAlignments = [];
+        $widest = 0;
 
         foreach ($layout['rows'] as $row) {
             $cells = [];
@@ -2284,17 +3177,37 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
                 }
             } else {
                 $bodyRows[] = '| ' . implode(' | ', $cells) . ' |';
+                foreach ($row['cells'] as $index => $cell) {
+                    if (
+                        !isset($bodyAlignments[$index])
+                        && $index < $row['authoredWidth']
+                        && is_array($cell)
+                        && is_string($cell['alignment'] ?? null)
+                        && $cell['alignment'] !== TableCell::ALIGN_DEFAULT
+                    ) {
+                        $bodyAlignments[$index] = $cell['alignment'];
+                    }
+                }
             }
+            $widest = max($widest, count($cells));
         }
 
+        // PART 11 §10n: GFM reads a pipe table only below a header row, so a
+        // table without one gets an empty header as wide as its widest row.
+        if ($headerCells === null) {
+            $headerCells = array_fill(0, $widest, '');
+            $alignments = $bodyAlignments;
+        }
+        // The same reason pads a written header narrower than the table:
+        // GFM drops every body cell past the header's width.
+        $headerCells = array_pad($headerCells, $widest, '');
+
         $output = '';
-        if ($headerCells !== null) {
+        if ($headerCells !== []) {
             $output .= '| ' . implode(' | ', $headerCells) . ' |' . "\n";
 
-            // The delimiter promotes the header row, so PART 11 §10b requires
-            // exactly one delimiter cell per header cell. Using the table's
-            // maximum width makes common Markdown readers reject a ragged table
-            // whose body is wider than its header (markup-carve/carve#1042).
+            // One delimiter cell per header cell; a padded column takes the
+            // alignment a later header row gave it, else none.
             $separators = [];
             $headerCellCount = count($headerCells);
             for ($index = 0; $index < $headerCellCount; $index++) {
@@ -2383,7 +3296,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      * @var string
      */
     protected const FLANKING_WHITESPACE =
-        '(?:[ \t\n\x{000B}\f\r]|\x{0085}|\x{00A0}|\x{1680}|[\x{2000}-\x{200A}]|\x{2028}|\x{2029}|\x{202F}|\x{205F}|\x{3000}|\x{E000})';
+        '(?:[ \t\n\x{000B}\f\r]|\x{0085}|\x{00A0}|\x{1680}|[\x{2000}-\x{200A}]|\x{2028}|\x{2029}|\x{202F}|\x{205F}|\x{3000})';
 
     /**
      * A delimiter run only opens emphasis while it is left-flanking, which a
@@ -2493,8 +3406,17 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
     protected function renderLink(Link $node): string
     {
-        $text = $this->renderChildren($node);
-        $url = $this->encodeMarkdownDestination((string)$node->getDestination());
+        $this->linkTextDepth++;
+        try {
+            $text = $this->renderChildren($node);
+        } finally {
+            $this->linkTextDepth--;
+        }
+        $destination = (string)$node->getDestination();
+        // A fragment naming a heading this target writes goes to its GFM slug
+        // (PART 11 §11); any other destination keeps the authored one (§11a).
+        $slug = str_starts_with($destination, '#') ? ($this->gfmSlugs[substr($destination, 1)] ?? null) : null;
+        $url = $slug !== null ? '#' . $slug : $this->encodeMarkdownDestination($destination);
         $title = $node->getTitle();
 
         if ($title !== null) {
@@ -2572,6 +3494,26 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         }
 
         return $html . $attrs . '>';
+    }
+
+    /**
+     * ONE SPACE IN A TABLE CELL (PART 11 §9b, CARVE-P11-061): a GFM row is one
+     * line, so a newline there ends the row and drops the rest of the table.
+     * Not `<br>`, which §9a writes for the HARD break -- a soft break is the
+     * break that does not render as a break. Only the Break mode, where the
+     * caller asked for a visible break, degrades to §9a's `<br>`.
+     */
+    protected function renderSoftBreak(): string
+    {
+        if ($this->tableCellDepth > 0) {
+            return $this->softBreakMode === SoftBreakMode::Break ? '<br>' : ' ';
+        }
+
+        return match ($this->softBreakMode) {
+            SoftBreakMode::Newline => "\n",
+            SoftBreakMode::Space => ' ',
+            SoftBreakMode::Break => "  \n",
+        };
     }
 
     protected function renderSuperscript(Superscript $node): string
@@ -2674,6 +3616,39 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         return '<abbr title="' . $title . '">' . $inner . '</abbr>';
     }
 
+    /**
+     * PART 11 §8c: `<span class="smallcaps">`, the node's other attributes
+     * merged under the ordinary span rules.
+     */
+    protected function renderSmallCaps(SmallCaps $node): string
+    {
+        $serializer = $this->attributeSerializer();
+        $attrs = $serializer->renderAttributeArray(
+            $serializer->attributesWithBaseClass($node, 'smallcaps'),
+            'span',
+        );
+
+        return '<span' . (string)preg_replace('/[\t\n]+/', ' ', $this->stripControls($attrs)) . '>'
+            . $this->renderChildren($node) . '</span>';
+    }
+
+    protected function renderRuby(Ruby $node): string
+    {
+        $out = '<ruby' . $this->htmlAttributes($node) . '>';
+        foreach ($node->getPairs() as $pair) {
+            foreach ($pair['base'] as $base) {
+                $out .= $this->renderNode($base);
+            }
+            $out .= '<rp>(</rp><rt>';
+            foreach ($pair['annotation'] as $annotation) {
+                $out .= $this->renderNode($annotation);
+            }
+            $out .= '</rt><rp>)</rp>';
+        }
+
+        return $out . '</ruby>';
+    }
+
     protected function renderMath(Math $node): string
     {
         $content = $this->escapeHtml($this->stripControls($node->getContent()));
@@ -2717,24 +3692,16 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      */
     protected function renderFigure(Figure $node): string
     {
-        $target = null;
-        foreach ($node->getChildren() as $child) {
-            if (!$child instanceof Caption) {
-                $target = $child;
-            }
-        }
+        $targets = $node->getTargets();
+        $target = $targets === [] ? null : $targets[count($targets) - 1];
         // The caption sits on its own line directly under the figure (`\n`),
         // matching carve-js / carve-rs; a blockquote target keeps the
         // blank-line separation.
         $sep = $target instanceof BlockQuote ? "\n\n" : "\n";
 
-        $output = '';
-        foreach ($node->getChildren() as $child) {
-            if ($child instanceof Caption) {
-                $output = rtrim($output, StringUtil::TRIMMABLE_WHITESPACE) . $sep . $this->renderCaption($child);
-            } else {
-                $output .= $this->renderNode($child);
-            }
+        $output = implode('', array_map(\Closure::fromCallable([$this, 'renderNode']), $targets));
+        foreach ($node->getCaptions() as $caption) {
+            $output = rtrim($output, StringUtil::TRIMMABLE_WHITESPACE) . $sep . $this->renderCaption($caption);
         }
 
         return $output;
@@ -2758,17 +3725,9 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         $output = '';
         foreach ($node->getChildren() as $child) {
             if ($child instanceof Figure) {
-                $panelCaption = null;
-                $host = '';
-                foreach ($child->getChildren() as $part) {
-                    if ($part instanceof Caption) {
-                        $panelCaption = $part;
-                    } else {
-                        $host .= $this->renderNode($part);
-                    }
-                }
+                $host = implode('', array_map(\Closure::fromCallable([$this, 'renderNode']), $child->getTargets()));
                 $output .= rtrim($host, StringUtil::TRIMMABLE_WHITESPACE) . "\n\n";
-                if ($panelCaption !== null) {
+                foreach ($child->getCaptions() as $panelCaption) {
                     $output .= $this->padOutsideOnItsOwnLine(
                         $this->renderChildren($panelCaption),
                         '*',
@@ -2904,15 +3863,22 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
             $text,
         ) ?? $text;
 
-        return preg_replace('/<(?=[A-Za-z\/!?])/', '\\\\<', $escaped) ?? $escaped;
-    }
+        if ($this->linkTextDepth === 0) {
+            $escaped = (string)preg_replace_callback(
+                self::AUTOLINK_CANDIDATE,
+                fn (array $m): string => $this->lookaheadSentinels[$m[0]],
+                $escaped,
+            );
+        }
 
-    /**
-     * Blank a URL whose (normalized) scheme is on the dangerous denylist, so a
-     * `javascript:` link/image does not survive into Markdown output (and from
-     * there into a downstream Markdown -> HTML render). Mirrors the HTML
-     * renderer's always-on URL baseline.
-     */
+        // `<`, `&` and `!` are decided on what the EMITTED line carries after
+        // them, which a text node cannot see (PART 11 §8d-§8f).
+        return strtr($escaped, [
+            '<' => $this->lookaheadSentinels['<'],
+            '&' => $this->lookaheadSentinels['&'],
+            '!' => $this->lookaheadSentinels['!'],
+        ]);
+    }
 
     /**
      * Escape `<`, `>`, `&` so embedded HTML cannot become live markup when the

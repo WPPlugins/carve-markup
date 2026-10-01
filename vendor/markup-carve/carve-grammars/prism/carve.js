@@ -877,9 +877,62 @@
                 greedy: true,
             },
             {
+                // IN A TABLE ROW THE RUN ENDS AT THE CELL. A cell is an inline
+                // run of its own (`CARVE-P9-041`), so `| a %% h | b |` keeps two
+                // cells - corpus
+                // `518-a-trailing-comment-takes-a-tab-a-run-start-and-its-whole-separator-6`
+                // pins it. Reaching the line end swallowed every later boundary
+                // and the row lost its structure (carve-grammars#576).
+                //
+                // ANY run width, not just `%%`: the engine keeps both cells for
+                // `| a %%% h | b |` as well, and a `%%%` fence cannot open here
+                // because the fence rules need the run at the line start.
+                // THE ROW TEST SITS AFTER THE RUN, not before it. As a leading
+                // lookbehind the assertion runs at EVERY space in the line and
+                // walks back to the line start each time, making ordinary long
+                // lines quadratic. Behind the percent run it checks only
+                // possible comments. Dense comment openers still repeat the
+                // prefix scan; the performance sweep measures that residual.
+                // Consume internal whitespace runs together so the closing
+                // lookahead does not rescan a long whitespace body at each byte.
+                pattern: /([ \t])%{2,}(?<=^[ \t]*\|[^\n]*)(?:\\.|[^\\|\r\n\u2028\u2029 \t]|[ \t]+(?![ \t]|\||$))*(?=[ \t]*(?:\||$))/m,
+                lookbehind: true,
+                greedy: true,
+            },
+            {
                 // trailing comment after whitespace (Prism lookbehind, no JS
                 // lookbehind: the leading space is captured and excluded).
-                pattern: /([ \t])%%.*$/m,
+                // A trailing `%%%` RUN is untouched by the exclusion below: it
+                // is not a shape any block rule can take, and an unterminated
+                // run degrades to a line comment wherever it sits. Corpus
+                // `326-...-6` (`- %%%` / `c` / `%%%`) pins the opener keeping
+                // its comment scope.
+                pattern: /([ \t])%{3,}.*$/m,
+                lookbehind: true,
+                greedy: true,
+            },
+            {
+                // A comment that follows NOTHING BUT A BLOCK MARKER is left to
+                // the block rule, which then scopes the marker and colours the
+                // comment in its own `inside`. Without the exclusion the comment
+                // is carved out first, the leftover `# ` / `- ` fails MARKER
+                // REQUIRES CONTENT, and the marker loses its scope although the
+                // engine renders a real heading or item (carve-grammars#578).
+                // THE EXCLUSION IS SPACE-ONLY, because the block rules are:
+                // a marker separated by a TAB leaves the line as prose (MARKER
+                // SEPARATORS), so no block rule would claim `#<TAB>%% h` and the
+                // comment has to stay a comment here.
+                //
+                // A COLON-FENCE OPENER is in the list for the opposite reason
+                // (carve-grammars#579). Trailing junk makes such a line a
+                // paragraph, and the 'div' rule already refuses it - but only if
+                // it can SEE the junk. With the comment carved out first the rule
+                // saw a clean `::: note` and painted a container the engine does
+                // not open (oracle: `<p>::: note body :::</p>`). Left in the line,
+                // the comment keeps the opener from matching at all, which is the
+                // reading the ruling asks for. The line then colours as the prose
+                // it is, comment included.
+                pattern: /((?<!^[ \t]*(?::{3,}(?: +[a-zA-Z_][\w-]*)?|#{1,6}|[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\.)) |\t)%%(?!%).*$/m,
                 lookbehind: true,
                 greedy: true,
             },
@@ -1016,6 +1069,11 @@
             alias: 'important',
             inside: Object.assign({
                 'punctuation': /^\uFEFF?#{1,6}/,
+                // A heading's inline run holds a trailing comment, and the
+                // top-level comment rule steps aside when the comment is all
+                // that follows the marker (carve-grammars#578). First in the
+                // set so a comment body is never read as emphasis.
+                'comment': { pattern: /(^|[ \t])%%(?!%).*$/, lookbehind: true, greedy: true },
                 // A tag is still a tag even inside a heading's literal
                 // trailing brace run (carve-grammars#125, corpus 213): a
                 // heading takes no trailing attribute block, so `{#id .cls}`
@@ -1164,17 +1222,40 @@
             },
         },
 
+        // A delimiter row has no inline content, so recognize the whole line
+        // before the general table rule splits it around code and escapes.
+        'table-separator': {
+            pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*\|(?: *:?-+:? *\|)+[ \t]*$/m,
+            inside: {
+                'table-operator': /:?-+:?/,
+                'table-boundary': /\|/,
+            },
+        },
+
         // Table rows: | a | b |   (plus header `|=`, caption `^`, span markers)
         'table': {
             pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*\|.*$/m,
             inside: Object.assign({
+                'code': /(?!)/,
+                'escape': /(?!)/,
                 // rowspan `^` / colspan `<` markers - must precede `punctuation`
                 // so the surrounding `|` is not consumed first.
-                'operator': {
-                    pattern: /(\|)[ \t]*[\^<](?=[ \t]*\|)/,
-                    lookbehind: true,
-                },
-                'punctuation': /\|=|\|/,
+                'table-operator': [
+                    {
+                        pattern: /(\|)[ \t]*[\^<](?=[ \t]*\|)/,
+                        lookbehind: true,
+                    },
+                    {
+                        pattern: /(\|)=(?:[<~>][\^~v]?|\?[\^~v])(?= |\{)/,
+                        lookbehind: true,
+                    },
+                    {
+                        pattern: /(\|)(?:[<~>][\^~v]?|\?[\^~v])(?= |\{)/,
+                        lookbehind: true,
+                    },
+                ],
+                'table-header': /\|=(?= |\{)/,
+                'table-boundary': /\|/,
                 'attributes': attributes,
                 'url': new RegExp(unescaped('\\[') + /[^\]]+\]\([^\s)]+\)/.source),
             }, inline),
@@ -1196,7 +1277,10 @@
         'table-continuation': {
             pattern: /^(?:(?<![\s\S])\uFEFF)?[ \t]*\+[^\n]*\|[ \t]*$/m,
             inside: Object.assign({
-                'punctuation': /^\uFEFF?[ \t]*\+|\|/,
+                'code': /(?!)/,
+                'escape': /(?!)/,
+                'table-operator': /^\uFEFF?[ \t]*\+/,
+                'table-boundary': /\|/,
             }, inline),
         },
 
@@ -1259,11 +1343,18 @@
             pattern: RegExp(
                 '^(?:(?<![\\s\\S])\\uFEFF)?[ \\t]*(?:(?:[-*] +)*[-*](?:(?= )|' + gluedAttrBlock
                 + ')(?: *(?![ {])|(?= *\\{))(?:\\[[ xX\\-_>?]\\](?: +(?![ {])|(?= +\\{)))?(?![ \\t]*$)|(?:(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?:(?= )|'
-                + gluedAttrBlock + ')(?: *(?![ {])|(?= *\\{))(?![ \\t]*$))',
+                + gluedAttrBlock + ')(?: *(?![ {])|(?= *\\{))(?![ \\t]*$))'
+                // A marker whose whole content is a comment takes the comment
+                // with it, so the marker keeps its scope and the comment is
+                // coloured by the set below. The top-level comment rule steps
+                // aside for exactly this shape (carve-grammars#578); without the
+                // tail the comment would be left unscoped instead.
+                + '(?:%{2}(?!%)[^\\r\\n]*$)?',
                 'm',
             ),
             alias: 'punctuation',
             inside: {
+                'comment': { pattern: /%%(?!%).*$/, greedy: true },
                 'constant': /\[[ xX\-_>?]\]/,
             },
         },
@@ -1963,6 +2054,12 @@
         figureGroupDelimiterOnly,
         figureGroupBody
     );
+
+    // Reuse the full code and escape rules before looking for cell pipes.
+    for (const table of ['table', 'table-continuation']) {
+        Prism.languages.carve[table].inside.code = Prism.languages.carve.code;
+        Prism.languages.carve[table].inside.escape = Prism.languages.carve.escape;
+    }
 
     // Allow Carve to be embedded and to embed itself (e.g. inside ```carve).
     Prism.languages.carvemd = Prism.languages.carve;

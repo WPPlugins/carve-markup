@@ -26,6 +26,7 @@ use MarkupCarve\Carve\Node\Inline\Insert;
 use MarkupCarve\Carve\Node\Inline\Link;
 use MarkupCarve\Carve\Node\Inline\LiteralInline;
 use MarkupCarve\Carve\Node\Inline\Math;
+use MarkupCarve\Carve\Node\Inline\NonBreakingSpace;
 use MarkupCarve\Carve\Node\Inline\RawInline;
 use MarkupCarve\Carve\Node\Inline\SmartPunctuation;
 use MarkupCarve\Carve\Node\Inline\SoftBreak;
@@ -41,6 +42,7 @@ use MarkupCarve\Carve\Node\Inline\Underline;
 use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\Utility\AttributeParser;
 use MarkupCarve\Carve\Parser\Utility\BracketScanner;
+use MarkupCarve\Carve\Parser\Utility\LinkDestination;
 use MarkupCarve\Carve\Util\StringUtil;
 
 /**
@@ -256,6 +258,13 @@ class InlineParser
      */
     protected array $destinationScans = [];
 
+    /**
+     * Memo for bracketRunSkip(), per `[` position in the same text.
+     *
+     * @var array<int, int|null>
+     */
+    protected array $bracketRunEnds = [];
+
     protected ?string $destinationSkipText = null;
 
     /**
@@ -275,16 +284,11 @@ class InlineParser
     protected ?string $closerLastText = null;
 
     /**
-     * Memo for findAttributeEnd's closer-supply check: for the current text,
-     * `suffix[$p]` is the number of `}` at index >= $p. Built lazily (only when
-     * a nested `{` inside an attribute scan forces the depth check), so a
-     * document of flat, valid attribute blocks never pays for it.
-     *
-     * @var array<int, int>|null
+     * @var array<int, int|null>
      */
-    protected ?array $braceCloseSuffix = null;
+    private array $attributeValueEnds = [];
 
-    protected ?string $braceCloseSuffixText = null;
+    private ?string $attributeValueText = null;
 
     /**
      * Cached abbreviation regex pattern (built once per document)
@@ -517,15 +521,6 @@ class InlineParser
     }
 
     /**
-     * Parse inline content
-     *
-     * @param \MarkupCarve\Carve\Node\Node $parent
-     * @param string $text
-     * @param int $sourceLine Source line number (0-indexed) for error reporting
-     * @param bool $captionContext
-     * @param \MarkupCarve\Carve\Parser\SourceMap|null $sourceMap
-     */
-    /**
      * What an unclosed verbatim run strips from its end.
      */
     protected string $runStripCharacters = " \t\n";
@@ -656,6 +651,9 @@ class InlineParser
         $outerSkipText = $this->destinationSkipText;
         $outerSkips = $this->destinationSkips;
         $outerScans = $this->destinationScans;
+        $outerBracketRuns = $this->bracketRunEnds;
+        $outerLinkTriggerText = $this->linkTriggerText;
+        $outerLinkTriggerPresent = $this->linkTriggerPresent;
         $this->inlineDepth++;
         try {
             $this->parseInlinesImpl($parent, $text, $footnoteRecognitionEnabled);
@@ -666,6 +664,9 @@ class InlineParser
             $this->destinationSkipText = $outerSkipText;
             $this->destinationSkips = $outerSkips;
             $this->destinationScans = $outerScans;
+            $this->bracketRunEnds = $outerBracketRuns;
+            $this->linkTriggerText = $outerLinkTriggerText;
+            $this->linkTriggerPresent = $outerLinkTriggerPresent;
         }
     }
 
@@ -690,15 +691,6 @@ class InlineParser
     protected ?int $textBufferEnd = null;
 
     protected ?SourceMap $sourceMap = null;
-
-    /**
-     * Give an inline node its span, when it has one honestly.
-     *
-     * Silently does nothing without a map (positions not requested), without a
-     * recorded start (the run began somewhere this parser did not observe), or
-     * when the run was rewritten - none of which is a failure. PART 12 section 4
-     * requires a real position or none, so declining is the correct outcome.
-     */
 
     /**
      * Place a node from the source extent the parser consumed for it.
@@ -788,7 +780,7 @@ class InlineParser
             if ($slice[$i] === '\\' && $i + 1 < $length) {
                 $next = $slice[$i + 1];
                 if ($next === ' ') {
-                    $out .= "\u{E000}";
+                    $out .= "\u{00A0}";
                     $i++;
 
                     continue;
@@ -808,10 +800,6 @@ class InlineParser
 
         $node->setPos($this->sourceMap->spanFor($start, $text));
     }
-
-    /**
-     * Remember where a buffered run begins, the first time anything lands in it.
-     */
 
     /**
      * Remember where a buffered run begins and how far it has consumed.
@@ -853,10 +841,23 @@ class InlineParser
         if ($sig !== null && $this->captionContextEnabled) {
             $sig['#'] = true;
         }
+        if ($sig !== null) {
+            $sig["\0"] = true;
+        }
         $sigBytes = $sig === null ? '' : implode('', array_keys($sig));
 
         while ($pos < $length) {
             $char = $text[$pos];
+            if ($char === "\0") {
+                $this->flushText($parent, $textBuffer);
+                $textBuffer = '';
+                $space = new NonBreakingSpace();
+                $this->placeAt($space, $pos, $pos + 1);
+                $parent->appendChild($space);
+                $pos++;
+
+                continue;
+            }
 
             // Plain-text fast path: a byte that begins no inline construct is
             // appended as one run. `strcspn` finds the next significant byte in
@@ -922,15 +923,7 @@ class InlineParser
                 continue;
             }
 
-            if (
-                $char === '%' && $nextChar === '%'
-                && (
-                    $pos === 0
-                    || $text[$pos - 1] === ' '
-                    || $text[$pos - 1] === "\t"
-                    || $text[$pos - 1] === "\n"
-                )
-            ) {
+            if ($this->isLineCommentOpener($text, $pos)) {
                 $nl = strpos($text, "\n", $pos);
                 $end = $nl === false ? $length : $nl;
                 $content = substr($text, $pos + 2, $end - ($pos + 2));
@@ -939,6 +932,7 @@ class InlineParser
                 if ($content !== '' && ($content[0] === ' ' || $content[0] === "\t")) {
                     $content = substr($content, 1);
                 }
+                $content = rtrim($content, " \t");
                 $textBuffer = rtrim($textBuffer, " \t");
                 $this->flushText($parent, $textBuffer);
                 $textBuffer = '';
@@ -1065,9 +1059,21 @@ class InlineParser
                     // Check if this is an unclosed link (special handling)
                     if (isset($result['unclosed_link'])) {
                         // Output [ then parse linkText in isolation then output ](
-                        $parent->appendChild(new Text('['));
+                        //
+                        // Both literals are PLACED. Each is a contiguous slice of
+                        // the source, so PART 12 §4's exemption for a reassembled
+                        // node does not reach them, and an unplaced run swallows
+                        // the placed ones next to it: the coalescer returns no span
+                        // for a run holding one, which left the whole paragraph
+                        // starting at the label's first character instead of at the
+                        // `[` that opens it (carve-php#2713).
+                        $opener = new Text('[');
+                        $this->placeAt($opener, $pos, $pos + 1);
+                        $parent->appendChild($opener);
                         $this->parseInlinesAt($parent, $result['link_text'], $pos + 1);
-                        $parent->appendChild(new Text(']('));
+                        $tail = new Text('](');
+                        $this->placeAt($tail, $result['continue_pos'] - 2, $result['continue_pos']);
+                        $parent->appendChild($tail);
                         $pos = $result['continue_pos'];
 
                         continue;
@@ -1268,6 +1274,24 @@ class InlineParser
                 continue;
             }
 
+            // A bare bracket run owns its inline content before emphasis.
+            if ($char === '[') {
+                $end = $this->findBalancedBracketEnd($text, $pos);
+                if ($end !== null) {
+                    $end++;
+                    $opener = new Text('[');
+                    $this->placeAt($opener, $pos, $pos + 1);
+                    $parent->appendChild($opener);
+                    $this->parseInlinesAt($parent, substr($text, $pos + 1, $end - $pos - 2), $pos + 1);
+                    $closer = new Text(']');
+                    $this->placeAt($closer, $end - 1, $end);
+                    $parent->appendChild($closer);
+                    $pos = $end;
+
+                    continue;
+                }
+            }
+
             // Regular character
             $this->noteTextStart($textBuffer, $pos);
             $textBuffer .= $char;
@@ -1314,8 +1338,11 @@ class InlineParser
                     return true;
                 }
                 if ($escaped === ' ') {
-                    $this->noteTextStart($textBuffer, $pos, rewritten: true, consumed: 2);
-                    $textBuffer .= "\u{E000}";
+                    $this->flushText($parent, $textBuffer);
+                    $textBuffer = '';
+                    $space = new NonBreakingSpace();
+                    $this->placeAt($space, $pos, $pos + 2);
+                    $parent->appendChild($space);
                     $pos += 2;
 
                     return true;
@@ -1476,17 +1503,20 @@ class InlineParser
             return false;
         }
 
-        // PHP accepts negative string offsets, so `$text[-1] ?? ''` reads the
-        // LAST byte when the placeholder is first. Guard the boundary before
-        // indexing or a leading `#` is flanked by the caption's final letter.
-        $previous = $pos > 0 ? $text[$pos - 1] : '';
-        if ($previous !== '' && ($previous === '_' || ctype_alnum($previous))) {
+        $next = $text[$pos + 1] ?? '';
+
+        return $next === '' || preg_match('/[A-Za-z0-9_-]/', $next) !== 1;
+    }
+
+    protected function isLineCommentOpener(string $text, int $pos): bool
+    {
+        if (substr($text, $pos, 2) !== '%%') {
             return false;
         }
 
-        $next = $text[$pos + 1] ?? '';
+        $previous = $pos > 0 ? $text[$pos - 1] : '';
 
-        return $next === '' || !preg_match('/[A-Za-z]/', $next);
+        return $previous === '' || $previous === ' ' || $previous === "\t" || $previous === "\n";
     }
 
     protected function flushText(Node $parent, string $text): void
@@ -2421,8 +2451,8 @@ class InlineParser
             }
 
             if ($destination['url'] !== null) {
-                $url = $destination['url'];
-                $title = $destination['title'];
+                $url = str_replace("\0", "\u{00A0}", $destination['url']);
+                $title = $destination['title'] === null ? null : str_replace("\0", "\u{00A0}", $destination['title']);
                 $urlEnd = $destination['end'];
 
                 $link = new Link($url, $title);
@@ -2461,7 +2491,8 @@ class InlineParser
                 }
 
                 // Store original bracket content before normalization
-                $originalRefBracket = substr($text, $afterBracket + 1, $refEnd - $afterBracket - 1);
+                $originalRefBracket = str_replace("\0", "\u{00A0}", substr($text, $afterBracket + 1, $refEnd - $afterBracket - 1));
+                $ref = str_replace("\0", "\u{00A0}", $ref);
 
                 // THE LABEL IS PARSED ONCE, HERE. Both branches below need the
                 // bracket text as inline nodes, and the heading-index retry
@@ -2527,11 +2558,7 @@ class InlineParser
 
                     // Apply attributes from reference definition first
                     foreach ($refDef->attributes as $key => $value) {
-                        if ($key === 'class') {
-                            $link->addClass((string)$value);
-                        } else {
-                            $link->setAttribute($key, (string)$value);
-                        }
+                        $link->setAttribute($key, $value);
                     }
 
                     $endPos = $refEnd + 1;
@@ -2544,7 +2571,7 @@ class InlineParser
                     // The authored source, as on the unresolved branch: §3a asks
                     // for `ref` AND `rawRef` beside the destination, and without
                     // this a resolved reference published half the pair.
-                    $link->setRawReferenceLabel(substr($text, $pos, $endPos - $pos));
+                    $link->setRawReferenceLabel(str_replace("\0", "\u{00A0}", substr($text, $pos, $endPos - $pos)));
 
                     return [
                         'node' => $link,
@@ -2572,14 +2599,14 @@ class InlineParser
                 // exactly - and the heading index is built from the parsed
                 // tree, so it does not exist yet (R1; carve-php#572). Flag it
                 // so the parser knows a second pass is worth running.
-                $this->blockParser->markCollapsedReferenceUnresolved();
+                $this->blockParser->markCollapsedReferenceUnresolved($ref);
                 [$warnLine, $warnColumn] = $this->lineAndColumnAt($pos);
                 $this->blockParser->addUndefinedReferenceWarning($ref, $warnLine, $warnColumn);
                 $endPos = $refEnd + 1;
                 if ($endPos < $length && $text[$endPos] === '{') {
                     $endPos = $this->applyConsecutiveAttributes($link, $text, $endPos);
                 }
-                $link->setRawReferenceLabel(substr($text, $pos, $endPos - $pos));
+                $link->setRawReferenceLabel(str_replace("\0", "\u{00A0}", substr($text, $pos, $endPos - $pos)));
 
                 return [
                     'node' => $link,
@@ -2660,7 +2687,7 @@ class InlineParser
             return null;
         }
 
-        $alt = $result['link_text'];
+        $alt = str_replace("\0", "\u{00A0}", $result['link_text']);
 
         $image = new Image($link->getDestination() ?? '', $alt, $link->getTitle());
 
@@ -2673,7 +2700,7 @@ class InlineParser
         }
 
         // Transfer attributes from link to image
-        foreach ($link->getAttributes() as $key => $value) {
+        foreach ($link->getAttributeEntries() as $key => $value) {
             $image->setAttribute($key, $value);
         }
 
@@ -2990,6 +3017,18 @@ class InlineParser
                 if ($skip !== null) {
                     $destinationEnds[$skip[0]] = $skip[1];
                 }
+
+                // The run itself is opaque, not only a destination behind it.
+                // Skipping to the `]` leaves a `(` destination to the branch
+                // above, which the next iteration reaches through
+                // $destinationEnds.
+                $runEnd = $this->bracketRunSkip($text, $searchPos);
+                if ($runEnd !== null) {
+                    $searchPos = $runEnd;
+                    $scanSkipped = true;
+
+                    continue;
+                }
             }
 
             if ($char === '<') {
@@ -3055,6 +3094,26 @@ class InlineParser
                 }
 
                 return null;
+            }
+
+            // A LINE COMMENT ENDS AT ITS OWN LINE BREAK, not at the end of the
+            // block. It consumes the rest of its source line, so a closer on a
+            // LATER line of the same paragraph is still reachable: `*b %%` over
+            // `b*` is one strong span in the oracle, carve-js and carve-rs, and
+            // bailing out here left the opener literal (markup-carve/carve-php#2632).
+            // With no line break after the comment nothing can close the run,
+            // which is the one case that still gives up. The sibling scan for
+            // the combined token's `*/` closer already skipped the comment this
+            // way; only the delimiter scan carried the give-up.
+            if ($this->isLineCommentOpener($text, $searchPos)) {
+                $commentLineEnd = strpos($text, "\n", $searchPos + 2);
+                if ($commentLineEnd === false) {
+                    return null;
+                }
+                $searchPos = $commentLineEnd;
+                $scanSkipped = true;
+
+                continue;
             }
 
             // Skip escape sequences
@@ -3185,6 +3244,24 @@ class InlineParser
                 return null;
             }
 
+            // CARVE-P9-042: the combined token's `*/` is an explicit closer a
+            // `%%` comment does not cross, so the comment ends there rather
+            // than defeating the search for it - a line break still ends it
+            // first where one comes sooner. Skip past the comment's own span
+            // and keep looking for the closer; the content this scan hands to
+            // parseInlinesAt() still holds the comment's raw source, which the
+            // ordinary top-level scan there consumes.
+            if ($this->isLineCommentOpener($text, $searchPos)) {
+                $nl = strpos($text, "\n", $searchPos + 2);
+                $closer = strpos($text, '*/', $searchPos + 2);
+                if ($closer === false && $nl === false) {
+                    return null;
+                }
+                $searchPos = $nl === false ? $closer : ($closer === false ? $nl : min($nl, $closer));
+
+                continue;
+            }
+
             if ($text[$searchPos] === '*' && $text[$searchPos + 1] === '/') {
                 $content = substr($text, $start, $searchPos - $start);
                 if ($content === '' || StringUtil::isWhitespaceChar($content[strlen($content) - 1])) {
@@ -3197,7 +3274,16 @@ class InlineParser
                 // The inner emphasis of a combined `/*...*/`: its source is the
                 // body between the delimiters, which the outer Strong wraps.
                 $this->placeAt($emphasis, $start, $searchPos);
-                $this->parseInlinesAt($emphasis, $content, $start);
+                // `/*` opens both delimiter kinds at once. E3 therefore keeps
+                // a further bare `*` or `/` literal inside the combined body;
+                // the other delimiter kinds remain available to nest.
+                $outer = $this->openSpanKinds;
+                $this->openSpanKinds = array_merge($outer, ['/', '*']);
+                try {
+                    $this->parseInlinesAt($emphasis, $content, $start);
+                } finally {
+                    $this->openSpanKinds = $outer;
+                }
                 $strong = new Strong();
                 // Record that the author used the COMBINED form. The nested
                 // spelling yields the same Strong>Emphasis tree, so the writer
@@ -3288,30 +3374,22 @@ class InlineParser
         // Editorial substitution {~old~>new~} -> <del>old</del><ins>new</ins>.
         // Skip the forward scan when no `~}` closer lies ahead (a run of `{~`
         // openers would otherwise each walk to end-of-text -> O(n^2)).
-        if ($marker === '~' && $this->closerExistsFrom($text, '~}', $pos + 2)) {
-            $searchPos = $pos + 2;
-            while ($searchPos < $length - 1) {
-                if ($text[$searchPos] === '~' && $text[$searchPos + 1] === '}') {
-                    $content = substr($text, $pos + 2, $searchPos - $pos - 2);
-                    $arrow = $this->topLevelSubstitutionArrow($content);
-                    if ($arrow !== null) {
-                        // Both halves are inline content, each a braced scope of its own.
-                        $node = new Substitution();
-                        $outer = $this->openSpanKinds;
-                        $this->openSpanKinds = [];
-                        try {
-                            $this->parseInlinesAt($node->getOld(), substr($content, 0, $arrow), $pos + 2);
-                            $this->parseInlinesAt($node->getNew(), substr($content, $arrow + 2), $pos + 2 + $arrow + 2);
-                        } finally {
-                            $this->openSpanKinds = $outer;
-                        }
-
-                        return ['node' => $node, 'pos' => $searchPos + 2];
-                    }
-
-                    break;
+        if ($marker === '~') {
+            $bounds = $this->substitutionBounds($text, $pos);
+            if ($bounds !== null) {
+                [$arrow, $close] = $bounds;
+                // Both halves are inline content, each a braced scope of its own.
+                $node = new Substitution();
+                $outer = $this->openSpanKinds;
+                $this->openSpanKinds = [];
+                try {
+                    $this->parseInlinesAt($node->getOld(), substr($text, $pos + 2, $arrow - $pos - 2), $pos + 2);
+                    $this->parseInlinesAt($node->getNew(), substr($text, $arrow + 2, $close - $arrow - 2), $arrow + 2);
+                } finally {
+                    $this->openSpanKinds = $outer;
                 }
-                $searchPos++;
+
+                return ['node' => $node, 'pos' => $close + 2];
             }
         }
 
@@ -3363,6 +3441,11 @@ class InlineParser
         // For braced syntax, we allow spaces inside (unlike bare delimiters)
         $searchPos = $pos + 2;
         while ($searchPos < $length - 1) {
+            if ($this->skipsEscapedBacktick($text, $searchPos)) {
+                $searchPos += 2;
+
+                continue;
+            }
             // A CLOSER INSIDE A CLOSED VERBATIM RUN IS CODE, not this span's
             // closer: the run is closed by an equal-length backtick run
             // anywhere later in the block (markup-carve/carve#2079).
@@ -3413,12 +3496,6 @@ class InlineParser
     }
 
     /**
-     * Return the last (possibly multibyte UTF-8) character of $buffer, or an
-     * empty string when the buffer is empty. Used to determine the rendered
-     * character preceding a smart quote.
-     */
-
-    /**
      * The previously emitted character, for the quote open/close decision.
      *
      * The decision keys off the last character already produced. That used to
@@ -3457,8 +3534,24 @@ class InlineParser
             }
         }
 
+        // A flushed run of plain text flanks as its own last character. The
+        // unclosed-link fallback appends `](` as a node of its own, so reading
+        // this state as word-adjacent hid the `(` that `isQuoteOpenContext`
+        // lists as an opener and closed the quote in `[t]("` (#2199).
+        if ($previous instanceof NonBreakingSpace) {
+            return "\u{00A0}";
+        }
+
+        if ($previous instanceof Text) {
+            $literal = $this->lastCharOf($previous->getContent());
+            if ($literal !== '') {
+                return $literal;
+            }
+        }
+
         // Any other flushed state with prior output is word-adjacent, i.e.
-        // closing context (carve-js treats this the same way).
+        // closing context: a link, a code span or an emphasis run ends on a
+        // construct, not on a character a quote can flank against.
         return $previous === null ? '' : 'x';
     }
 
@@ -3552,7 +3645,6 @@ class InlineParser
         // nested-quote open context.
         if (
             $prevConverted === "\xC2\xA0"
-            || $prevConverted === "\u{E000}"
             || $prevConverted === "\u{201C}"
             || $prevConverted === "\u{2018}"
         ) {
@@ -3921,17 +4013,6 @@ class InlineParser
     }
 
     /**
-     * Whether a `{...}` payload is a valid attribute block.
-     *
-     * Valid means it yields at least one attribute under the actual attribute
-     * grammar (AttributeParser), OR it is empty/whitespace/comment-only -- a
-     * valid empty block that carve-php materializes as a bare <span> so a
-     * default-attribute extension can target it. A block carrying unrecognized
-     * content (`{???}`, `{=y=}`, `{"{y}"}`) is not an attribute block at all,
-     * so the whole bracketed run stays literal text (PART 9 §14).
-     */
-
-    /**
      * Whether a `{...}` payload is a valid INLINE attribute block.
      *
      * The same oracle as `isValidAttrPayload()` plus PART 4's space-only
@@ -3954,8 +4035,7 @@ class InlineParser
         // and one bad name invalidates the WHOLE block even
         // mixed with valid ones, matching carve-js and carve-rs. A colon is
         // still legal inside an unquoted VALUE (`{k=a:b}`, `unquoted_value`).
-        // Booleans and an invalid unquoted VALUE (which is tolerated and
-        // skipped) stay accepted.
+        // Unquoted values use the same exclusions as the attribute reader.
         $rest = $attrStr;
         // Quoted key=values first, so `%`, dots and braces inside quotes are
         // protected from the shorthand patterns.
@@ -3986,7 +4066,7 @@ class InlineParser
         $item = '(?:"(?:[^"\\\\]|\\\\.)*"|\'(?:[^\'\\\\]|\\\\.)*\')';
         $item = '(?:[a-zA-Z_][a-zA-Z0-9_-]*=' . $item . ')'
             . '|(?::(?:[a-zA-Z0-9]{1,8}(?:-[a-zA-Z0-9]{1,8})*)?)'
-            . '|(?:[a-zA-Z_][a-zA-Z0-9_-]*=[^ \t\r\n}]+)'
+            . '|(?:[a-zA-Z_][a-zA-Z0-9_-]*=[^ \t\r\n"\'}|\\\\]+)'
             . '|(?:\.[a-zA-Z0-9_][a-zA-Z0-9_-]*)'
             . '|(?:#[a-zA-Z0-9_][a-zA-Z0-9_-]*)'
             . '|(?:[a-zA-Z][a-zA-Z0-9_-]*)';
@@ -4004,18 +4084,23 @@ class InlineParser
     protected function findAttributeEnd(string $text, int $pos): ?int
     {
         $length = strlen($text);
+        if ($this->attributeValueText !== $text) {
+            $this->attributeValueText = $text;
+            $this->attributeValueEnds = [];
+        }
+        $valueBraces = [];
 
         // A block needs a closing `}`. Without this guard, every `{` runs the
         // char-by-char scan below to end-of-text, so an unclosed run like
         // `[x]{` repeated is O(n^2). strrpos (memoized) short-circuits when no
         // `}` lies at or after the block start.
         if (!$this->closerExistsFrom($text, '}', $pos + 1)) {
-            return null;
+            return $this->rememberAttributeValueEnd($valueBraces, null);
         }
 
         $i = $pos + 1;
         $inQuote = null;
-        $depth = 1;
+        $inUnquotedValue = false;
 
         while ($i < $length) {
             $char = $text[$i];
@@ -4024,7 +4109,11 @@ class InlineParser
             // closing `}` means this is not an inline attr block, so the `{`
             // stays literal (`[x]{.a\n.b}` is text). Matches carve-js / carve-rs.
             if ($char === "\n") {
-                return null;
+                return $this->rememberAttributeValueEnd($valueBraces, null);
+            }
+
+            if ($inQuote === null && ($char === '|' || $char === '\\')) {
+                return $this->rememberAttributeValueEnd($valueBraces, null);
             }
 
             // Handle escape sequences
@@ -4038,6 +4127,7 @@ class InlineParser
             if ($inQuote !== null) {
                 if ($char === $inQuote) {
                     $inQuote = null;
+                    $inUnquotedValue = false;
                 }
                 $i++;
 
@@ -4051,31 +4141,41 @@ class InlineParser
                 continue;
             }
 
-            if ($char === '{') {
-                $depth++;
-                // Closing an unmatched-brace depth of `d` needs `d` more `}`. If
-                // the depth outruns the `}` still ahead, the block can NEVER
-                // balance, so the scan below would only run to end-of-text and
-                // return null -- bail now (byte-identical, same null). This turns
-                // the pathological `[x]{` repeated + one far `}` (nested `{` that
-                // never balances) from O(n^2) into O(1) per opener. Only reached
-                // on a nested `{` (never for a flat, valid attribute block), and
-                // the suffix count is a memoized per-text table, so a document of
-                // many valid `[x]{.a}` blocks pays nothing here.
-                if ($depth > $this->closeBraceSuffixCount($text, $i + 1)) {
-                    return null;
+            if ($char === '{' && $inUnquotedValue) {
+                if (array_key_exists($i, $this->attributeValueEnds)) {
+                    return $this->rememberAttributeValueEnd($valueBraces, $this->attributeValueEnds[$i]);
                 }
+                $valueBraces[] = $i;
+            }
+            if ($char === '=') {
+                $inUnquotedValue = true;
+            } elseif ($char === ' ' || $char === "\t" || $char === "\r") {
+                $inUnquotedValue = false;
+            } elseif ($char === '{' && !$inUnquotedValue) {
+                return $this->rememberAttributeValueEnd($valueBraces, null);
             } elseif ($char === '}') {
-                $depth--;
-                if ($depth === 0) {
-                    return $i;
-                }
+                return $this->rememberAttributeValueEnd($valueBraces, $i);
             }
 
             $i++;
         }
 
-        return null;
+        return $this->rememberAttributeValueEnd($valueBraces, null);
+    }
+
+    /**
+     * Cache suffix scans entered at a brace inside an unquoted value.
+     *
+     * @param list<int> $positions
+     * @param int|null $end
+     */
+    private function rememberAttributeValueEnd(array $positions, ?int $end): ?int
+    {
+        foreach ($positions as $position) {
+            $this->attributeValueEnds[$position] = $end;
+        }
+
+        return $end;
     }
 
     /**
@@ -4089,45 +4189,60 @@ class InlineParser
     }
 
     /**
-     * Offset of the `~>` that splits a substitution, or null where the pair
-     * holds none at its own level (markup-carve/carve#2083).
+     * Offsets of the top-level `~>` and `~}` of the substitution opened at
+     * $pos, or null where the pair is a forced strikethrough instead.
      *
-     * Verbatim content, a delimited comment and an editorial comment are skipped, and an escaped
-     * `~` is not an arrow, so a pair whose only `~>` sits in one of those is a
-     * forced strikethrough instead.
+     * Both searches are one scan (PART 9 section 22, markup-carve/carve#2083):
+     * an escape, a closed code span, a delimited comment and an editorial
+     * comment are skipped whole, so neither delimiter is read inside them. An
+     * unclosed backtick run reaches the next `~}`.
+     *
+     * @return array{0: int, 1: int}|null
      */
-    protected function topLevelSubstitutionArrow(string $content): ?int
+    protected function substitutionBounds(string $text, int $pos): ?array
     {
-        $length = strlen($content);
-        for ($at = 0; $at < $length; $at++) {
-            $char = $content[$at];
+        if (!$this->closerExistsFrom($text, '~}', $pos + 2)) {
+            return null;
+        }
+        $length = strlen($text);
+        $arrow = null;
+        for ($at = $pos + 2; $at < $length; $at++) {
+            $char = $text[$at];
             if ($char === '\\') {
                 $at++;
 
                 continue;
             }
             if ($char === '`') {
-                $end = $this->findCodeSpanEnd($content, $at);
-                // A run nothing closes reaches the end of the content, so no
-                // arrow behind it is top level.
+                $end = $this->findCodeSpanEnd($text, $at);
                 if ($end === null) {
-                    return null;
+                    $end = strpos($text, '~}', $at);
+                    if ($end === false || $arrow === null) {
+                        return null;
+                    }
+
+                    return [$arrow, $end];
                 }
                 $at = $end - 1;
 
                 continue;
             }
-            if ($char === '{' && in_array($content[$at + 1] ?? '', ['%', '#'], true)) {
-                $end = strpos($content, $content[$at + 1] . '}', $at + 2);
-                if ($end === false) {
-                    return null;
-                }
-                $at = $end + 1;
+            $next = $text[$at + 1] ?? '';
+            if ($char === '{' && ($next === '%' || $next === '#')) {
+                $end = strpos($text, $next . '}', $at + 2);
+                // An editorial comment needs content; `{##}` is not one.
+                if ($end !== false && ($next === '%' || $end > $at + 2)) {
+                    $at = $end + 1;
 
-                continue;
+                    continue;
+                }
             }
-            if ($char === '~' && ($content[$at + 1] ?? '') === '>') {
-                return $at;
+            if ($char === '~' && $next === '}') {
+                return $arrow === null ? null : [$arrow, $at];
+            }
+            if ($char === '~' && $next === '>' && $arrow === null) {
+                $arrow = $at;
+                $at++;
             }
         }
 
@@ -4135,26 +4250,29 @@ class InlineParser
     }
 
     /**
-     * End (exclusive) of the braced inline the main loop builds at $pos, or null.
-     * Mirrors parseEditorialComment() and parseBracedInline() without building
-     * nodes; a trailing attribute block is not part of it.
-     */
-
-    /**
      * End (exclusive) of the substitution at $pos, or null where the pair holds
      * no top-level arrow and is a forced strikethrough instead.
      */
     protected function substitutionEnd(string $text, int $pos): ?int
     {
-        if (($text[$pos + 1] ?? '') !== '~' || !$this->closerExistsFrom($text, '~}', $pos + 2)) {
+        if (($text[$pos + 1] ?? '') !== '~') {
             return null;
         }
-        $close = strpos($text, '~}', $pos + 2);
-        if ($close === false) {
-            return null;
-        }
+        $bounds = $this->substitutionBounds($text, $pos);
 
-        return str_contains(substr($text, $pos + 2, $close - $pos - 2), '~>') ? $close + 2 : null;
+        return $bounds === null ? null : $bounds[1] + 2;
+    }
+
+    /**
+     * Whether the closer scans step over a backslash pair here: an escaped
+     * backtick opens no verbatim run, so it must not send the scan past this
+     * span's closer, and an escaped backslash must not make the backtick after
+     * it look escaped. An escaped MARKER is left alone - `{_x\_}` closes on
+     * it, as in the other engines.
+     */
+    protected function skipsEscapedBacktick(string $text, int $at): bool
+    {
+        return $text[$at] === '\\' && in_array($text[$at + 1] ?? '', ['`', '\\'], true);
     }
 
     protected function bracedInlineEnd(string $text, int $pos): ?int
@@ -4183,6 +4301,11 @@ class InlineParser
         $searchPos = $pos + 2;
         $length = strlen($text);
         while ($searchPos < $length - 1) {
+            if ($this->skipsEscapedBacktick($text, $searchPos)) {
+                $searchPos += 2;
+
+                continue;
+            }
             if ($text[$searchPos] === '`') {
                 $codeEnd = $this->findCodeSpanEnd($text, $searchPos);
                 if ($codeEnd !== null) {
@@ -4209,6 +4332,31 @@ class InlineParser
     }
 
     /**
+     * The index of the quote closing the title run opened at $open, or null
+     * when nothing after it closes.
+     *
+     * A backslash escapes the next character, which is the rule the title
+     * regexes below read, so `[t](/u "a\"b")` keeps its escaped quote.
+     */
+    protected function closingTitleQuote(string $text, int $open): ?int
+    {
+        $quote = $text[$open];
+        $length = strlen($text);
+        for ($i = $open + 1; $i < $length; $i++) {
+            if ($text[$i] === '\\') {
+                $i++;
+
+                continue;
+            }
+            if ($text[$i] === $quote) {
+                return $i;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * The inline destination whose `(` sits just before $urlStart: the index of
      * its `)`, and a null url when the run is not a destination. Null when no
      * `)` closes it.
@@ -4217,11 +4365,7 @@ class InlineParser
      */
     protected function scanInlineDestination(string $text, int $urlStart): ?array
     {
-        if ($text !== $this->destinationSkipText) {
-            $this->destinationSkipText = $text;
-            $this->destinationSkips = [];
-            $this->destinationScans = [];
-        }
+        $this->resetDestinationMemos($text);
         if (array_key_exists($urlStart, $this->destinationScans)) {
             return $this->destinationScans[$urlStart];
         }
@@ -4244,12 +4388,29 @@ class InlineParser
         $length = strlen($text);
         $urlEnd = $urlStart;
         $depth = 0;
+        // A quoted title is opaque to the scan. `link_title` admits any
+        // character but its own quote, so a `)` inside one does not close the
+        // tail; reading it as the closer left `[t](/u "T)")` literal text
+        // (markup-carve/carve-php#2191). The destination admits no whitespace,
+        // so a quote opening the slot is one that follows a space.
         while ($urlEnd < $length) {
             $char = $text[$urlEnd];
             if ($char === '\\' && $urlEnd + 1 < $length) {
                 $urlEnd += 2;
 
                 continue;
+            }
+            if (
+                ($char === '"' || $char === "'")
+                && $urlEnd > $urlStart
+                && $text[$urlEnd - 1] === ' '
+            ) {
+                $close = $this->closingTitleQuote($text, $urlEnd);
+                if ($close !== null) {
+                    $urlEnd = $close + 1;
+
+                    continue;
+                }
             }
             if ($char === '(') {
                 $depth++;
@@ -4273,8 +4434,8 @@ class InlineParser
         }
 
         // Optional title after the destination, separated by
-        // whitespace (a soft line break counts): "title",
-        // 'title', or (title). A double/single quote delimiter may
+        // whitespace (a soft line break counts): "title" or 'title'. A
+        // double/single quote delimiter may
         // be backslash-escaped INSIDE the title and is kept as a
         // literal quote (CommonMark-style; grammar.ebnf link_title,
         // decision D). This escape applies to inline-link titles
@@ -4298,7 +4459,6 @@ class InlineParser
         if (
             preg_match('/^([\s\S]*?) "((?:\\\\"|[^"])*)"$/', $raw, $tm)
             || preg_match('/^([\s\S]*?) \'((?:\\\\\'|[^\'])*)\'$/', $raw, $tm)
-            || preg_match('/^([\s\S]*?) \(([^()]*)\)$/', $raw, $tm)
         ) {
             $raw = $tm[1];
             // Unescape any backslash + ASCII-punctuation inside the
@@ -4319,10 +4479,15 @@ class InlineParser
         // character either. `\s` is byte-based and let one through, so
         // `[x](<U+202F>https://e.com)` linked with the invisible
         // character sitting in the href (carve#404).
+        //
+        // An angle bracket is an ordinary `destination_char`, so nothing here
+        // rejects `<foo>`: PART 3's "there is NO angle-bracket-wrapped
+        // destination form" says the brackets are not STRIPPED, and `[t](<u v>)`
+        // is refused by the whitespace test above and not by its brackets
+        // (carve-php#2641).
         if (
             $url === ''
             || preg_match('/[\p{Z}\x{0009}-\x{000D}\x{0085}]/u', $url)
-            || (str_starts_with($url, '<') && str_ends_with($url, '>'))
         ) {
             return $this->destinationScans[$urlStart] = $notADestination;
         }
@@ -4333,7 +4498,7 @@ class InlineParser
         // anything else is an ordinary URL character (grammar
         // url_char) kept verbatim, matching carve-js / carve-rs, so
         // `[t](a\b)` still links to `a\b`.
-        $url = strtr($url, ['\\(' => '(', '\\)' => ')', '\\\\' => '\\']);
+        $url = LinkDestination::unescape($url);
 
         return $this->destinationScans[$urlStart] = ['end' => $urlEnd, 'url' => $url, 'title' => $title];
     }
@@ -4346,11 +4511,7 @@ class InlineParser
      */
     protected function linkDestinationSkip(string $text, int $pos): ?array
     {
-        if ($text !== $this->destinationSkipText) {
-            $this->destinationSkipText = $text;
-            $this->destinationSkips = [];
-            $this->destinationScans = [];
-        }
+        $this->resetDestinationMemos($text);
         if (array_key_exists($pos, $this->destinationSkips)) {
             return $this->destinationSkips[$pos];
         }
@@ -4367,6 +4528,46 @@ class InlineParser
         }
 
         return $this->destinationSkips[$pos] = $skip;
+    }
+
+    /**
+     * Drop the per-text scan memos when the scanned string changes.
+     */
+    protected function resetDestinationMemos(string $text): void
+    {
+        if ($text === $this->destinationSkipText) {
+            return;
+        }
+
+        $this->destinationSkipText = $text;
+        $this->destinationSkips = [];
+        $this->destinationScans = [];
+        $this->bracketRunEnds = [];
+    }
+
+    /**
+     * Where a bare closer scan resumes past the balanced bracket run opening at
+     * $pos: the index after its `]`, or null when the run does not close.
+     *
+     * PART 8 ranks a LINK at 5 and an emphasis MARKER at 7, so the bracket run is
+     * resolved before the marker is scanned and a delimiter inside it is label
+     * text by then. It holds whatever the run turns out to be: an inline link, a
+     * reference that resolves or does not, a note reference, an attributed span,
+     * or a run that stays literal. All of those are the same bracket run at the
+     * moment the marker asks, and the oracle reads every one of them the same way
+     * (markup-carve/carve#2577). An UNBALANCED `[` opens no run and is ordinary
+     * text, so a delimiter behind it still closes.
+     */
+    protected function bracketRunSkip(string $text, int $pos): ?int
+    {
+        $this->resetDestinationMemos($text);
+        if (array_key_exists($pos, $this->bracketRunEnds)) {
+            return $this->bracketRunEnds[$pos];
+        }
+
+        $labelEnd = $this->findBalancedBracketEnd($text, $pos);
+
+        return $this->bracketRunEnds[$pos] = $labelEnd === null ? null : $labelEnd + 1;
     }
 
     /**
@@ -4449,27 +4650,6 @@ class InlineParser
         $last = $this->closerLastPos[$needle];
 
         return $last !== false && $last >= $from;
-    }
-
-    /**
-     * Number of `}` at index >= $from in $text. Backed by a per-text suffix
-     * table (see $braceCloseSuffix), built once and reused across every
-     * attribute scan over that text so the depth check stays O(1) per nested
-     * brace instead of re-counting the tail.
-     */
-    protected function closeBraceSuffixCount(string $text, int $from): int
-    {
-        if ($text !== $this->braceCloseSuffixText) {
-            $this->braceCloseSuffixText = $text;
-            $length = strlen($text);
-            $suffix = array_fill(0, $length + 1, 0);
-            for ($p = $length - 1; $p >= 0; $p--) {
-                $suffix[$p] = $suffix[$p + 1] + ($text[$p] === '}' ? 1 : 0);
-            }
-            $this->braceCloseSuffix = $suffix;
-        }
-
-        return $this->braceCloseSuffix[$from] ?? 0;
     }
 
     /**
@@ -4577,7 +4757,7 @@ class InlineParser
             return null;
         }
 
-        $label = $matches[1];
+        $label = str_replace("\0", "\u{00A0}", $matches[1]);
 
         // Warn if footnote is not defined
         if (!$this->blockParser->hasFootnote($label)) {

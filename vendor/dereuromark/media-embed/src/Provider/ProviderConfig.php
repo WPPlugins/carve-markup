@@ -38,25 +38,82 @@ final class ProviderConfig {
 	 * @param string|null $oEmbed oEmbed endpoint URL.
 	 */
 	public function __construct(
-		public readonly string $name,
-		public readonly string $website,
-		public readonly array|string $urlMatch,
-		public readonly string|int $embedWidth,
-		public readonly string|int $embedHeight,
-		public readonly ?string $slug = null,
-		public readonly ?string $iframePlayer = null,
-		public readonly ?string $imageSrc = null,
-		public readonly ?string $id = null,
-		public readonly ?string $fetchMatch = null,
-		public readonly bool $supportsTimestamp = false,
-		public readonly ?string $timestampParam = null,
-		public readonly array $iframeParams = [],
-		public readonly array $extra = [],
-		public readonly Status $status = Status::Active,
-		public readonly Category $category = Category::Video,
-		public readonly ?string $exampleUrl = null,
-		public readonly ?string $notes = null,
-		public readonly ?string $oEmbed = null,
+		/**
+         * @readonly
+         */
+        public string $name,
+		/**
+         * @readonly
+         */
+        public string $website,
+		/**
+         * @readonly
+         */
+        public array|string $urlMatch,
+		/**
+         * @readonly
+         */
+        public string|int $embedWidth,
+		/**
+         * @readonly
+         */
+        public string|int $embedHeight,
+		/**
+         * @readonly
+         */
+        public ?string $slug = null,
+		/**
+         * @readonly
+         */
+        public ?string $iframePlayer = null,
+		/**
+         * @readonly
+         */
+        public ?string $imageSrc = null,
+		/**
+         * @readonly
+         */
+        public ?string $id = null,
+		/**
+         * @readonly
+         */
+        public ?string $fetchMatch = null,
+		/**
+         * @readonly
+         */
+        public bool $supportsTimestamp = false,
+		/**
+         * @readonly
+         */
+        public ?string $timestampParam = null,
+		/**
+         * @readonly
+         */
+        public array $iframeParams = [],
+		/**
+         * @readonly
+         */
+        public array $extra = [],
+		/**
+         * @readonly
+         */
+        public Status $status = Status::Active,
+		/**
+         * @readonly
+         */
+        public Category $category = Category::Video,
+		/**
+         * @readonly
+         */
+        public ?string $exampleUrl = null,
+		/**
+         * @readonly
+         */
+        public ?string $notes = null,
+		/**
+         * @readonly
+         */
+        public ?string $oEmbed = null,
 	) {
 	}
 

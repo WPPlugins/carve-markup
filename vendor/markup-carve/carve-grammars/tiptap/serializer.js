@@ -235,6 +235,36 @@ export function serializeToCarveWithReport(doc) {
 
 const WORD_CHARACTER = /^[\p{L}\p{N}]$/u;
 
+/**
+ * Whether a node is a single-line `%% text` comment.
+ *
+ * The serializer writes such a comment on one line. The same test decides when
+ * two adjacent siblings may sit on consecutive lines without the blank line
+ * used between ordinary blocks: `attrs.block` marks the fenced `%%%` form, and
+ * a body holding a newline is written fenced too, so both are excluded.
+ */
+function isLineComment(node) {
+    if (node?.type !== 'carveComment' || node.attrs?.block) return false;
+    return !(node.content || []).map((child) => child.text || '').join('').includes('\n');
+}
+
+/**
+ * Whether two adjacent sibling blocks must be written without a blank line
+ * between them.
+ */
+function isTightPair(prev, next) {
+    if (!prev || !next) return false;
+    // Consecutive same-type lists: a blank line would split one list into two.
+    if (prev.type === next.type && ['bulletList', 'orderedList', 'taskList'].includes(prev.type)) {
+        return true;
+    }
+    // Consecutive line comments: the author wrote contiguous `%%` lines, and
+    // the parser does not record the blank line that would separate them, so
+    // inserting one is a change the editor made rather than one the author
+    // wrote.
+    return isLineComment(prev) && isLineComment(next);
+}
+
 export function serializeToCarve(doc, options = {}) {
     const report = options.report && typeof options.report === 'object' ? options.report : null;
     const preservedSource = doc?.attrs?.carveSource;
@@ -286,11 +316,7 @@ export function serializeToCarve(doc, options = {}) {
                 (node.content || []).forEach((child, i) => {
                     serializeNode(child, indent, fenceDepth);
                     if (i < (node.content || []).length - 1) {
-                        const curr = child.type;
-                        const next = node.content[i + 1]?.type;
-                        // Only skip blank line between consecutive same-type lists
-                        const bothSameList = curr === next && ['bulletList', 'orderedList', 'taskList'].includes(curr);
-                        if (!bothSameList) {
+                        if (!isTightPair(child, node.content[i + 1])) {
                             output += '\n';
                         }
                     }
@@ -415,8 +441,9 @@ export function serializeToCarve(doc, options = {}) {
                     childText.split('\n').forEach(line => {
                         output += '> ' + line + '\n';
                     });
-                    // Add blank line between blocks (> followed by empty line)
-                    if (i < (node.content || []).length - 1) {
+                    // Add blank line between blocks (> followed by empty line),
+                    // except between contiguous line comments.
+                    if (i < (node.content || []).length - 1 && !isTightPair(child, node.content[i + 1])) {
                         output += '>\n';
                     }
                 });
@@ -425,9 +452,8 @@ export function serializeToCarve(doc, options = {}) {
             case 'codeBlock': {
                 const lang = node.attrs?.language || '';
                 // Carve info string sits directly after the fence: ```php
-                // Strip one trailing newline from the code text (carve-php renders
-                // <code>…\n</code>) so we don't emit a blank line before the fence.
-                const code = (node.content || []).map(c => c.text || '').join('').replace(/\n$/, '');
+                // Keep authored payload line endings, including empty and blank bodies.
+                const code = (node.content || []).map(c => c.text || '').join('');
                 const longest = (code.match(/`+/g) || []).reduce((max, run) => Math.max(max, run.length), 0);
                 const fence = '`'.repeat(Math.max(3, longest + 1));
                 const header = node.attrs?.carveHeader != null ? ` "${String(node.attrs.carveHeader).replace(/"/g, '\\"')}"` : '';
@@ -447,7 +473,7 @@ export function serializeToCarve(doc, options = {}) {
                 }
                 const blockAttrs = serializeAttributes(runAttrs, ['language', 'carveLanguageRaw', 'carveHeader', 'carveLabel']);
                 if (blockAttrs) output += blockAttrs + '\n';
-                output += fence + lang + header + label + '\n' + code + '\n' + fence + '\n';
+                output += fence + lang + header + label + '\n' + code + (code && !code.endsWith('\n') ? '\n' : '') + fence + '\n';
                 break;
             }
 
@@ -473,6 +499,40 @@ export function serializeToCarve(doc, options = {}) {
             case 'table':
                 serializeTable(node);
                 break;
+
+            // A directive is SPELLED like a typed container, so it is written by
+            // the carveDiv branch with its `kind` as the opener's word. The type
+            // lives in the node, which is the point: only the writer needs to
+            // know the two share a spelling.
+            case 'carveDirective': {
+                const { kind, ...directiveAttrs } = node.attrs || {};
+                const authoredClasses = String(directiveAttrs.class || '').split(/\s+/).filter(Boolean);
+                serializeNode({
+                    ...node,
+                    type: 'carveDiv',
+                    attrs: {
+                        ...directiveAttrs,
+                        class: [kind || '', ...authoredClasses].filter(Boolean).join(' '),
+                        carveTyped: true,
+                    },
+                }, indent, fenceDepth);
+                break;
+            }
+
+            // CARVE-P12-055: a reader that does not implement the extension
+            // renders the FALLBACK and reports the substitution. Carve 0.1 source
+            // spells no block extension, so the fallback is always what is
+            // written, and the name, version and payload have nowhere to go.
+            case 'carveBlockExtension': {
+                recordLoss(report, 'degraded', 'block_extension',
+                    'Carve source has no block-extension spelling, so the required fallback block is written'
+                    + ' in its place and the name, version and payload are not carried (CARVE-P12-055)');
+                (node.content || []).forEach((child, i) => {
+                    serializeNode(child, indent, fenceDepth);
+                    if (i < (node.content || []).length - 1) output += '\n';
+                });
+                break;
+            }
 
             case 'carveDiv':
                 const divClass = node.attrs?.class || '';
@@ -524,11 +584,7 @@ export function serializeToCarve(doc, options = {}) {
                 (node.content || []).forEach((child, i) => {
                     serializeNode(child, indent, fenceDepth + 1);
                     if (i < (node.content || []).length - 1) {
-                        const curr = child.type;
-                        const next = node.content[i + 1]?.type;
-                        // Only skip blank line between consecutive same-type lists
-                        const bothSameList = curr === next && ['bulletList', 'orderedList', 'taskList'].includes(curr);
-                        if (!bothSameList) {
+                        if (!isTightPair(child, node.content[i + 1])) {
                             output += '\n';
                         }
                     }
@@ -569,10 +625,7 @@ export function serializeToCarve(doc, options = {}) {
                 (node.content || []).forEach((child, i) => {
                     serializeNode(child, indent, fenceDepth + 1);
                     if (i < (node.content || []).length - 1) {
-                        const curr = child.type;
-                        const next = node.content[i + 1]?.type;
-                        const bothSameList = curr === next && ['bulletList', 'orderedList', 'taskList'].includes(curr);
-                        if (!bothSameList) output += '\n';
+                        if (!isTightPair(child, node.content[i + 1])) output += '\n';
                     }
                 });
                 output += tabFence + '\n';
@@ -629,7 +682,9 @@ export function serializeToCarve(doc, options = {}) {
                     serializeNode(child, indent, fenceDepth + 1);
                     // Panels are captioned blocks; without the blank line the
                     // next panel's first line continues the previous caption.
-                    if (i < panels.length - 1) output += '\n';
+                    // Contiguous line comments are self-delimiting, so they
+                    // stay on consecutive lines instead.
+                    if (i < panels.length - 1 && !isTightPair(child, panels[i + 1])) output += '\n';
                 });
                 output += groupFence + '\n';
                 if (groupCaption) serializeNode(groupCaption, indent, fenceDepth);
@@ -644,7 +699,7 @@ export function serializeToCarve(doc, options = {}) {
                 const children = node.content || [];
                 children.forEach((child, i) => {
                     serializeNode(child, indent, fenceDepth);
-                    if (i < children.length - 1) output += '\n';
+                    if (i < children.length - 1 && !isTightPair(child, children[i + 1])) output += '\n';
                 });
                 break;
             }
@@ -692,10 +747,10 @@ export function serializeToCarve(doc, options = {}) {
                 break;
 
             case 'carveRawBlock': {
-                const raw = (node.content || []).map(child => child.text || '').join('').replace(/\n$/, '');
+                const raw = (node.content || []).map(child => child.text || '').join('');
                 const longest = (raw.match(/`+/g) || []).reduce((max, run) => Math.max(max, run.length), 0);
                 const fence = '`'.repeat(Math.max(3, longest + 1));
-                output += `${fence}=${node.attrs?.format || ''}\n${raw}\n${fence}\n`;
+                output += `${fence}=${node.attrs?.format || ''}\n${raw}${raw && !/^\n+$/.test(raw) ? '\n' : ''}${fence}\n`;
                 break;
             }
 
@@ -765,7 +820,13 @@ export function serializeToCarve(doc, options = {}) {
                     output += '[^' + fnLabel + ']:\n';
                 }
                 for (let i = startIndex; i < content.length; i++) {
-                    output += '\n';
+                    // A blank line keeps each body block distinct, except
+                    // between contiguous line comments: the parser does not
+                    // record a blank line between them, so writing one changes
+                    // the author's source.
+                    if (!(i > 0 && isTightPair(content[i - 1], content[i]))) {
+                        output += '\n';
+                    }
                     const blockText = serializeNodeToString(content[i]);
                     blockText.split('\n').forEach((line) => {
                         output += (line ? bodyIndent + line : '') + '\n';
@@ -838,8 +899,9 @@ export function serializeToCarve(doc, options = {}) {
 
                         return;
                     }
-                    // A blank line, or the block would join the one above it.
-                    output += '\n';
+                    // A blank line, or the block would join the one above it -
+                    // except between contiguous line comments.
+                    if (!isTightPair(blocks[i - 1], block)) output += '\n';
                     lines.forEach(line => {
                         output += (line ? DEFINITION_CONTENT_INDENT + line : '') + '\n';
                     });
@@ -971,11 +1033,12 @@ export function serializeToCarve(doc, options = {}) {
                 });
             }
             // Separate blocks with a blank line (loose item), EXCEPT keep a
-            // nested list tight directly under its lead - Carve nests a
+            // nested list tight directly under its lead (Carve nests a
             // content-column sublist marker without a blank line, and adding
-            // one would render the list loose.
+            // one would render the list loose) and keep contiguous line
+            // comments on consecutive lines.
             const next = content[i + 1];
-            if (next && !isList(next.type)) {
+            if (next && !isList(next.type) && !isTightPair(child, next)) {
                 output += '\n';
             }
         });
@@ -1222,6 +1285,28 @@ export function serializeToCarve(doc, options = {}) {
                     + serializeAttributes(node.attrs, ['old', 'new']);
                 return;
             }
+            // CARVE-P12-054: each pair becomes its base, `(`, its annotation and
+            // `)`, in pair order, and the flattened sequence is escaped like any
+            // other inline run. An empty annotation stays visible as `()`. An
+            // attribute run wraps the WHOLE fallback in one ordinary span.
+            if (node.type === 'carveRuby') {
+                const flattened = [];
+                for (const pair of node.attrs?.pairs || []) {
+                    flattened.push(
+                        ...(pair?.base || []),
+                        { type: 'text', text: '(' },
+                        ...(pair?.annotation || []),
+                        { type: 'text', text: ')' },
+                    );
+                }
+                const flat = serializeInline(flattened, false);
+                const rubyRun = serializeAttributes(node.attrs, ['pairs']);
+                result += rubyRun ? '[' + flat + ']' + rubyRun : flat;
+                recordLoss(report, 'degraded', 'ruby',
+                    'Carve source has no ruby spelling, so each pair is written as its base followed by its'
+                    + ' annotation in parentheses (CARVE-P12-054)');
+                return;
+            }
             if (node.type === 'carveInlineExtension') {
                 result += `:${node.attrs?.name || ''}[${serializeInline(node.content, false)}]`
                     + serializeAttributes(node.attrs, ['name']);
@@ -1257,6 +1342,15 @@ export function serializeToCarve(doc, options = {}) {
                     result += `{%${comment ? ` ${comment} ` : ''}%}`;
                     return;
                 }
+                if (node.attrs?.block) {
+                    // A folded fence (CARVE-P2-028) has no spelling this writer
+                    // reaches: the closer needs its own line at the run's
+                    // column, which an inline pass does not know. So `%%` is
+                    // written and SAID, not written in silence (#571).
+                    recordLoss(report, 'degraded', 'comment',
+                        'a fenced comment folded into an inline run is written as a `%%` line, which runs to'
+                        + ' the end of that run and swallows what followed the comment');
+                }
                 // Inline comments require a separating space. Without it,
                 // mounting `text %% note` and serializing produced
                 // `text%% note`, which reparses as visible paragraph text.
@@ -1269,6 +1363,14 @@ export function serializeToCarve(doc, options = {}) {
                 return;
             }
             if (node.type === 'carveEmptyMark') {
+                // A small-caps wrapper has no source spelling AND, here, no
+                // children to fall back to, so nothing at all can be written.
+                // That is a drop, not a degradation, and it has to be said.
+                if (node.attrs?.markType === 'carveSmallCaps') {
+                    recordLoss(report, 'dropped', 'small_caps',
+                        'a small-caps wrapper with no children has neither a source spelling nor content to'
+                        + ' write in its place (CARVE-P12-050)');
+                }
                 if (!isEmptyCode(node) || (openRunEnds && idx === content.length - 1)) {
                     result += emptyMarkSource(node.attrs);
                 }
@@ -1297,6 +1399,25 @@ export function serializeToCarve(doc, options = {}) {
                 const hasUnderline = marks.some(m => m.type === 'underline');
                 const link = marks.find(m => m.type === 'link');
                 const carveSpan = marks.find(m => m.type === 'carveSpan');
+                // ONLY THE OUTERMOST span run is written. Two attributed spans
+                // over the same text - a `[[x]{#in}]{#out}`, or the span
+                // CARVE-P12-050 puts around small-caps children inside one the
+                // author wrote - reach here as two marks, and one run is the most
+                // the spelling above can carry. It has always dropped the inner
+                // one; nothing said so.
+                if (marks.filter(m => m.type === 'carveSpan').length > 1) {
+                    recordLoss(report, 'dropped', 'span',
+                        'two attributed spans cover the same text and only the outermost run is written');
+                }
+                // CARVE-P12-050: a canonical writer writes the children WITHOUT
+                // the wrapper, keeps any attribute run on the ordinary span the
+                // converter put around them, and reports the loss. So the mark
+                // needs no token here - only the report.
+                if (marks.some(m => m.type === 'carveSmallCaps')) {
+                    recordLoss(report, 'degraded', 'small_caps',
+                        'Carve source has no small-caps spelling, so the children are written without the'
+                        + ' wrapper and their letter case is unchanged (CARVE-P12-050)');
+                }
                 const abbr = marks.find(m => m.type === 'carveAbbreviation');
 
                 // Apply marks from innermost to outermost.

@@ -24,6 +24,7 @@
         "php": "^8.2"
     },
     "suggest": {
+        "ext-dom": "Required for HTML import and HTML heading-ID conversion.",
         "ext-intl": "Recommended for heading-ID transliteration: enables ICU romanization of non-Latin scripts (e.g. CJK, Arabic). Without it, a baked map covers Latin/Cyrillic/punctuation identically and other scripts fall back to the generated `section` id."
     },
     "require-dev": {
@@ -46,15 +47,17 @@
     "scripts": {
         "check": [
             "@cs-check",
+            "@stan",
             "@test"
         ],
         "cs-check": "phpcs --colors --parallel=16",
         "cs-fix": "phpcbf --colors --parallel=16",
         "fuzz": "php-fuzzer fuzz fuzz/target.php fuzz/corpus/",
         "fuzz-strict": "php-fuzzer fuzz fuzz/target-strict.php fuzz/corpus/",
+        "schema-map-check": "@php scripts/check-schema-map.php",
         "stan": "phpstan analyze",
         "test": "@php -d pcov.enabled=0 vendor/bin/phpunit",
-        "test-parallel": "@php -d pcov.enabled=0 vendor/bin/paratest",
+        "test-parallel": "@php -d pcov.enabled=0 vendor/bin/paratest --passthru-php=\"-d pcov.enabled=0\"",
         "test-all": [
             "@test",
             "@test-scaling"

@@ -29,21 +29,66 @@ final class OEmbedResponse {
 	 * @param string|null $url Source URL of the image (for photo type).
 	 */
 	public function __construct(
-		public readonly string $type,
-		public readonly string $version,
-		public readonly ?string $title = null,
-		public readonly ?string $authorName = null,
-		public readonly ?string $authorUrl = null,
-		public readonly ?string $providerName = null,
-		public readonly ?string $providerUrl = null,
-		public readonly ?int $cacheAge = null,
-		public readonly ?string $thumbnailUrl = null,
-		public readonly ?int $thumbnailWidth = null,
-		public readonly ?int $thumbnailHeight = null,
-		public readonly ?string $html = null,
-		public readonly ?int $width = null,
-		public readonly ?int $height = null,
-		public readonly ?string $url = null,
+		/**
+         * @readonly
+         */
+        public string $type,
+		/**
+         * @readonly
+         */
+        public string $version,
+		/**
+         * @readonly
+         */
+        public ?string $title = null,
+		/**
+         * @readonly
+         */
+        public ?string $authorName = null,
+		/**
+         * @readonly
+         */
+        public ?string $authorUrl = null,
+		/**
+         * @readonly
+         */
+        public ?string $providerName = null,
+		/**
+         * @readonly
+         */
+        public ?string $providerUrl = null,
+		/**
+         * @readonly
+         */
+        public ?int $cacheAge = null,
+		/**
+         * @readonly
+         */
+        public ?string $thumbnailUrl = null,
+		/**
+         * @readonly
+         */
+        public ?int $thumbnailWidth = null,
+		/**
+         * @readonly
+         */
+        public ?int $thumbnailHeight = null,
+		/**
+         * @readonly
+         */
+        public ?string $html = null,
+		/**
+         * @readonly
+         */
+        public ?int $width = null,
+		/**
+         * @readonly
+         */
+        public ?int $height = null,
+		/**
+         * @readonly
+         */
+        public ?string $url = null,
 	) {
 	}
 

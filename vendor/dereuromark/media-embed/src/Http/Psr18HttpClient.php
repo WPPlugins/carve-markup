@@ -21,8 +21,14 @@ final class Psr18HttpClient implements HttpClientInterface {
 	 * @param \Psr\Http\Message\RequestFactoryInterface $requestFactory PSR-17 request factory.
 	 */
 	public function __construct(
-		private readonly ClientInterface $client,
-		private readonly RequestFactoryInterface $requestFactory,
+		/**
+         * @readonly
+         */
+        private ClientInterface $client,
+		/**
+         * @readonly
+         */
+        private RequestFactoryInterface $requestFactory,
 	) {
 	}
 

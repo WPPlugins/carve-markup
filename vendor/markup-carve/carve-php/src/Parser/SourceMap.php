@@ -39,10 +39,10 @@ final class SourceMap
      *
      * @var string
      */
-    public const INDENT_SENTINEL = "\u{E000}";
+    public const INDENT_SENTINEL = "\0";
 
     /**
-     * @var list<array{int, int, int, int, int, int}>
+     * @var list<array{int, int, int, int, int, int, 6?: bool}>
      */
     private array $segments = [];
 
@@ -56,7 +56,7 @@ final class SourceMap
      * answer strictly last. Keeping it out of the primary list is what lets the
      * primary list stay tiling, and therefore searchable.
      *
-     * @var list<array{int, int, int, int, int, int}>
+     * @var list<array{int, int, int, int, int, int, 6?: bool}>
      */
     private array $fallbackSegments = [];
 
@@ -74,9 +74,6 @@ final class SourceMap
 
     private int $tilingEnd = PHP_INT_MIN;
 
-    /**
-     * @see self::$tiling
-     */
     /**
      * How far every lookup is displaced from the segments as recorded.
      *
@@ -115,7 +112,7 @@ final class SourceMap
 
     /**
      * Record that `$columns` source bytes at `$sourceOffset` were REWRITTEN into
-     * one indent sentinel each, so they occupy `$columns * 3` bytes of the built
+     * one indent sentinel each, so they occupy `$columns` bytes of the built
      * string at `$textOffset`.
      */
     public function addSentinelRun(int $textOffset, int $sourceOffset, int $columns, int $line, int $column): void
@@ -127,7 +124,7 @@ final class SourceMap
         }
         $this->tilingEnd = $textOffset + $length;
         $this->rewritten = true;
-        $this->segments[] = [$textOffset, $sourceOffset, $length, $line, $column, $columns];
+        $this->segments[] = [$textOffset, $sourceOffset, $length, $line, $column, $columns, true];
     }
 
     /**
@@ -213,15 +210,33 @@ final class SourceMap
             return $at;
         }
 
-        $run = substr($this->source, $lineStart, $column - 1);
-        $crossed = substr_count($run, "\n");
+        // COUNTED THROUGH THE DOCUMENT'S INDEX, not by re-reading the prefix.
+        // This runs once per resolved position, and the prefix it walks is the
+        // run from the line start to the position - which on a document that is
+        // one long line is the whole document so far, making the parse
+        // quadratic in the line's length (carve-php#2238).
+        [$crossed, $lastBreak] = $this->index !== null
+            ? $this->index->lineFeedsIn($lineStart, $offset)
+            : self::countLineFeeds($this->source, $lineStart, $offset);
         if ($crossed === 0) {
             return $at;
         }
 
-        $lastBreak = strrpos($run, "\n");
+        return [$offset, $line + $crossed, $offset - $lastBreak];
+    }
 
-        return [$offset, $line + $crossed, $column - 1 - (int)$lastBreak];
+    /**
+     * The same reading for a map given a source but no index, which
+     * {@see self::withSource()} allows.
+     *
+     * @return array{int, int}
+     */
+    private static function countLineFeeds(string $source, int $from, int $to): array
+    {
+        $run = substr($source, $from, $to - $from);
+        $crossed = substr_count($run, "\n");
+
+        return [$crossed, $crossed === 0 ? -1 : $from + (int)strrpos($run, "\n")];
     }
 
     /**
@@ -245,7 +260,7 @@ final class SourceMap
      * longer segment can cover an offset that a later one does not, and only a
      * scan finds it.
      *
-     * @param list<array{int, int, int, int, int, int}> $segments
+     * @param list<array{int, int, int, int, int, int, 6?: bool}> $segments
      * @param bool $tiling
      * @param int $textOffset
      *
@@ -513,31 +528,6 @@ final class SourceMap
     private ?PositionIndex $index = null;
 
     /**
-     * A view of this map for a SUBSTRING starting at `$delta`.
-     *
-     * The inline parser re-parses inner content (a link's text, an emphasis
-     * body) as a fresh string with its cursor back at 0. Without this the inner
-     * nodes would resolve against the OUTER text and land at the start of it -
-     * the failure the verification guard exists to catch, and which it catches
-     * only when the bytes happen to differ. Shifting is how the inner parse
-     * keeps a real position instead of relying on that.
-     */
-
-    /**
-     * A span for a source RANGE the parser measured itself, with no text check.
-     *
-     * spanFor() verifies that the bytes selected equal the node's text, which is
-     * right for a node whose text IS its source. It is wrong for a node whose
-     * text was rewritten on the way in - a smart quote is one byte of source and
-     * three of output, an escape is two bytes of source and one of output - and
-     * those would decline forever under a text comparison.
-     *
-     * Safe without the check because the range comes from the parser's own
-     * cursor, which knows what it consumed, rather than from searching for the
-     * text somewhere.
-     */
-
-    /**
      * The source bytes a range in the built string came from, when they are one
      * contiguous run. Used to check that rewritten text really was produced by
      * the source its span claims.
@@ -720,7 +710,12 @@ final class SourceMap
         // everything measured 22% more per byte on a stanza where every line has
         // both a gap and a nested construct, and this takes that back.
         [$textStart, $sourceStart, $length, , , $sourceLength] = $this->segments[$index];
-        if ($sourceLength === $length && $textStart <= $start && $textStart + $length >= $end) {
+        if (
+            !($this->segments[$index][6] ?? false)
+            && $sourceLength === $length
+            && $textStart <= $start
+            && $textStart + $length >= $end
+        ) {
             return substr($this->source, $sourceStart + ($start - $textStart), $end - $start);
         }
 
@@ -736,7 +731,7 @@ final class SourceMap
             }
             $offsetInSegment = $cursor - $textStart;
             $take = min($length - $offsetInSegment, $end - $cursor);
-            if ($sourceLength === $length) {
+            if (!($this->segments[$index][6] ?? false) && $sourceLength === $length) {
                 $out .= substr($this->source, $sourceStart + $offsetInSegment, $take);
                 $cursor += $take;
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Renderer;
 
+use MarkupCarve\Carve\CodePayload;
 use MarkupCarve\Carve\Exception\RenderDepthExceededException;
 use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
 use MarkupCarve\Carve\Node\Block\BlockQuote;
@@ -31,6 +32,7 @@ use MarkupCarve\Carve\Node\Block\ThematicBreak;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Node\Inline\Abbreviation;
 use MarkupCarve\Carve\Node\Inline\CaptionNumber;
+use MarkupCarve\Carve\Node\Inline\CitationGroup;
 use MarkupCarve\Carve\Node\Inline\Code;
 use MarkupCarve\Carve\Node\Inline\CriticComment;
 use MarkupCarve\Carve\Node\Inline\Delete;
@@ -48,8 +50,10 @@ use MarkupCarve\Carve\Node\Inline\Link;
 use MarkupCarve\Carve\Node\Inline\LiteralInline;
 use MarkupCarve\Carve\Node\Inline\Math;
 use MarkupCarve\Carve\Node\Inline\Mention;
+use MarkupCarve\Carve\Node\Inline\NonBreakingSpace;
 use MarkupCarve\Carve\Node\Inline\RawInline;
 use MarkupCarve\Carve\Node\Inline\RawText;
+use MarkupCarve\Carve\Node\Inline\Ruby;
 use MarkupCarve\Carve\Node\Inline\SmartPunctuation;
 use MarkupCarve\Carve\Node\Inline\SoftBreak;
 use MarkupCarve\Carve\Node\Inline\Span;
@@ -67,6 +71,7 @@ use MarkupCarve\Carve\Renderer\Utility\AbbreviationBudgetTrait;
 use MarkupCarve\Carve\Renderer\Utility\ConsumedAbbreviationDefinitions;
 use MarkupCarve\Carve\Renderer\Utility\DerivedLabelTrait;
 use MarkupCarve\Carve\Renderer\Utility\DocumentSentinels;
+use MarkupCarve\Carve\Renderer\Utility\TableCellBlockFlattener;
 use MarkupCarve\Carve\Util\StringUtil;
 
 /**
@@ -75,8 +80,9 @@ use MarkupCarve\Carve\Util\StringUtil;
  * Produces colored, styled text suitable for display in terminals
  * that support ANSI escape codes.
  */
-class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterface
+class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterface, ConversionDiagnosticCollector
 {
+    use ConversionDiagnosticCollectorTrait;
     use RenderLossCollectorTrait;
     use AbbreviationBudgetTrait;
     use DerivedLabelTrait;
@@ -437,25 +443,6 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     }
 
     /**
-     * Every abbreviation definition the author wrote, dimmed.
-     *
-     * PART 11 §10a: a definition NOTHING references is still emitted by this
-     * target - see the note in MarkdownRenderer. They live on the document
-     * rather than in `children` here, so this renderer places them itself.
-     *
-     * FROM THE NODES, not from the document's side list. A profile removes the
-     * AbbreviationDefinition NODE; the list is a second source of truth, so
-     * reading it emitted the line for a definition the host had denied - on this
-     * target and not on HTML, where the line never appears anyway
-     * (carve-php#858). Same shape as the numbering that lived in the render
-     * context (#843) and the profile that reached only the render path (#853).
-     *
-     * The expansion still comes from the map, and must: denying the definition
-     * denies the definition, and the inline `abbreviation` it feeds is a separate
-     * profile entry that keeps rendering.
-     */
-
-    /**
      * The first private-use code point this target's definition placeholder
      * prefers.
      *
@@ -613,12 +600,12 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // Normalize multiple blank lines
         $output = preg_replace("/\n{3,}/", "\n\n", $output) ?? $output;
 
-        $output = trim($output) . "\n";
+        $output = trim($output, StringUtil::TRIMMABLE_WHITESPACE) . "\n";
 
-        // The internal non-breaking-space placeholder (U+E000) collapses to an
+        // The internal non-breaking-space staging marker collapses to an
         // ordinary space in terminal output. Done after trimming so placeholder-
         // derived leading indentation survives; a literal U+00A0 is left intact.
-        return str_replace("\u{E000}", ' ', $output);
+        return str_replace("\0", ' ', $output);
     }
 
     protected function renderNode(Node $node): string
@@ -678,6 +665,9 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 $node instanceof Code => $this->renderCode($node),
                 $rawReference !== null => $this->stripControls($rawReference),
                 $node instanceof Mention => $this->renderMention($node),
+                // No Citations extension: the verbatim raw rather than
+                // nothing, as carve-js and carve-rs emit here (#2289).
+                $node instanceof CitationGroup => $node->getRaw(),
                 $node instanceof Link => $this->renderLink($node),
                 // A BLOCK-position image needs the separator a paragraph would
                 // have added; without it the image ran straight into whatever
@@ -689,6 +679,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 => $this->renderImage($node) . "\n\n",
                 $node instanceof Image => $this->renderImage($node),
                 $node instanceof HardBreak => "\n",
+                $node instanceof NonBreakingSpace => "\0",
                 $node instanceof SoftBreak => $this->softBreakMode === SoftBreakMode::Space ? ' ' : "\n",
                 $node instanceof Superscript => $this->renderSuperscript($node),
                 $node instanceof Subscript => $this->renderSubscript($node),
@@ -696,6 +687,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 $node instanceof Insert => $this->renderInsert($node),
                 $node instanceof Delete => $this->renderDelete($node),
                 $node instanceof Substitution => $this->renderSubstitution($node),
+                $node instanceof Ruby => $this->renderRuby($node),
                 $node instanceof CriticComment => $this->stripControls($node->getContent()),
                 $node instanceof Span => $this->renderSpan($node),
                 $node instanceof Math => $this->renderMath($node),
@@ -724,8 +716,17 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $target = $node->getTargetId();
         // Exact match first, then a case-insensitive fallback (matches HtmlRenderer).
         $id = $this->headingIdTracker->findIdCaseInsensitive($target);
-        $label = $id === null ? null : $this->headingIdTracker->getTextForId($id, $this->smartTypography);
-        if ($id === null || $label === null) {
+        if ($id === null) {
+            return '</#' . $this->stripControls($target) . '>';
+        }
+
+        // Ask the budget before doing the work it would reject (carve-php#2647).
+        if (!$this->labelExpansionStillAffordable($id)) {
+            return $this->style($this->stripControls($target), self::UNDERLINE . self::FG_BLUE);
+        }
+
+        $label = $this->headingIdTracker->getTextForId($id, $this->smartTypography);
+        if ($label === null) {
             return '</#' . $this->stripControls($target) . '>';
         }
 
@@ -740,7 +741,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $rendered = $nodes === null
             ? $this->stripControls($label)
             : $this->renderDerivedLabel($nodes);
-        if (!$this->chargeExpansion($rendered)) {
+        if (!$this->chargeLabelExpansion($id, $rendered)) {
             $rendered = $this->stripControls($target);
         }
 
@@ -755,6 +756,24 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
 
         return $output;
+    }
+
+    protected function renderRuby(Ruby $node): string
+    {
+        $this->recordRubyFlattened($node);
+        $out = '';
+        foreach ($node->getPairs() as $pair) {
+            foreach ($pair['base'] as $base) {
+                $out .= $this->renderNode($base);
+            }
+            $out .= '(';
+            foreach ($pair['annotation'] as $annotation) {
+                $out .= $this->renderNode($annotation);
+            }
+            $out .= ')';
+        }
+
+        return $out;
     }
 
     /**
@@ -834,10 +853,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $lang = $this->stripControls($lang);
         }
 
-        $lines = explode("\n", $content);
-        if (str_ends_with($content, "\n")) {
-            array_pop($lines);
-        }
+        $lines = CodePayload::lines($content);
         $output = '';
 
         // PART 11 §10e T1: a fence header (`"src/app.js"`) and a grouping label
@@ -869,10 +885,13 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $output .= $this->style($header, self::DIM) . "\n";
         }
 
-        // Code content with background
-        foreach ($lines as $line) {
+        // Code content with background. The last line keeps the payload's own
+        // ending: an unterminated one gets no break (`CARVE-P12-064`).
+        $terminated = CodePayload::terminated($node->getContent());
+        $last = count($lines) - 1;
+        foreach ($lines as $index => $line) {
             $styledLine = $this->style('  ' . $line, self::FG_BRIGHT_WHITE);
-            $output .= $styledLine . "\n";
+            $output .= $styledLine . ($index < $last || $terminated ? "\n" : '');
         }
 
         return $output . "\n";
@@ -952,7 +971,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $marker = $this->style($bullet, self::FG_CYAN);
         }
 
-        $content = trim($this->renderChildren($node));
+        $content = trim($this->renderChildren($node), StringUtil::TRIMMABLE_WHITESPACE);
 
         // Handle task list items
         if ($node->isTask()) {
@@ -979,7 +998,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderDefinitionDescription(DefinitionDescription $node): string
     {
-        $content = trim($this->renderChildren($node));
+        $content = trim($this->renderChildren($node), StringUtil::TRIMMABLE_WHITESPACE);
 
         return '  ' . $content . "\n";
     }
@@ -1037,6 +1056,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderTable(Table $node): string
     {
+        $this->recordUnspellableTableSectionAttributes($node);
         // First pass: calculate column widths
         $colWidths = [];
         $rows = [];
@@ -1044,7 +1064,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $layout = TableLayout::expand(
             $node,
             fn (TableCell $cell): array => [
-                'content' => trim($this->renderChildren($cell)),
+                'content' => trim($this->renderChildren($cell->hasBlockContent() ? TableCellBlockFlattener::flatten($cell) : $cell), StringUtil::TRIMMABLE_WHITESPACE),
                 'isHeader' => $cell->isHeader(),
             ],
         );
@@ -1173,7 +1193,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected function renderFootnote(Footnote $node): string
     {
         $label = $this->stripControls($node->getLabel());
-        $content = trim($this->renderChildren($node));
+        $content = trim($this->renderChildren($node), StringUtil::TRIMMABLE_WHITESPACE);
         // The marker as written (PART 11 §10a): the caret is the construct.
         $marker = $this->style('[^' . $label . ']', self::FG_CYAN . self::DIM);
 
@@ -1384,16 +1404,8 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
         foreach ($node->getChildren() as $child) {
             if ($child instanceof Figure) {
-                $panelCaption = null;
-                $host = '';
-                foreach ($child->getChildren() as $part) {
-                    if ($part instanceof Caption) {
-                        $panelCaption = $part;
-                    } else {
-                        $host .= $this->renderNode($part);
-                    }
-                }
-                if ($panelCaption !== null) {
+                $host = implode('', array_map(\Closure::fromCallable([$this, 'renderNode']), $child->getTargets()));
+                foreach ($child->getCaptions() as $panelCaption) {
                     $output .= rtrim($this->renderCaption($panelCaption), "\n") . "\n";
                 }
                 $output .= rtrim($host, "\n") . "\n\n";
@@ -1407,25 +1419,16 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderFigure(Figure $node): string
     {
-        $target = null;
-        foreach ($node->getChildren() as $child) {
-            if (!$child instanceof Caption) {
-                $target = $child;
-            }
-        }
+        $targets = $node->getTargets();
+        $target = $targets === [] ? null : $targets[count($targets) - 1];
         // The caption sits on its own line directly under the figure (`\n`),
         // matching carve-js / carve-rs; a blockquote target keeps the
         // blank-line separation.
         $sep = $target instanceof BlockQuote ? "\n\n" : "\n";
 
-        $output = '';
-        foreach ($node->getChildren() as $child) {
-            if ($child instanceof Caption) {
-                // Render caption after content, styled as italic.
-                $output = rtrim($output, "\n") . $sep . $this->renderCaption($child);
-            } else {
-                $output .= $this->renderNode($child);
-            }
+        $output = implode('', array_map(\Closure::fromCallable([$this, 'renderNode']), $targets));
+        foreach ($node->getCaptions() as $caption) {
+            $output = rtrim($output, "\n") . $sep . $this->renderCaption($caption);
         }
 
         return $output;
@@ -1433,7 +1436,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderCaption(Caption $node): string
     {
-        $content = trim($this->renderChildren($node));
+        $content = trim($this->renderChildren($node), StringUtil::TRIMMABLE_WHITESPACE);
 
         return $this->style($content, self::ITALIC . self::DIM) . "\n\n";
     }

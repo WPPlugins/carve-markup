@@ -15,7 +15,10 @@ final class PhpFileLoader implements ProviderLoaderInterface {
 	 * @param string $path Path to the PHP file.
 	 */
 	public function __construct(
-		private readonly string $path,
+		/**
+         * @readonly
+         */
+        private string $path,
 	) {
 	}
 

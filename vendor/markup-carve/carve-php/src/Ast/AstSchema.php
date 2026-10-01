@@ -8,6 +8,7 @@ use JsonException;
 use RuntimeException;
 use function array_is_list;
 use function array_key_exists;
+use function count;
 use function dirname;
 use function file_get_contents;
 use function implode;
@@ -18,8 +19,11 @@ use function is_float;
 use function is_int;
 use function is_string;
 use function json_decode;
+use function mb_strlen;
+use function preg_match;
 use function sort;
 use function sprintf;
+use function str_replace;
 use function str_starts_with;
 use function substr;
 use const JSON_THROW_ON_ERROR;
@@ -44,14 +48,20 @@ final class AstSchema
         'required',
         'additionalProperties',
         'items',
+        'contains',
+        'maxContains',
         'const',
         'enum',
         'anyOf',
         'oneOf',
         'allOf',
+        'not',
         'if',
         'then',
         'minimum',
+        'minItems',
+        'minLength',
+        'pattern',
         'exclusiveMinimum',
         'maximum',
     ];
@@ -68,6 +78,13 @@ final class AstSchema
      * @var array<string, mixed>|null
      */
     private static ?array $schema = null;
+
+    /**
+     * Each ref's schema, with a pure type dispatch split out of its `allOf`.
+     *
+     * @var array<string, array{0: array<mixed>, 1: array<string, array<mixed>>|null}>
+     */
+    private static array $compiled = [];
 
     /**
      * @param array<mixed> $payload
@@ -142,7 +159,18 @@ final class AstSchema
         // A ref that did not would otherwise validate NOTHING at that node,
         // which is the silent-acceptance failure this clause exists to end.
         if (isset($schema['$ref']) && is_string($schema['$ref'])) {
-            return self::check($value, self::resolve($schema['$ref'], $root), $root, $path, $exempt);
+            // `$root` is always the vendored schema here, so a ref compiles once.
+            [$target, $dispatch] = self::$compiled[$schema['$ref']] ??= self::compile(self::resolve($schema['$ref'], $root));
+            $failure = self::check($value, $target, $root, $path, $exempt);
+            if (
+                $failure !== null || $dispatch === null || !is_array($value) || !is_string($value['type'] ?? null)
+                || in_array($value['type'], $exempt, true)
+            ) {
+                return $failure;
+            }
+            $then = $dispatch[$value['type']] ?? null;
+
+            return $then === null ? null : self::check($value, $then, $root, $path, $exempt);
         }
 
         foreach (
@@ -151,6 +179,9 @@ final class AstSchema
                 'const' => 'checkConst',
                 'enum' => 'checkEnum',
                 'minimum' => 'checkMinimum',
+                'minItems' => 'checkMinItems',
+                'minLength' => 'checkMinLength',
+                'pattern' => 'checkPattern',
                 'exclusiveMinimum' => 'checkExclusiveMinimum',
                 'maximum' => 'checkMaximum',
                 'required' => 'checkRequired',
@@ -228,6 +259,20 @@ final class AstSchema
             }
         }
 
+        // THE EXEMPTION IS ASKED HERE, NOT INSIDE THE INVERSION: `check()`
+        // answers null for an exempt type, and null read through a negation is
+        // a MATCH, so asking the subschema would refuse what the exemption
+        // excuses. `check()`'s own short-circuit reaches the same value first,
+        // so nothing observes the difference today - see carve-php#2410.
+        if (isset($schema['not']) && is_array($schema['not'])) {
+            if ($exempt !== [] && is_array($value) && is_string($value['type'] ?? null) && in_array($value['type'], $exempt, true)) {
+                return null;
+            }
+            if (self::check($value, $schema['not'], $root, $path, $exempt) === null) {
+                return self::refusal($value, $schema['not'], $root, $path);
+            }
+        }
+
         if (isset($schema['if']) && is_array($schema['if']) && isset($schema['then']) && is_array($schema['then'])) {
             if (self::check($value, $schema['if'], $root, $path, $exempt) === null) {
                 return self::check($value, $schema['then'], $root, $path, $exempt);
@@ -235,6 +280,123 @@ final class AstSchema
         }
 
         return null;
+    }
+
+    /**
+     * Split an `allOf` made only of type-dispatch branches into a lookup.
+     *
+     * Every block and inline node passes through one branch per admitted type,
+     * and evaluating each `if` generically dominated the whole decode. Only an
+     * object schema that requires `type` qualifies: there a value that reaches
+     * the dispatch is an object with a `type`, and exactly the branch naming it
+     * applies.
+     *
+     * @param array<mixed> $schema
+     *
+     * @return array{0: array<mixed>, 1: array<string, array<mixed>>|null}
+     */
+    private static function compile(array $schema): array
+    {
+        if (
+            !isset($schema['allOf']) || !is_array($schema['allOf']) || ($schema['type'] ?? null) !== 'object'
+            || !in_array('type', (array)($schema['required'] ?? []), true)
+        ) {
+            return [$schema, null];
+        }
+        $dispatch = [];
+        foreach ($schema['allOf'] as $branch) {
+            $constant = is_array($branch) ? self::dispatchConstant($branch) : null;
+            if ($constant === null || isset($dispatch[$constant])) {
+                return [$schema, null];
+            }
+            /** @var array<mixed> $then */
+            $then = $branch['then'];
+            $dispatch[$constant] = $then;
+        }
+        unset($schema['allOf']);
+
+        return [$schema, $dispatch];
+    }
+
+    /**
+     * The constant of an `allOf` branch shaped as the node dispatch writes it -
+     * `if: {properties: {type: {const: C}}}`, optionally with
+     * `required: ["type"]`, beside a `then` - or null for any other branch.
+     *
+     * @param array<mixed> $branch
+     */
+    private static function dispatchConstant(array $branch): ?string
+    {
+        if (count($branch) !== 2 || !isset($branch['if'], $branch['then']) || !is_array($branch['then'])) {
+            return null;
+        }
+        $if = $branch['if'];
+        if (!is_array($if)) {
+            return null;
+        }
+        // With or without its own `required`, which differs only on an object
+        // lacking `type` - one the parent's `required` has already refused.
+        if (count($if) !== 1 && (count($if) !== 2 || ($if['required'] ?? null) !== ['type'])) {
+            return null;
+        }
+        $properties = $if['properties'] ?? null;
+        if (!is_array($properties) || count($properties) !== 1 || !is_array($properties['type'] ?? null)) {
+            return null;
+        }
+        $type = $properties['type'];
+        if (count($type) !== 1 || !is_string($type['const'] ?? null)) {
+            return null;
+        }
+
+        return $type['const'];
+    }
+
+    /**
+     * A `not` REFUSAL, SPOKEN IN THE SUBSCHEMA'S OWN VOCABULARY.
+     *
+     * An inversion has no "expected" to name, so the message is derived from
+     * the keyword that matched rather than written as one generic sentence. A
+     * subschema composing several is named by the FIRST that `check()` would
+     * evaluate, which is the order below - deterministic without a second
+     * precedence rule to keep in step with `check()`.
+     *
+     * @param mixed $value
+     * @param array<mixed> $subschema
+     * @param array<string, mixed> $root
+     * @param string $path
+     *
+     * @return string
+     */
+    private static function refusal(mixed $value, array $subschema, array $root, string $path): string
+    {
+        if (isset($subschema['$ref']) && is_string($subschema['$ref'])) {
+            $subschema = self::resolve($subschema['$ref'], $root);
+        }
+
+        if (isset($subschema['type']) && is_string($subschema['type'])) {
+            return sprintf('%s matches the %s shape the schema forbids here', $path, $subschema['type']);
+        }
+        if (array_key_exists('const', $subschema)) {
+            return sprintf('%s is %s, the value the schema forbids here', $path, self::describe($subschema['const']));
+        }
+        if (isset($subschema['enum']) && is_array($subschema['enum'])) {
+            $forbidden = [];
+            foreach ($subschema['enum'] as $member) {
+                $forbidden[] = is_string($member) ? $member : self::describe($member);
+            }
+
+            return sprintf(
+                '%s is %s, which the schema forbids here (%s)',
+                $path,
+                self::describe($value),
+                implode(', ', $forbidden),
+            );
+        }
+        if (isset($subschema['required']) && is_array($subschema['required']) && is_string($subschema['required'][0] ?? null)) {
+            return sprintf('%s carries `%s`, which the schema forbids here', $path, $subschema['required'][0]);
+        }
+
+        return sprintf('%s matches a shape the schema forbids here', $path);
     }
 
     /**
@@ -352,6 +514,33 @@ final class AstSchema
                 if ($failure !== null) {
                     return $failure;
                 }
+            }
+        }
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
+        if (isset($schema['contains']) && is_array($schema['contains']) && $arrayIsListFunction($value)) {
+            $matches = 0;
+            foreach ($value as $index => $item) {
+                if (self::check($item, $schema['contains'], $root, sprintf('%s[%d]', $path, $index), $exempt) === null) {
+                    $matches++;
+                }
+            }
+            if ($matches === 0 || (isset($schema['maxContains']) && $matches > $schema['maxContains'])) {
+                return sprintf('%s must contain one matching item', $path);
             }
         }
 
@@ -498,6 +687,74 @@ final class AstSchema
         return $value >= $bound
             ? null
             : sprintf('%s is %s, below the schema minimum %s', $path, self::number($value), self::number($bound));
+    }
+
+    /**
+     * @param mixed $value
+     * @param mixed $bound
+     * @param string $path
+     *
+     * @return string|null
+     */
+    private static function checkMinItems(mixed $value, mixed $bound, string $path): ?string
+    {
+        if (!is_array($value) || !is_int($bound)) {
+            return sprintf('%s has an invalid array bound', $path);
+        }
+
+        return count($value) >= $bound
+            ? null
+            : sprintf('%s has fewer than %d items', $path, $bound);
+    }
+
+    /**
+     * JSON Schema counts CODE POINTS, not bytes, so `mb_strlen` and not
+     * `strlen`: a one-character label spelled outside ASCII would otherwise
+     * satisfy a bound it should have to meet on its own.
+     *
+     * @param mixed $value
+     * @param mixed $bound
+     * @param string $path
+     *
+     * @return string|null
+     */
+    private static function checkMinLength(mixed $value, mixed $bound, string $path): ?string
+    {
+        // Applies to strings only; any other instance type is unconstrained by
+        // this keyword, and `type` has already spoken where the schema pairs
+        // the two.
+        if (!is_string($value) || !is_int($bound)) {
+            return null;
+        }
+
+        return mb_strlen($value) >= $bound
+            ? null
+            : sprintf('%s is shorter than the schema minimum of %d character(s)', $path, $bound);
+    }
+
+    /**
+     * @param mixed $value
+     * @param mixed $pattern
+     * @param string $path
+     *
+     * @return string|null
+     */
+    private static function checkPattern(mixed $value, mixed $pattern, string $path): ?string
+    {
+        if (!is_string($value) || !is_string($pattern)) {
+            return null;
+        }
+
+        // ECMA-262 semantics: unanchored, so `preg_match` without `^`/`$` added
+        // is the right reading, and `u` because the payload is UTF-8 text.
+        //
+        // A pattern PCRE cannot compile makes `preg_match` return false, which
+        // reads here as a violation - fail closed, and
+        // `testEveryPatternInTheSchemaCompiles` is what makes such a pattern
+        // visible instead of leaving every payload refused.
+        return preg_match('/' . str_replace('/', '\/', $pattern) . '/u', $value) === 1
+            ? null
+            : sprintf('%s does not match the schema pattern', $path);
     }
 
     /**

@@ -27,7 +27,9 @@ use MarkupCarve\Carve\Extension\SpoilerExtension;
 use MarkupCarve\Carve\Extension\TableOfContentsExtension;
 use MarkupCarve\Carve\Extension\TabNormalizeExtension;
 use MarkupCarve\Carve\Extension\TabsExtension;
+use MarkupCarve\Carve\Extension\TocPlacementExtension;
 use MarkupCarve\Carve\Extension\WikilinksExtension;
+use MarkupCarve\Carve\NodeType;
 use MarkupCarve\Carve\Profile;
 use MarkupCarve\Carve\Renderer\PlainTextRenderer;
 use MarkupCarve\Carve\Renderer\RenderMode;
@@ -363,7 +365,84 @@ class Converter
             return $html;
         }
 
-        return wp_kses($html, self::allowedHtml());
+        [$html, $svgUris] = self::maskImgFenceSvgUris($html);
+        $html = wp_kses($html, self::allowedHtml());
+
+        return $svgUris === [] ? $html : strtr($html, $svgUris);
+    }
+
+    /**
+     * The sanitized `data:image/svg+xml` URI an `img` fence emits, as the engine
+     * spells it: `rawurlencode` output with `!*'()` restored, so the value can
+     * only hold unreserved characters and percent escapes.
+     *
+     * @var string
+     */
+    private const SVG_DATA_URI_PATTERN = '/src="(data:image\/svg\+xml,[A-Za-z0-9%\-_.~!*\'()]*)"/';
+
+    /**
+     * An `img` tag, bounded by the fact that the engine escapes `<` and `>`
+     * inside every attribute value it writes.
+     *
+     * @var string
+     */
+    private const IMG_TAG_PATTERN = '/<img\s[^<>]*>/i';
+
+    /**
+     * Hide the `img` fence's data URI from wp_kses behind an opaque token, so it
+     * survives sanitization, then restore it afterwards.
+     *
+     * `data:` is not in wp_allowed_protocols(), so kses rewrites the URI to the
+     * relative `image/svg+xml,%3Csvg...` and every img fence renders a 404. The
+     * alternative - adding `data:` to the protocol allowlist - would admit every
+     * data URI on every surface, comments included, which is a far larger change
+     * than the defect.
+     *
+     * What makes the restored URI safe is the `<img>` boundary, not the token: a
+     * browser renders an SVG referenced by `<img src>` in a restricted mode with
+     * no script execution, no external fetches and no access to the embedding
+     * document, whatever the SVG contains. The engine's SvgSanitizer is a second,
+     * independent layer on top (see the class note in carve-php: it is a
+     * tokenizer with a presentational allowlist, and it is explicitly NOT
+     * browser-grade, which is why the engine's inline-SVG mode stays off here).
+     *
+     * So the match is anchored to `<img>` tags and to the engine's own URI
+     * spelling. An `<iframe src="data:image/svg+xml,...">` - which WOULD run
+     * script, and which author raw HTML could spell on a profile that allows raw
+     * nodes - is deliberately not matched and keeps being stripped.
+     *
+     * @param string $html
+     *
+     * @return array{0: string, 1: array<string, string>}
+     */
+    private static function maskImgFenceSvgUris(string $html): array
+    {
+        if (!str_contains($html, 'data:image/svg+xml,')) {
+            return [$html, []];
+        }
+
+        $uris = [];
+        $masked = preg_replace_callback(
+            self::IMG_TAG_PATTERN,
+            static function (array $tag) use (&$uris): string {
+                return (string)preg_replace_callback(
+                    self::SVG_DATA_URI_PATTERN,
+                    static function (array $match) use (&$uris): string {
+                        // Minted per call from 128 random bits, so nothing in the
+                        // author's own text can spell a token and have a URI
+                        // substituted into it.
+                        $token = 'wpcarve-svg-' . bin2hex(random_bytes(16));
+                        $uris[$token] = $match[1];
+
+                        return 'src="' . $token . '"';
+                    },
+                    $tag[0],
+                );
+            },
+            $html,
+        );
+
+        return $masked === null ? [$html, []] : [$masked, $uris];
     }
 
     /**
@@ -690,6 +769,18 @@ class Converter
             // page DOM, unsafe for user-submitted content. The editor seed
             // keeps the raw ```img source so it round-trips.
             $converter->addExtension(new ImgFenceExtension());
+            // `::: toc` places a contents list where the author wrote it. Not
+            // gated on toc_enabled: that setting controls the TOC the plugin
+            // INJECTS at the top or bottom of every post, while this directive
+            // is authored content. Gating it would reproduce the bug it fixes -
+            // without the extension the div is claimed by nothing and renders as
+            // an empty, CSS-styled `<div class="toc">` box.
+            //
+            // Out of the editor seed with the rest of the generated markup: the
+            // unregistered path leaves the generic div, which carveDiv
+            // serializes straight back to `::: toc`, so the directive survives
+            // the round trip intact.
+            $converter->addExtension(new TocPlacementExtension());
         }
 
         $shift = (int)($s['heading_shift'] ?? 0);
@@ -804,12 +895,24 @@ class Converter
 
     private function profile(string $name): ?Profile
     {
-        return match ($name) {
+        $profile = match ($name) {
             'full' => Profile::full(),
             'comment' => Profile::comment(),
             'minimal' => Profile::minimal(),
             'none' => null,
             default => Profile::article(),
         };
+
+        if (!empty($this->settings['mentions_enabled'])) {
+            return $profile;
+        }
+
+        // @mention and #tag are core engine syntax that CarveConverter::parse()
+        // auto-registers on first parse, so NOT adding MentionsExtension hands
+        // the job to the engine default rather than turning it off. The deny
+        // list is the engine's own off switch: ACTION_TO_TEXT (the default)
+        // returns the node to its literal `@name` source text. A 'none' profile
+        // carries no other denials, so Profile::full() matches it.
+        return ($profile ?? Profile::full())->denyInline([NodeType::MENTION]);
     }
 }

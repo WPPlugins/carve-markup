@@ -15,7 +15,10 @@ final class ArrayLoader implements ProviderLoaderInterface {
 	 * @param array<array<string, mixed>> $providers Array of provider configurations.
 	 */
 	public function __construct(
-		private readonly array $providers,
+		/**
+         * @readonly
+         */
+        private array $providers,
 	) {
 	}
 

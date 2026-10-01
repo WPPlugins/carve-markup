@@ -9,6 +9,9 @@ use InvalidArgumentException;
 use LengthException;
 use LogicException;
 use MarkupCarve\Carve\Ast\AstCodec;
+use MarkupCarve\Carve\Ast\EditorSession;
+use MarkupCarve\Carve\Ast\NodeIdentitySession;
+use MarkupCarve\Carve\Ast\Provenance;
 use MarkupCarve\Carve\Ast\SourceLayout;
 use MarkupCarve\Carve\Ast\TextRunCoalescer;
 use MarkupCarve\Carve\Exception\RenderLossException;
@@ -27,6 +30,7 @@ use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Parser\BlockParser;
 use MarkupCarve\Carve\Performance\BorrowedExtensionPlan;
 use MarkupCarve\Carve\Performance\BorrowedHtmlLayout;
+use MarkupCarve\Carve\Performance\HtmlOutput;
 use MarkupCarve\Carve\Renderer\AnsiRenderer;
 use MarkupCarve\Carve\Renderer\CarveRenderer;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
@@ -73,7 +77,7 @@ class CarveConverter
      *
      * @var string
      */
-    public const LIB_VERSION = '0.1.9';
+    public const LIB_VERSION = '0.1.10';
 
     protected BlockParser $parser;
 
@@ -485,6 +489,37 @@ class CarveConverter
     }
 
     /**
+     * Validate borrowed HTML, then emit UTF-8 chunks of at most 4096 bytes.
+     * Rejected input never calls the sink.
+     *
+     * @param string $source
+     * @param callable(string): void $sink
+     *
+     * @throws \LogicException
+     *
+     * @return 'complete'|'needs-ast'
+     */
+    public function tryRenderHtmlStreaming(string $source, callable $sink): string
+    {
+        $this->enforceProfileMaxLength($source);
+        $plan = $this->borrowedHtmlPlan($source);
+        if ($plan === null) {
+            return 'needs-ast';
+        }
+        $attempt = (new BorrowedHtmlLayout())->render($source, false, $plan, new HtmlOutput(discard: true));
+        if ($attempt === null) {
+            return 'needs-ast';
+        }
+        BorrowedExtensionPlan::commit($this->extensions, $attempt['headings']);
+        $emitted = (new BorrowedHtmlLayout())->render($source, false, $plan, new HtmlOutput($sink));
+        if ($emitted === null) {
+            throw new LogicException('Validated layout changed during rendering');
+        }
+
+        return 'complete';
+    }
+
+    /**
      * Convert with a bounded report of raw formats omitted by this target.
      */
     public function convertWithReport(string $source, bool $strictLosses = false, int $maxRenderLosses = 100): RenderResult
@@ -583,6 +618,48 @@ class CarveConverter
     }
 
     /**
+     * @internal
+     */
+    public function supportsIncrementalParagraphReuse(): bool
+    {
+        if (!$this->borrowedHtmlConfiguration || static::class !== self::class || $this->profile !== null) {
+            return false;
+        }
+        foreach ($this->extensions as $extension) {
+            if (!in_array(get_class($extension), [FrontmatterExtension::class, MentionsExtension::class], true)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public function createEditorSession(string $source): EditorSession
+    {
+        return new EditorSession($this, $source);
+    }
+
+    /**
+     * @return array{ast: array<string, mixed>, identity: array<string, mixed>}
+     */
+    public function parseWithNodeIdentity(string $source, NodeIdentitySession $session): array
+    {
+        $ast = (new AstCodec())->encode($this->parse($source));
+
+        return ['ast' => $ast, 'identity' => $session->emit($ast)];
+    }
+
+    /**
+     * @return array{ast: array<string, mixed>, provenance: array<string, mixed>}
+     */
+    public function parseWithProvenance(string $source, string $uri): array
+    {
+        $parsed = $this->parseWithSourceLayout($source);
+
+        return ['ast' => $parsed['ast'], 'provenance' => Provenance::fromSourceLayout($parsed['ast'], $parsed['layout'], $uri)];
+    }
+
+    /**
      * Parse a Carve file into an AST
      *
      * @throws \RuntimeException If the file cannot be read
@@ -675,6 +752,7 @@ class CarveConverter
             $this->renderer instanceof MarkdownRenderer => 'markdown',
             $this->renderer instanceof PlainTextRenderer => 'plain',
             $this->renderer instanceof AnsiRenderer => 'ansi',
+            $this->renderer instanceof CarveRenderer => 'carve',
             default => throw new LogicException('Checked rendering requires a renderer with a declared target.'),
         };
         $this->renderer->beginRenderLossCollection($target, $maxRenderLosses);
@@ -683,7 +761,7 @@ class CarveConverter
         } finally {
             $report = $this->renderer->finishRenderLossCollection();
         }
-        $result = new RenderResult($value, $report['losses'], $report['totalLosses'], $report['truncated']);
+        $result = new RenderResult($value, $report['losses'], $report['totalLosses'], $report['truncated'], $report['lossCounts']);
         if ($strictLosses && $result->totalLosses > 0) {
             throw new RenderLossException($result);
         }

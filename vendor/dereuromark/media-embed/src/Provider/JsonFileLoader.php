@@ -13,7 +13,10 @@ final class JsonFileLoader implements ProviderLoaderInterface {
 	 * @param string $path Path to the JSON file.
 	 */
 	public function __construct(
-		private readonly string $path,
+		/**
+         * @readonly
+         */
+        private string $path,
 	) {
 	}
 

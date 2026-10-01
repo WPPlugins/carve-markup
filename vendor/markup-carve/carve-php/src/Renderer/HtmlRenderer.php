@@ -26,6 +26,7 @@ use MarkupCarve\Carve\Node\Block\ListBlock;
 use MarkupCarve\Carve\Node\Block\ListItem;
 use MarkupCarve\Carve\Node\Block\Paragraph;
 use MarkupCarve\Carve\Node\Block\RawBlock;
+use MarkupCarve\Carve\Node\Block\Section;
 use MarkupCarve\Carve\Node\Block\Table;
 use MarkupCarve\Carve\Node\Block\TableCell;
 use MarkupCarve\Carve\Node\Block\TableRow;
@@ -33,6 +34,7 @@ use MarkupCarve\Carve\Node\Block\ThematicBreak;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Node\Inline\Abbreviation;
 use MarkupCarve\Carve\Node\Inline\CaptionNumber;
+use MarkupCarve\Carve\Node\Inline\CitationGroup;
 use MarkupCarve\Carve\Node\Inline\Code;
 use MarkupCarve\Carve\Node\Inline\CriticComment;
 use MarkupCarve\Carve\Node\Inline\Delete;
@@ -51,8 +53,11 @@ use MarkupCarve\Carve\Node\Inline\Link;
 use MarkupCarve\Carve\Node\Inline\LiteralInline;
 use MarkupCarve\Carve\Node\Inline\Math;
 use MarkupCarve\Carve\Node\Inline\Mention;
+use MarkupCarve\Carve\Node\Inline\NonBreakingSpace;
 use MarkupCarve\Carve\Node\Inline\RawInline;
 use MarkupCarve\Carve\Node\Inline\RawText;
+use MarkupCarve\Carve\Node\Inline\Ruby;
+use MarkupCarve\Carve\Node\Inline\SmallCaps;
 use MarkupCarve\Carve\Node\Inline\SmartPunctuation;
 use MarkupCarve\Carve\Node\Inline\SoftBreak;
 use MarkupCarve\Carve\Node\Inline\Span;
@@ -67,6 +72,7 @@ use MarkupCarve\Carve\Node\Inline\Underline;
 use MarkupCarve\Carve\Node\Inline\UnresolvedReference;
 use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\LabelKey;
+use MarkupCarve\Carve\Parser\Utility\ContainerLabelParser;
 use MarkupCarve\Carve\Renderer\Utility\AbbreviationBudgetTrait;
 use MarkupCarve\Carve\Renderer\Utility\DocumentSentinels;
 use MarkupCarve\Carve\Renderer\Utility\EventDispatcherTrait;
@@ -240,6 +246,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             // land in the document flow - HTML moving on a change that must not
             // move it (markup-carve/carve#1276).
             CitationDefinition::class => '',
+            CitationGroup::class => 'renderCitationGroupFallback',
             RawBlock::class => 'renderRawBlock',
             BlockQuote::class => 'renderBlockQuote',
             DefinitionList::class => 'renderDefinitionList',
@@ -249,6 +256,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             ListItem::class => 'renderListItem',
             ThematicBreak::class => 'renderThematicBreak',
             Div::class => 'renderDiv',
+            Section::class => 'renderExplicitSection',
             Figure::class => 'renderFigure',
             FigureGroup::class => 'renderFigureGroup',
             Caption::class => 'renderCaption',
@@ -277,9 +285,12 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             FootnoteRef::class => 'renderFootnoteRef',
             HeadingRef::class => 'renderHeadingRef',
             CaptionNumber::class => 'renderCaptionNumber',
+            NonBreakingSpace::class => 'renderNonBreakingSpace',
             SoftBreak::class => 'renderSoftBreak',
             HardBreak::class => 'renderHardBreak',
             Span::class => 'renderSpan',
+            Ruby::class => 'renderRuby',
+            SmallCaps::class => 'renderSmallCaps',
             CriticComment::class => 'renderCriticComment',
             Highlight::class => 'renderHighlight',
             Superscript::class => 'renderSuperscript',
@@ -570,11 +581,17 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      * falsified. Source cannot supply it, because the parser rewrites an input
      * NUL, but a host-built text node can: it rendered a footnotes `div` in the
      * middle of the author's paragraph (markup-carve/carve-php#1087). One run of
-     * three cannot collide with itself or with the document.
+     * four cannot collide with itself or with the document.
+     *
+     * A FOURTH guard stands for a rendered line whose content is empty, so the
+     * block machinery can see the line without a character surviving into the
+     * output. A container strips its children's trailing newlines and re-adds
+     * one, which cannot tell an empty last line from no line at all
+     * (markup-carve/carve-php#2714).
      *
      * @var list<string>
      */
-    protected array $breakGuards = ["\u{E001}", "\u{E002}", "\u{E003}"];
+    protected array $breakGuards = ["\u{E001}", "\u{E002}", "\u{E003}", "\u{E004}"];
 
     /**
      * The first code point of the run picked for the break guards.
@@ -613,6 +630,14 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     }
 
     /**
+     * The guard standing for a rendered line with no content of its own.
+     */
+    protected function emptyLineGuard(): string
+    {
+        return $this->breakGuards[3];
+    }
+
+    /**
      * Choose guards this document does not contain.
      *
      * Called at every TOP-LEVEL render entry and nowhere else: a fragment
@@ -625,7 +650,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     {
         $this->breakGuards = DocumentSentinels::pick(
             DocumentSentinels::collectStrings($root),
-            3,
+            4,
             self::BREAK_GUARD_FIRST,
         );
     }
@@ -667,11 +692,19 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         return str_replace("\n", $this->inlineBreakGuard(), $content);
     }
 
+    /**
+     * Keep generated lines at column zero through surrounding block indentation.
+     */
+    public function guardGeneratedNewlines(string $html): string
+    {
+        return $this->guardVerbatimNewlines($html);
+    }
+
     protected function restoreSoftBreakGuards(string $html): string
     {
         return str_replace(
-            [$this->inlineBreakGuard(), $this->softBreakGuard()],
-            ["\n", $this->softBreakReplacement()],
+            [$this->inlineBreakGuard(), $this->softBreakGuard(), $this->emptyLineGuard()],
+            ["\n", $this->softBreakReplacement(), ''],
             $html,
         );
     }
@@ -709,6 +742,8 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $this->sharedRenderContext,
             function () use ($document): string {
                 $this->sharedRenderContext->reset();
+                $this->sharedRenderContext->documentHasNote = $this->holdsANote($document);
+                $this->sharedRenderContext->topLevelBlocks = $this->identifyBlocks($document->getChildren());
                 $this->resetExpansionBudgetForDocument($document);
 
                 $html = $this->renderDocumentWithSections($document);
@@ -781,6 +816,31 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 return $html;
             }),
         );
+    }
+
+    /**
+     * A container label's fallback caption content: its INLINE RUN, not the
+     * characters the author typed.
+     *
+     * `CARVE-P9-041` names a container label among the delimited regions parsed
+     * as `inline_content` in their own right (ruled on markup-carve/carve#2572).
+     * Escaping it instead published `a /b/` where every other inline host
+     * publishes `a <em>b</em>`, and it made one host answer two ways, since a
+     * trailing `%%` comment in a label is already consumed as a run.
+     *
+     * @see \MarkupCarve\Carve\Parser\Utility\ContainerLabelParser
+     */
+    public function renderContainerLabel(Div $node): string
+    {
+        $nodes = $node->getLabelNodes();
+        if ($nodes === []) {
+            // Nothing parsed this label: it arrived from the AST decoder or from
+            // the public API, both of which carry it as text. Reading the run
+            // here keeps the caption the same either way.
+            $nodes = ContainerLabelParser::parse((string)$node->getLabel());
+        }
+
+        return $this->renderInlineNodesFragment($nodes);
     }
 
     /**
@@ -1056,6 +1116,23 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         return $html;
     }
 
+    protected function renderRuby(Ruby $node): string
+    {
+        $html = '<ruby' . $this->renderAttributes($node, 'ruby') . '>';
+        foreach ($node->getPairs() as $pair) {
+            foreach ($pair['base'] as $base) {
+                $html .= $this->renderNode($base);
+            }
+            $html .= '<rp>(</rp><rt>';
+            foreach ($pair['annotation'] as $annotation) {
+                $html .= $this->renderNode($annotation);
+            }
+            $html .= '</rt><rp>)</rp>';
+        }
+
+        return $html . '</ruby>';
+    }
+
     /**
      * A paragraph that renders as a bare block image: one the promotion phase
      * marked, carrying no render-time attributes. Such a paragraph emits a
@@ -1175,11 +1252,6 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $code = str_replace("\t", str_repeat(' ', $this->codeBlockTabWidth), $code);
         }
 
-        // Add the renderer-owned trailing newline inside code blocks (official
-        // djot behavior), while preserving any newline already present in the
-        // verbatim code content.
-        $code .= "\n";
-
         // Add data-djot-src for round-trip support
         $djotSrcAttr = '';
         if ($this->roundTripMode) {
@@ -1246,7 +1318,9 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         if (!in_array('class', $skipAttrs, true)) {
             foreach ($node->getClassList() as $class) {
                 if (!in_array($class, $skipClasses, true)) {
-                    $parts[] = '.' . $class;
+                    $parts[] = preg_match('/^[A-Za-z0-9_][\w-]*$/D', $class) === 1
+                        ? '.' . $class
+                        : 'class=' . $this->quoteDjotAttributeValue($class);
                 }
             }
         }
@@ -1284,8 +1358,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
         // Rendered ONCE, and the pieces serve both the framing decision below
         // and the output. Rendering a child again to test whether it is empty
-        // doubles the work at every nesting level, which is exponential in
-        // depth: a 20-deep quote went from under a millisecond to 6 seconds.
+        // doubles the work at every nesting level.
         $rendered = [];
         foreach ($children as $child) {
             $rendered[] = $this->renderNode($child);
@@ -1367,64 +1440,41 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      */
     private static function endsInsideTag(string $line, bool $inTag): bool
     {
-        $length = strlen($line);
-        for ($i = 0; $i < $length; $i++) {
-            $char = $line[$i];
+        $offset = 0;
+        while (true) {
             if ($inTag) {
-                if ($char === '>') {
-                    $inTag = false;
+                $close = strpos($line, '>', $offset);
+                if ($close === false) {
+                    return true;
                 }
-
-                continue;
+                $inTag = false;
+                $offset = $close + 1;
             }
-            // `<` opens a tag only before a name or a closing slash.
-            if ($char === '<' && preg_match('/[A-Za-z\/]/', $line[$i + 1] ?? '') === 1) {
-                $inTag = true;
+            $open = strpos($line, '<', $offset);
+            if ($open === false) {
+                return false;
             }
+            $next = $line[$open + 1] ?? '';
+            $inTag = $next === '/' || ($next >= 'A' && $next <= 'Z') || ($next >= 'a' && $next <= 'z');
+            $offset = $open + 1;
         }
-
-        return $inTag;
     }
 
     /**
-     * Indent a footnote body by 6 spaces, padding only block-boundary lines
-     * (the first line and any line starting a tag) so a paragraph's inline
-     * soft-break continuation stays at column 0 — matching how a block
-     * renders at an indent level in the reference implementation.
+     * Indent a footnote body by 6 spaces, the column a block takes in an endnote item.
+     *
+     * Every `\n` left in a rendered body is a block boundary: an inline newline
+     * travels as inlineBreakGuard() and a soft break as softBreakGuard(), so a
+     * paragraph and its continuation are ONE entry here, and so is a whole raw
+     * block with its interior lines. Only a `<pre>` payload keeps real newlines,
+     * and indentBlock() already guards those. So the body indents on the same
+     * rule as a list item, and the tag-leading test this used to apply was
+     * refusing to place a raw block whose payload opens with plain text
+     * (carve-php#2703).
      */
     protected function indentFootnoteBody(string $content): string
     {
-        $lines = explode("\n", rtrim($content, "\n"));
-        // Verbatim content is off limits, exactly as in indentBlock(). Without the
-        // guard, `</code></pre>` starts with a tag, so it was padded - and that
-        // padding sits INSIDE the `<pre>`, giving the rendered code trailing
-        // whitespace the author never wrote (carve-php#815). carve-js and carve-rs
-        // both leave the closer at column 0.
-        $inPre = false;
-        foreach ($lines as $i => $line) {
-            if ($inPre) {
-                if (str_contains($line, '</pre>')) {
-                    $inPre = false;
-                }
-
-                continue;
-            }
-            // A NESTED block line carries its own indentation, so it does not
-            // START with the tag - only with whitespace before it - and was
-            // left under-indented relative to the other engines. Matching both
-            // puts a table, a list or a task list inside a note on the columns
-            // carve-js and carve-rs use. A paragraph's soft-break continuation
-            // is plain text at column 0 and still stays put, which is what the
-            // original test was protecting.
-            if ($line !== '' && ($i === 0 || preg_match('/^\s*</', $line) === 1)) {
-                $lines[$i] = '      ' . $line;
-            }
-            if (str_contains($line, '<pre') && !str_contains($line, '</pre>')) {
-                $inPre = true;
-            }
-        }
-
-        return implode("\n", $lines);
+        return $this->indentBlock(rtrim($content, "\n"), 6);
     }
 
     protected function renderList(ListBlock $node): string
@@ -1587,6 +1637,111 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     }
 
     /**
+     * Identity set of the given blocks, for the top-level membership test a
+     * placement marker is decided by.
+     *
+     * @param array<\MarkupCarve\Carve\Node\Node> $nodes
+     *
+     * @return array<int, true>
+     */
+    protected function identifyBlocks(array $nodes): array
+    {
+        $ids = [];
+        foreach ($nodes as $node) {
+            $ids[spl_object_id($node)] = true;
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Whether a `::: footnotes` marker sits at the document's own top level,
+     * which is the only position from which it places the endnotes section
+     * (CARVE-P9-073). Inside a block-level container - a block quote, a list
+     * item, a div or directive body, a table cell, a definition description, a
+     * footnote definition - it renders the §12 floor instead, and the section
+     * goes where it would go without THIS marker. Not the document end: a
+     * top-level marker elsewhere in the same document still places it.
+     */
+    protected function placesTheEndnotes(Div $node): bool
+    {
+        return isset($this->getRenderContext()->topLevelBlocks[spl_object_id($node)]);
+    }
+
+    /**
+     * The next id in the ONE `adm-{n}` sequence a titled admonition and a titled
+     * directive share (CARVE-P9-072), reserved in the document id namespace.
+     *
+     * An extension rendering a `directive` calls this instead of counting for
+     * itself: a private counter would mint `adm-1` a second time in a document
+     * that also holds a titled admonition, and the shared registry would then
+     * rename an id the other element's `aria-labelledby` points at.
+     */
+    public function mintTitleId(): string
+    {
+        $context = $this->getRenderContext();
+
+        return $context->headingIdTracker->uniqueId('adm-' . ++$context->admonitionCounter);
+    }
+
+    /**
+     * Whether the tree holds a note the endnotes section will carry: a resolved
+     * `[^label]` reference or an inline `^[...]` note. A definition nobody
+     * references renders no section, and neither does an unresolved reference.
+     */
+    protected function holdsANote(Node $node): bool
+    {
+        if ($node instanceof FootnoteRef) {
+            return !$node->isUnresolved();
+        }
+        if ($node instanceof InlineFootnote) {
+            return true;
+        }
+        foreach ($node->getChildren() as $child) {
+            // A DEFINITION'S OWN BODY DOES NOT COUNT. An unreferenced definition
+            // renders nothing, so a note inside one cannot put a section in the
+            // document; reading it would send the marker down the placement path
+            // for a section that never arrives, and its title and label would go
+            // with the swept sentinel. A note inside a REFERENCED definition is
+            // already covered by the reference that reaches it.
+            if ($child instanceof Footnote) {
+                continue;
+            }
+            if ($this->holdsANote($child)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The `aria-labelledby` and the opening child lines a placing
+     * `::: footnotes` marker contributes to the section (CARVE-P9-072). The
+     * section takes none of the marker's other attributes, so nothing here can
+     * be overridden from the source.
+     *
+     * @return array{name: string, head: string}
+     */
+    protected function placedFootnoteTokens(Div $node): array
+    {
+        $name = '';
+        $head = '';
+        if (is_string($node->getHeader())) {
+            $titleId = $this->mintTitleId();
+            $name = ' aria-labelledby="' . $this->escapeAttribute($titleId) . '"';
+            $head .= '  <p class="admonition-title" id="' . $this->escapeAttribute($titleId) . '">'
+                . $this->renderInlineNodesFragment($node->getHeaderNodes()) . "</p>\n";
+        }
+        $label = $node->getLabel();
+        if ($label !== null && $label !== '') {
+            $head .= '  <p class="div-label">' . $this->renderContainerLabel($node) . "</p>\n";
+        }
+
+        return ['name' => $name, 'head' => $head];
+    }
+
+    /**
      * True while rendering the endnotes section's footnote bodies. A
      * `::: footnotes` block nested inside a footnote definition must NOT emit a
      * placement sentinel (it renders as an ordinary div, matching carve-js);
@@ -1596,10 +1751,10 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderDiv(Div $node): string
     {
-        $class = $node->getAttribute('class');
-        $classes = is_string($class) && $class !== ''
-            ? preg_split('/\s+/', trim($class)) ?: []
-            : [];
+        $classes = array_values(array_filter(
+            $node->getClassList(),
+            static fn (string $class): bool => self::sanitizeAttributeValue('class', $class) !== '',
+        ));
         // The canonical admonition kinds live on Div::ADMONITION_TYPES (grammar
         // PART 9 §12, Tier 1) so this render decision and
         // Profile::canonicalTypeOf() read the same list instead of two copies
@@ -1614,11 +1769,24 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // emitted while rendering footnote bodies (a nested `::: footnotes`
         // there renders as an ordinary div).
         if ($node->hasClass('footnotes') && !$this->renderingFootnoteSection) {
-            // Preserve any blocks authored inside the placeholder before the
-            // relocated endnotes (matching carve-js), then the sentinel.
-            $body = rtrim($this->renderChildren($node), "\n");
+            $context = $this->getRenderContext();
+            // Only a marker in a document that HAS a note, and at the document's
+            // own top level (CARVE-P9-073), places the section; any other one
+            // falls through below and renders as the ordinary
+            // `<div class="footnotes">` holding its own title, label and blocks,
+            // which is where an unconsumed token belongs (CARVE-P9-072).
+            if ($context->documentHasNote && !$context->footnotesPlaced && $this->placesTheEndnotes($node)) {
+                $context->footnotesPlaced = true;
+                // The marker's title takes its id HERE, before its children
+                // render, so the `adm-{n}` sequence follows document order even
+                // when a titled admonition is written inside the marker.
+                $context->placedFootnoteTokens = $this->placedFootnoteTokens($node);
+                // Preserve any blocks authored inside the placeholder before the
+                // relocated endnotes (matching carve-js), then the sentinel.
+                $body = rtrim($this->renderChildren($node), "\n");
 
-            return ($body !== '' ? $body . "\n" : '') . $this->footnotesPlacementSentinel();
+                return ($body !== '' ? $body . "\n" : '') . $this->footnotesPlacementSentinel();
+            }
         }
         $types = array_values(array_intersect($classes, Div::ADMONITION_TYPES));
 
@@ -1633,8 +1801,11 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
 
         $label = $node->getLabel();
-        if ($label !== null && $label !== '') {
-            $titleLine .= '  <p class="div-label">' . $this->escape($label) . "</p>\n";
+        // AN EMPTY LABEL IS A LABEL. `null` is the no-label case; `''` is what
+        // `:::[]` writes, and the fallback caption is what says the slot was
+        // there (markup-carve/carve-php#2632).
+        if ($label !== null) {
+            $titleLine .= '  <p class="div-label">' . $this->renderContainerLabel($node) . "</p>\n";
         }
 
         // PROPOSAL (graceful degradation): a grouping `[label]` (grammar PART 9
@@ -1656,6 +1827,9 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             ));
             $attrs = $this->getRenderableAttributes($node);
             $attrs['class'] = trim('admonition ' . implode(' ', array_merge($types, $others)));
+            if ($node->isTyped() && in_array($classes[0], Div::ADMONITION_TYPES, true)) {
+                $attrs['class'] = implode(' ', array_merge(['admonition', $classes[0]], array_unique(array_slice($classes, 1))));
+            }
             $hasAuthoredName = false;
             foreach (array_keys($attrs) as $name) {
                 $folded = strtolower($name);
@@ -1668,8 +1842,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $titleId = null;
             if (!$hasAuthoredName) {
                 if (is_string($titleAttr)) {
-                    $context = $this->getRenderContext();
-                    $titleId = $context->headingIdTracker->uniqueId('adm-' . ++$context->admonitionCounter);
+                    $titleId = $this->mintTitleId();
                     $attrs['aria-labelledby'] = $titleId;
                 } else {
                     $kind = $types[0];
@@ -1683,50 +1856,45 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 $id = $titleId === null ? '' : ' id="' . $this->escapeAttribute($titleId) . '"';
                 $titleLine = '  <p class="admonition-title"' . $id . '>'
                     . $this->renderInlineNodesFragment($node->getHeaderNodes()) . "</p>\n";
-                if ($label !== null && $label !== '') {
-                    $titleLine .= '  <p class="div-label">' . $this->escape($label) . "</p>\n";
+                if ($label !== null) {
+                    $titleLine .= '  <p class="div-label">' . $this->renderContainerLabel($node) . "</p>\n";
                 }
             }
             $body = rtrim($titleLine . $this->indentBlock(rtrim($this->renderChildren($node), "\n"), 2), "\n");
 
-            if ($body === '') {
-                // An empty admonition emits a blank body line
-                // (`<aside>\n\n</aside>`), matching the empty-blockquote shape
-                // and carve-js / carve-rs (carve spec #114).
-                return '<aside' . $this->renderAttributeArray($attrs) . ">\n\n</aside>\n";
-            }
-
-            return '<aside' . $this->renderAttributeArray($attrs) . ">\n"
-                . $body . "\n</aside>\n";
+            return $this->frameBlockContainer(
+                '<aside' . $this->renderAttributeArray($attrs) . '>',
+                $body,
+                '</aside>',
+            );
         }
 
         // Tier 2: a custom type renders as a generic <div class="{type}">,
         // the fenced-div primitive the block-extension mechanism builds on.
-        $attrs = $this->renderAttributeArray($this->getRenderableAttributes($node), 'div');
+        $attributes = $this->getRenderableAttributes($node);
+        if ($node->isTyped() && isset($attributes['class']) && $classes !== []) {
+            $baseClass = array_shift($classes);
+            $attributes['class'] = implode(' ', array_merge([$baseClass], array_unique($classes)));
+        }
+        $attrs = $this->renderAttributeArray($attributes, 'div');
         $body = rtrim($titleLine . $this->indentBlock(rtrim($this->renderChildren($node), "\n"), 2), "\n");
 
-        if ($body === '') {
-            // PART 10 §4: an empty container body keeps a BLANK LINE, and the
-            // one exception is a BARE `:::` div - no type word - which closes
-            // on the next line. The split is on the opener's spelling, not on
-            // whether the div ends up with a class: `{.b}` above a bare `:::`
-            // is compact here and in carve-js / carve-rs, while `::: b` is not.
-            // This engine emitted the compact form for both, which is the one
-            // shape the corpus pinned nowhere (carve#570).
-            if ($node->isTyped()) {
-                return '<div' . $attrs . ">\n\n</div>\n";
-            }
+        return $this->frameBlockContainer('<div' . $attrs . '>', $body, '</div>');
+    }
 
-            return '<div' . $attrs . ">\n</div>\n";
-        }
+    protected function renderExplicitSection(Section $node): string
+    {
+        $attrs = $this->renderAttributeArray($this->getRenderableAttributes($node), 'section');
+        $body = $this->indentBlock(rtrim($this->renderChildren($node), "\n"), 2);
 
-        return '<div' . $attrs . ">\n" . $body . "\n</div>\n";
+        return $this->frameBlockContainer('<section' . $attrs . '>', $body, '</section>');
     }
 
     protected function renderLineBlock(LineBlock $node): string
     {
         $attrs = $this->getRenderableAttributes($node);
-        $attrs = $this->mergeAttribute($attrs, 'class', 'line-block');
+        $entries = isset($attrs['class']) ? $node->getClassList() : [];
+        $attrs['class'] = $this->sanitizeAttributes(['class' => array_merge($entries, ['line-block'])])['class'];
 
         // Indent only the FIRST line of each child block; lines produced by an
         // internal hard break stay at column 0 inside the <p> (matching the
@@ -1740,7 +1908,11 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 : '  ' . substr($rendered, 0, $newline) . substr($rendered, $newline) . "\n";
         }
 
-        $html = '<div' . $this->renderAttributeArray($attrs, 'div') . ">\n" . $inner . "</div>\n";
+        $html = $this->frameBlockContainer(
+            '<div' . $this->renderAttributeArray($attrs, 'div') . '>',
+            rtrim($inner, "\n"),
+            '</div>',
+        );
 
         return str_replace("\u{00A0}", '&nbsp;', $html);
     }
@@ -1749,19 +1921,17 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     {
         $attrArray = $this->getRenderableAttributes($node);
         if ($leadingClass !== null) {
-            $attrArray = self::withLeadingClass($attrArray, $leadingClass);
+            $attrArray = self::withLeadingClass($attrArray, $leadingClass, $node->getClassList());
         }
         $attrs = $this->renderAttributeArray($attrArray);
         $body = '';
-
-        foreach ($node->getChildren() as $child) {
-            if ($child instanceof Caption) {
-                $body .= '<figcaption>' . $this->renderChildren($child) . "</figcaption>\n";
-            } elseif ($child instanceof Image) {
-                $body .= $this->renderImage($child) . "\n";
-            } else {
-                $body .= rtrim($this->renderNode($child), "\n") . "\n";
-            }
+        foreach ($node->getTargets() as $target) {
+            $body .= $target instanceof Image
+                ? $this->renderImage($target) . "\n"
+                : rtrim($this->renderNode($target), "\n") . "\n";
+        }
+        foreach ($node->getCaptions() as $caption) {
+            $body .= '<figcaption>' . $this->renderChildren($caption) . "</figcaption>\n";
         }
 
         return '<figure' . $attrs . ">\n" . $this->indentBlock(rtrim($body, "\n"), 2) . "\n</figure>\n";
@@ -1783,14 +1953,15 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      *
      * @param array<string, string> $attrs
      * @param string $leadingClass
+     * @param list<string> $entries
      *
      * @return array<string, string>
      */
-    protected static function withLeadingClass(array $attrs, string $leadingClass): array
+    protected static function withLeadingClass(array $attrs, string $leadingClass, array $entries): array
     {
         $classes = [$leadingClass];
-        foreach (preg_split('/\s+/', trim($attrs['class'] ?? '')) ?: [] as $class) {
-            if ($class !== '' && !in_array($class, $classes, true)) {
+        foreach ($entries as $class) {
+            if (isset($attrs['class']) && self::sanitizeAttributeValue('class', $class) !== '' && !in_array($class, $classes, true)) {
                 $classes[] = $class;
             }
         }
@@ -1813,7 +1984,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected function renderFigureGroup(FigureGroup $node): string
     {
         $attrs = $this->renderAttributeArray(
-            self::withLeadingClass($this->getRenderableAttributes($node), 'carve-figure-group'),
+            self::withLeadingClass($this->getRenderableAttributes($node), 'carve-figure-group', $node->getClassList()),
         );
 
         // FLAT: panels and preserved stray content nest DIRECTLY inside the
@@ -1841,11 +2012,17 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
 
         $body = rtrim($body, "\n");
-        if ($body === '') {
-            return '<figure' . $attrs . ">\n</figure>\n";
-        }
 
-        return '<figure' . $attrs . ">\n" . $this->indentBlock($body, 2) . "\n</figure>\n";
+        return $this->frameBlockContainer(
+            '<figure' . $attrs . '>',
+            $body === '' ? '' : $this->indentBlock($body, 2),
+            '</figure>',
+        );
+    }
+
+    private function frameBlockContainer(string $open, string $body, string $close): string
+    {
+        return $open . "\n" . ($body === '' ? "\n" : $body . "\n") . $close . "\n";
     }
 
     protected function renderTable(Table $node): string
@@ -1882,7 +2059,29 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // span actually claims (`skip`) and the rowspan/colspan the surviving
         // cell reports, rather than reading a count off the cell itself - a
         // consumed placeholder renders no element at all, matching carve-js.
-        $grid = TableSpanGrid::resolve($node);
+        $spanTable = $node;
+        $partition = $node->getRowGroups();
+        if ($partition !== null && (isset($partition['headAttrs']) || isset($partition['footAttrs']) || array_filter($partition['bodies'], static fn (array $body): bool => isset($body['attrs'])) !== [])) {
+            $spanTable = clone $node;
+            $end = $partition['headRows'];
+            $boundaries = [$end];
+            foreach ($partition['bodies'] as $body) {
+                $end += $body['headRows'] + $body['bodyRows'];
+                $boundaries[] = $end;
+            }
+            foreach ($spanTable->getChildren() as $index => $row) {
+                if (!$row instanceof TableRow || !in_array($index, $boundaries, true)) {
+                    continue;
+                }
+                foreach ($row->getChildren() as $cell) {
+                    if ($cell instanceof TableCell && $cell->getSpanMarker() === 'rowspan') {
+                        $cell->setSpanMarker(null);
+                        $cell->setChildren([]);
+                    }
+                }
+            }
+        }
+        $grid = TableSpanGrid::resolve($spanTable);
 
         // Leading consecutive header rows form <thead>; the rest <tbody> -
         // unaffected by span resolution, a row's own header-ness (§ carve-js
@@ -1894,22 +2093,16 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 $tableRows[] = $child;
             }
         }
-        $countAttribute = static function (mixed $value): ?int {
-            if (!is_string($value)) {
-                return 0;
-            }
-            if (trim($value) === '') {
-                return 1;
-            }
-
-            return preg_match('/^\d+$/', trim($value)) === 1 ? (int)trim($value) : null;
-        };
-        $explicitPartition = $node->getAttribute('header-rows') !== null || $node->getAttribute('footer-rows') !== null;
-        $headerRowCount = $countAttribute($node->getAttribute('header-rows'));
-        $footerRowCount = $countAttribute($node->getAttribute('footer-rows'));
-        if (!$explicitPartition || $headerRowCount === null || $footerRowCount === null || $headerRowCount + $footerRowCount > count($tableRows)) {
-            $headerRowCount = 0;
-            $footerRowCount = 0;
+        // ONE SPELLING of what the count attributes state, shared with the AST
+        // encoder: a second copy of the refusals here is how the wire came to
+        // disagree with the render in the first place.
+        $stated = $node->statedRowGroups();
+        $headerRowCount = 0;
+        $footerRowCount = 0;
+        if ($stated !== null) {
+            $headerRowCount = $stated['headRows'];
+            $footerRowCount = $stated['footRows'];
+        } else {
             foreach ($tableRows as $index => $row) {
                 if ($row->isHeader() && $headerRowCount === $index) {
                     $headerRowCount++;
@@ -1918,6 +2111,30 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 }
             }
         }
+
+        $groups = $node->getRowGroups();
+        if ($groups !== null) {
+            $headerRowCount = $groups['headRows'];
+            $footerRowCount = $groups['footRows'];
+        }
+        /** @param array{id?: string, classes?: list<string>, keyValues?: array<string, string>, order?: list<string>}|null $wire */
+        $sectionAttrs = function (?array $wire): string {
+            if ($wire === null) {
+                return '';
+            }
+            $host = new TableRow();
+            $attrs = [];
+            if (isset($wire['id'])) {
+                $attrs['id'] = $wire['id'];
+            }
+            if (isset($wire['classes'])) {
+                $attrs['class'] = $wire['classes'];
+            }
+            $attrs += $wire['keyValues'] ?? [];
+            $host->setAttributesWithOrder($attrs, $wire['order'] ?? []);
+
+            return $this->renderAttributes($host);
+        };
 
         $renderRow = function (TableRow $row, array $gridRow, bool $inHeaderRun = false, bool $promoteToHeader = false) use ($columns): string {
             $cells = '';
@@ -1934,33 +2151,80 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             return '<tr' . $this->renderAttributes($row) . '>' . $cells . '</tr>';
         };
 
+        $tableRowCount = count($tableRows);
+        $footerStart = $tableRowCount - $footerRowCount;
+        $sectionEnds = [$headerRowCount, $footerStart];
+        $sectionEnd = $headerRowCount;
+        foreach ($groups['bodies'] ?? [] as $body) {
+            $sectionEnd += $body['headRows'] + $body['bodyRows'];
+            $sectionEnds[] = $sectionEnd;
+        }
+        $crossesSection = false;
+        foreach ($grid as $rowIndex => $gridRow) {
+            foreach ($gridRow as $entry) {
+                $end = $rowIndex + $entry['rowspan'];
+                if (
+                    !$entry['skip'] && $entry['rowspan'] > 1
+                    && array_filter($sectionEnds, static fn (int $boundary): bool => $rowIndex < $boundary && $end > $boundary) !== []
+                ) {
+                    $crossesSection = true;
+
+                    break 2;
+                }
+            }
+        }
+        if ($crossesSection) {
+            $tbody = '';
+            foreach ($tableRows as $rowIndex => $row) {
+                $inHeaderRun = $rowIndex < $headerRowCount;
+                $tbody .= '    ' . $renderRow($row, $grid[$rowIndex], $inHeaderRun, $inHeaderRun) . "\n";
+            }
+            $lines[] = "  <tbody>\n" . ($tbody === '' ? '' : rtrim($tbody, "\n") . "\n") . '  </tbody>';
+
+            return '<table' . $attrs . ">\n" . implode("\n", $lines) . "\n</table>\n";
+        }
+
         // A ROW IS A ROW, IN EVERY SECTION (PART 10 §7,
         // markup-carve/carve#1459). `thead` and `tfoot` used to put their rows
         // on the section's own line while `tbody` gave each row a line, and
         // nothing said why one element had two layouts.
-        if ($headerRowCount > 0) {
+        if ($headerRowCount > 0 || isset($groups['headAttrs'])) {
             $thead = '';
             for ($i = 0; $i < $headerRowCount; $i++) {
                 $thead .= '    ' . $renderRow($tableRows[$i], $grid[$i], true, true) . "\n";
             }
-            $lines[] = "  <thead>\n" . rtrim($thead, "\n") . "\n  </thead>";
+            $lines[] = '  <thead' . $sectionAttrs($groups['headAttrs'] ?? null) . ">\n" . ($thead === '' ? '' : rtrim($thead, "\n") . "\n") . '  </thead>';
         }
 
-        $tableRowCount = count($tableRows);
-        $footerStart = $tableRowCount - $footerRowCount;
-        if ($headerRowCount < $footerStart) {
-            $tbody = '';
-            for ($i = $headerRowCount; $i < $footerStart; $i++) {
-                $tbody .= '    ' . $renderRow($tableRows[$i], $grid[$i]) . "\n";
+        $bodies = $groups['bodies'] ?? ($headerRowCount < $footerStart
+            ? [['headRows' => 0, 'bodyRows' => $footerStart - $headerRowCount]] : []);
+        $bodyStart = $headerRowCount;
+        foreach ($bodies as $body) {
+            $bodyEnd = $bodyStart + $body['headRows'] + $body['bodyRows'];
+            // A BODY GROUP THAT CONSUMES NO ROWS AND CARRIES NO ATTRIBUTES
+            // RENDERS NOTHING. The derived fallback beside this loop already
+            // omitted the group in that case, so once `{header-rows=2}` over
+            // two rows began stating its partition here, the same structure
+            // rendered an empty `<tbody>` through this branch and none through
+            // the fallback. An empty section that carries attributes still
+            // renders: the attributes are the thing it is there to hold.
+            if ($bodyEnd === $bodyStart && !isset($body['attrs'])) {
+                continue;
             }
-            $lines[] = "  <tbody>\n" . rtrim($tbody, "\n") . "\n  </tbody>";
+            $tbody = '';
+            for ($i = $bodyStart; $i < $bodyEnd; $i++) {
+                $header = $i < $bodyStart + $body['headRows'];
+                $tbody .= '    ' . $renderRow($tableRows[$i], $grid[$i], $header, $header) . "\n";
+            }
+            $lines[] = '  <tbody' . $sectionAttrs($body['attrs'] ?? null) . ">\n" . ($tbody === '' ? '' : rtrim($tbody, "\n") . "\n") . '  </tbody>';
+            $bodyStart = $bodyEnd;
         }
-        if ($footerStart < $tableRowCount) {
+        if ($footerStart < $tableRowCount || isset($groups['footAttrs'])) {
             $tfoot = '';
             for ($i = $footerStart; $i < $tableRowCount; $i++) {
                 $tfoot .= '    ' . $renderRow($tableRows[$i], $grid[$i]) . "\n";
             }
-            $lines[] = "  <tfoot>\n" . rtrim($tfoot, "\n") . "\n  </tfoot>";
+            $lines[] = '  <tfoot' . $sectionAttrs($groups['footAttrs'] ?? null) . ">\n" . ($tfoot === '' ? '' : rtrim($tfoot, "\n") . "\n") . '  </tfoot>';
         }
 
         return '<table' . $attrs . ">\n" . implode("\n", $lines) . "\n</table>\n";
@@ -2064,12 +2328,27 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $attrs = $this->mergeAttribute($attrs, 'style', 'vertical-align: ' . $verticalAlignment . ';');
         }
 
-        return '<' . $tag . $this->renderAttributeArray($attrs) . '>' . $this->renderChildren($node) . '</' . $tag . ">\n";
+        $attributes = $this->renderAttributeArray($attrs);
+        if ($node->hasBlockContent()) {
+            $body = $this->indentBlock(rtrim($this->renderChildren($node), "\n"), 2);
+            if ($body === '') {
+                return '<' . $tag . $attributes . '></' . $tag . ">\n";
+            }
+
+            return $this->frameBlockContainer('<' . $tag . $attributes . '>', $body, '</' . $tag . '>');
+        }
+
+        return '<' . $tag . $attributes . '>' . $this->renderChildren($node) . '</' . $tag . ">\n";
     }
 
     protected function renderText(Text $node): string
     {
         return $this->escape($node->getContent());
+    }
+
+    protected function renderCitationGroupFallback(CitationGroup $node): string
+    {
+        return $this->escape($node->getRaw());
     }
 
     protected function renderEmphasis(Emphasis $node): string
@@ -2221,6 +2500,13 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $content = $this->guardVerbatimNewlines($content);
 
         return '<code' . $attrs . '>' . $content . '</code>';
+    }
+
+    protected function renderNonBreakingSpace(NonBreakingSpace $node): string
+    {
+        $attrs = $this->renderAttributes($node);
+
+        return $attrs === '' ? '&nbsp;' : '<span' . $attrs . '>&nbsp;</span>';
     }
 
     protected function renderSoftBreak(): string
@@ -2378,6 +2664,49 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         return '<mark' . $attrs . '>' . $this->renderChildren($node) . '</mark>';
     }
 
+    /**
+     * PART 12 §28: `<span class="smallcaps">`, merging the node's other
+     * attributes under the ordinary span rules.
+     */
+    protected function renderSmallCaps(SmallCaps $node): string
+    {
+        $attrs = $this->attributesWithBaseClass($node, 'smallcaps');
+
+        return '<span' . $this->renderAttributeArray($attrs, 'span') . '>'
+            . $this->renderChildren($node) . '</span>';
+    }
+
+    /**
+     * A node's renderable attributes with a mandatory base class merged in.
+     *
+     * PART 10 §1: the base class is prepended INSIDE the class slot, and the
+     * slot stays at the FIRST-APPEARANCE position of a class in the author's
+     * order. Writing `class` unconditionally first moves it ahead of an id the
+     * author wrote before any class, which reorders what they wrote.
+     * markup-carve/carve#1168 fixed exactly this for the generic `ext-NAME`
+     * fallback; the math span carries a base class the same way and was missed,
+     * because no corpus case put an id before a class on it
+     * (markup-carve/carve#1164).
+     *
+     * @return array<string, string>
+     */
+    public function attributesWithBaseClass(Node $node, string $base): array
+    {
+        $attrs = $this->getRenderableAttributes($node);
+        $authored = $attrs['class'] ?? '';
+        $class = $authored === '' ? $base : $base . ' ' . $authored;
+
+        if (array_key_exists('class', $attrs)) {
+            // Keep the author's ordering, swapping the merged value in place.
+            $attrs['class'] = $class;
+
+            return $attrs;
+        }
+
+        // No authored class means no slot to keep, so the base class leads.
+        return ['class' => $class] + $attrs;
+    }
+
     protected function renderSuperscript(Superscript $node): string
     {
         $attrs = $this->renderAttributes($node);
@@ -2408,10 +2737,19 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // a lowercase `</#getting-started>` resolves to a case-preserved
         // `Getting-Started` id. The emitted href uses the ACTUAL id.
         $id = $tracker->findIdCaseInsensitive($target);
-        $label = $id === null ? null : $tracker->getTextForId($id, $this->smartTypography);
-        if ($id === null || $label === null) {
+        if ($id === null) {
             // An unresolved </#id> renders as its literal source text,
             // not a dangling self-link (matches the spec and carve-js).
+            return $this->escape('</#' . $target . '>');
+        }
+
+        // Ask the budget before doing the work it would reject (carve-php#2647).
+        if (!$this->labelExpansionStillAffordable($id)) {
+            return '<a href="#' . $this->escapeAttribute($id) . '">' . $this->escape($target) . '</a>';
+        }
+
+        $label = $tracker->getTextForId($id, $this->smartTypography);
+        if ($label === null) {
             return $this->escape('</#' . $target . '>');
         }
 
@@ -2432,7 +2770,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $rendered = $nodes === null
             ? $this->escape($label)
             : $this->renderInlineNodesFragment($nodes);
-        if (!$this->chargeExpansion($rendered)) {
+        if (!$this->chargeLabelExpansion($id, $rendered)) {
             $rendered = $this->escape($target);
         }
 
@@ -2642,7 +2980,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      */
     protected function getRenderableAttributes(Node $node, array $exclude = []): array
     {
-        $attrs = $node->getAttributes();
+        $attrs = $node->getAttributeEntries();
         if (!$attrs) {
             return [];
         }
@@ -2664,13 +3002,6 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // Safe mode may strip ADDITIONAL attribute names (e.g. `style` in strict).
         if ($this->safeMode !== null) {
             $attrs = $this->safeMode->filterAttributes($attrs);
-        }
-
-        // Dedup repeated class values keeping first-occurrence order
-        // (`{.a .a}` -> `class="a"`, §15), matching carve-js / carve-rs.
-        if (isset($attrs['class']) && $attrs['class'] !== '') {
-            $classes = preg_split('/\s+/', trim((string)$attrs['class'])) ?: [];
-            $attrs['class'] = implode(' ', array_values(array_unique($classes)));
         }
 
         return $attrs;
@@ -2746,7 +3077,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      * `expression(...)`. Public so extensions that build their own element tags
      * (e.g. the list-table extension) can apply the same baseline.
      *
-     * @param array<string, string> $attrs
+     * @param array<string, string|list<string>> $attrs
      *
      * @return array<string, string>
      */
@@ -2761,7 +3092,14 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             if (preg_match('/^[A-Za-z_:][A-Za-z0-9_.:-]*$/', (string)$key) !== 1) {
                 continue;
             }
-            $out[$key] = $this->sanitizeAttributeValue($name, (string)$value);
+            if ($name === 'class' && is_array($value)) {
+                $out[$key] = implode(' ', array_unique(array_filter(
+                    $value,
+                    static fn (string $class): bool => self::sanitizeAttributeValue('class', $class) !== '',
+                )));
+            } elseif (is_string($value)) {
+                $out[$key] = self::sanitizeAttributeValue($name, $value);
+            }
         }
 
         return $out;
@@ -2796,7 +3134,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      * for the `Cf` case, and it would give one value a third outcome when the
      * defect being fixed is that one value already had two.
      */
-    private function sanitizeAttributeValue(string $name, string $value): string
+    private static function sanitizeAttributeValue(string $name, string $value): string
     {
         if (self::hasLeadingDangerousScheme($value)) {
             return '';
@@ -2805,11 +3143,26 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         if ($separators !== null && !self::urlListIsClean($separators, $value)) {
             return '';
         }
-        if ($name === 'style' && $this->hasDangerousCss($value)) {
+        if ($name === 'style' && self::hasDangerousCss($value)) {
             return '';
         }
 
         return $value;
+    }
+
+    /**
+     * Does the baseline blank this attribute value for its URL scheme? The
+     * value-wide probe for every name, plus the per-candidate probe for a
+     * URL-list attribute, as `sanitizeAttributeValue()` applies them.
+     */
+    public static function attributeValueHasDeniedScheme(string $name, string $value): bool
+    {
+        if (trim($value) !== '' && self::blankDangerousScheme($value) === '') {
+            return true;
+        }
+        $separators = self::URL_LIST_ATTRIBUTE_SEPARATORS[strtolower($name)] ?? null;
+
+        return $separators !== null && !self::urlListIsClean($separators, $value);
     }
 
     /**
@@ -2888,7 +3241,23 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      */
     public function renderedAttributeValue(string $name, string $value): string
     {
-        return $this->sanitizeAttributeValue(strtolower($name), $value);
+        return self::baselineAttributeValue($name, $value);
+    }
+
+    /**
+     * The same answer without an instance, for a caller that only needs the
+     * baseline: the HTML importer reads a preserved `style` through it, so its
+     * refusal reading is this sanitizer's rather than a second copy of the
+     * needles (markup-carve/carve#2267).
+     *
+     * @param string $name
+     * @param string $value
+     *
+     * @return string
+     */
+    public static function baselineAttributeValue(string $name, string $value): string
+    {
+        return self::sanitizeAttributeValue(strtolower($name), $value);
     }
 
     /**
@@ -2898,10 +3267,36 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      * `@import`, and the legacy `behavior` / `-moz-binding` script bindings.
      * Whitespace is collapsed first so `expr ession (` cannot evade.
      */
-    private function hasDangerousCss(string $value): bool
+    private static function hasDangerousCss(string $value): bool
+    {
+        $compact = strtolower((string)preg_replace('/\s+/', '', self::decodedStyleValue($value)));
+
+        return str_contains($compact, 'expression(')
+            || str_contains($compact, 'url(')
+            || str_contains($compact, '@import')
+            || str_contains($compact, 'behavior:')
+            || str_contains($compact, '-moz-binding');
+    }
+
+    /**
+     * A `style` value as the needle check above reads it: CSS comments removed
+     * and CSS escapes decoded, so neither a commented-out construct nor
+     * `expr\65 ssion(` can change the answer.
+     *
+     * Public because the HTML importer classifies a preserved `style` off the
+     * same text. Reading the raw bytes instead put the two out of step in both
+     * directions: a denied URL inside a comment looked live, and an escaped one
+     * looked like an unnamed construct.
+     *
+     * @param string $value
+     *
+     * @return string
+     */
+    public static function decodedStyleValue(string $value): string
     {
         $withoutComments = preg_replace('/\/\*.*?\*\//s', '', $value) ?? $value;
-        $decoded = preg_replace_callback(
+
+        return preg_replace_callback(
             '/\\\\([0-9A-Fa-f]{1,6}\s?|.)/s',
             static function (array $m): string {
                 $escape = $m[1];
@@ -2918,13 +3313,6 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             },
             $withoutComments,
         ) ?? $withoutComments;
-        $compact = strtolower((string)preg_replace('/\s+/', '', $decoded));
-
-        return str_contains($compact, 'expression(')
-            || str_contains($compact, 'url(')
-            || str_contains($compact, '@import')
-            || str_contains($compact, 'behavior:')
-            || str_contains($compact, '-moz-binding');
     }
 
     /**
@@ -3180,7 +3568,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
         // Convert both Carve's escaped-space placeholder and literal NBSP to
         // the stable HTML entity.
-        return str_replace(["\u{E000}", "\u{00A0}"], '&nbsp;', $escaped);
+        return str_replace("\u{00A0}", '&nbsp;', $escaped);
     }
 
     /**
@@ -3193,7 +3581,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // ENT_QUOTES: Escape both single and double quotes for attribute values
         $escaped = htmlspecialchars($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
 
-        return str_replace("\u{E000}", '&nbsp;', $escaped);
+        return $escaped;
     }
 
     /**
@@ -3207,7 +3595,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     {
         $escaped = htmlspecialchars($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
 
-        return str_replace("\u{E000}", "\u{00A0}", $escaped);
+        return $escaped;
     }
 
     protected function renderRawBlock(RawBlock $node): string
@@ -3230,14 +3618,27 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 return '';
             }
             if ($mode === SafeMode::RAW_HTML_ESCAPE) {
-                $escaped = $this->guardInteriorNewlines($this->escape($content));
-
-                return $escaped . ($content !== '' && trim($content, "\n") === '' ? '' : "\n");
+                return $this->rawBlockLines($this->escape($content)) . "\n";
             }
         }
 
-        return $this->guardInteriorNewlines($content)
-            . ($content !== '' && trim($content, "\n") === '' ? '' : "\n");
+        return $this->rawBlockLines($content) . "\n";
+    }
+
+    /**
+     * A raw block's payload as the lines it occupies, terminator excluded.
+     *
+     * Zero payload lines contribute nothing and one blank payload line
+     * contributes one newline, and PART 2 `raw_block` forbids encoding the two
+     * identically. Both shapes leave the block's body empty, so the body alone
+     * cannot carry the difference through a container, which strips its
+     * children's trailing newlines and re-adds one. The empty-line guard gives
+     * the zero-line shape a body the strip cannot reach, and it restores to
+     * nothing at the top-level render exit (markup-carve/carve-php#2714).
+     */
+    protected function rawBlockLines(string $content): string
+    {
+        return $content === '' ? $this->emptyLineGuard() : $this->guardInteriorNewlines($content);
     }
 
     /**
@@ -3372,6 +3773,40 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     }
 
     /**
+     * Render a footnote's blocks, and report whether the body ends IN a paragraph.
+     *
+     * The backlink may only be folded into the body when it does. A HOST DECIDES ITS
+     * SHAPE BY WHAT ITS CHILDREN RENDER, not by how many it holds (markup-carve/carve#2570):
+     * a block that reaches the output holds a slot and ends the body even when its
+     * HTML carries no text, and a block that renders nothing at all cannot end it.
+     *
+     * An empty raw block whose format this target matches emits the line it occupies,
+     * so it holds a slot; one whose format the target DROPS emits nothing and leaves
+     * the paragraph above it as the body's end. Keying this on the block kind instead
+     * put the backlink in a paragraph of its own behind a dropped block, and keying it
+     * on the rendered string alone put it inside the paragraph above an empty raw
+     * block (carve-php#2680, carve-php#2711).
+     *
+     * @param \MarkupCarve\Carve\Node\Block\Footnote $node
+     *
+     * @return array{content: string, endsInParagraph: bool}
+     */
+    protected function renderFootnoteBody(Footnote $node): array
+    {
+        $html = '';
+        $endsInParagraph = false;
+        foreach ($node->getChildren() as $child) {
+            $rendered = $this->renderNode($child);
+            $html .= $rendered;
+            if ($rendered !== '') {
+                $endsInParagraph = str_ends_with(rtrim($rendered, "\n"), '</p>');
+            }
+        }
+
+        return ['content' => trim($html), 'endsInParagraph' => $endsInParagraph];
+    }
+
+    /**
      * Render all collected footnotes as end section
      */
     protected function renderFootnotesSection(): string
@@ -3381,6 +3816,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // Pre-render all footnote contents to discover any nested footnote references
         // Keep iterating until no new footnotes are discovered
         $renderedContents = [];
+        $endsInParagraph = [];
         $processedNumbers = [];
 
         // Suppress `::: footnotes` placement while rendering footnote bodies, so
@@ -3403,11 +3839,15 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                     if (isset($context->inlineFootnoteRenderers[$number])) {
                         // Inline footnote - invoke deferred renderer
                         $renderedContents[$number] = trim(($context->inlineFootnoteRenderers[$number])());
+                        $endsInParagraph[$number] = true;
                     } elseif (isset($context->collectedFootnotes[$label])) {
                         // Regular footnote - rendering may discover new footnote references
-                        $renderedContents[$number] = trim($this->renderChildren($context->collectedFootnotes[$label]));
+                        $body = $this->renderFootnoteBody($context->collectedFootnotes[$label]);
+                        $renderedContents[$number] = $body['content'];
+                        $endsInParagraph[$number] = $body['endsInParagraph'];
                     } else {
                         $renderedContents[$number] = '';
+                        $endsInParagraph[$number] = false;
                     }
 
                     // Check if new footnotes were discovered during rendering
@@ -3425,8 +3865,12 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $footnoteLabelsByNumber = array_flip($context->footnoteNumbers);
 
         // Indentation matches carve-js: hr/ol at 2, li at 4, body at 6.
-        $html = '<section role="doc-endnotes" aria-label="'
-            . $this->escapeAttribute($this->label('endnotes')) . '">' . "\n";
+        $tokens = $this->getRenderContext()->placedFootnoteTokens;
+        $name = $tokens['name'] !== ''
+            ? $tokens['name']
+            : ' aria-label="' . $this->escapeAttribute($this->label('endnotes')) . '"';
+        $html = '<section role="doc-endnotes"' . $name . '>' . "\n";
+        $html .= $tokens['head'];
         $html .= $this->xhtml ? "  <hr />\n" : "  <hr>\n";
         $html .= '  <ol>' . "\n";
 
@@ -3468,9 +3912,9 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             // Generate backlinks - multiple if footnote referenced multiple times
             $backlinks = $this->generateBacklinks($number, $refCount);
 
-            // Add backlink - if content ends with </p>, insert before it
-            // Otherwise add as separate paragraph
-            if ($content !== '' && preg_match('/^(.*)(<\/p>\n?)$/s', $content, $matches)) {
+            // Add backlink - if the body ends IN a paragraph, insert before its
+            // close; otherwise add as a separate paragraph.
+            if ($content !== '' && ($endsInParagraph[$number] ?? true) && preg_match('/^(.*)(<\/p>\n?)$/s', $content, $matches)) {
                 $content = $matches[1] . $backlinks . '</p>';
                 $html .= $this->indentFootnoteBody($content) . "\n";
             } else {
@@ -3617,29 +4061,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $delimOpen = $display ? '\\[' : '\\(';
         $delimClose = $display ? '\\]' : '\\)';
 
-        // PART 10 §1: the base class is prepended INSIDE the class slot, and the
-        // slot stays at the FIRST-APPEARANCE position of a class in the author's
-        // order. Writing `class` unconditionally first moves it ahead of an id
-        // the author wrote before any class, which reorders what they wrote.
-        // markup-carve/carve#1168 fixed exactly this for the generic `ext-NAME`
-        // fallback; the math span carries a base class the same way and was
-        // missed, because no corpus case put an id before a class on it
-        // (markup-carve/carve#1164).
-        $nodeAttrs = $this->getRenderableAttributes($node);
-        $nodeClass = $nodeAttrs['class'] ?? '';
-        $class = 'math ' . ($display ? 'display' : 'inline');
-        if ($nodeClass !== '') {
-            $class .= ' ' . $nodeClass;
-        }
-
-        if (array_key_exists('class', $nodeAttrs)) {
-            // Keep the author's ordering, swapping the merged value in place.
-            $attrs = $nodeAttrs;
-            $attrs['class'] = $class;
-        } else {
-            // No authored class means no slot to keep, so the base class leads.
-            $attrs = ['class' => $class] + $nodeAttrs;
-        }
+        $attrs = $this->attributesWithBaseClass($node, 'math ' . ($display ? 'display' : 'inline'));
 
         $hasAuthoredRole = false;
         foreach (array_keys($attrs) as $name) {

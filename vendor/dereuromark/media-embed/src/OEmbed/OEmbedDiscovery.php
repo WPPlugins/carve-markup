@@ -34,9 +34,18 @@ final class OEmbedDiscovery {
 	 */
 	public function __construct(
 		?HttpClientInterface $httpClient = null,
-		private readonly ?CacheInterface $cache = null,
-		private readonly int $cacheTtl = 3600,
-		private readonly array $endpoints = [],
+		/**
+         * @readonly
+         */
+        private ?CacheInterface $cache = null,
+		/**
+         * @readonly
+         */
+        private int $cacheTtl = 3600,
+		/**
+         * @readonly
+         */
+        private array $endpoints = [],
 	) {
 		$this->httpClient = $httpClient ?? new StreamHttpClient();
 	}

@@ -4,11 +4,11 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Renderer;
 
+use MarkupCarve\Carve\CodePayload;
 use MarkupCarve\Carve\Event\RenderEvent;
 use MarkupCarve\Carve\Exception\RenderDepthExceededException;
 use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
 use MarkupCarve\Carve\Node\Block\BlockQuote;
-use MarkupCarve\Carve\Node\Block\Caption;
 use MarkupCarve\Carve\Node\Block\CitationDefinition;
 use MarkupCarve\Carve\Node\Block\CodeBlock;
 use MarkupCarve\Carve\Node\Block\Comment;
@@ -25,6 +25,7 @@ use MarkupCarve\Carve\Node\Block\ListBlock;
 use MarkupCarve\Carve\Node\Block\ListItem;
 use MarkupCarve\Carve\Node\Block\Paragraph;
 use MarkupCarve\Carve\Node\Block\RawBlock;
+use MarkupCarve\Carve\Node\Block\Section;
 use MarkupCarve\Carve\Node\Block\Table;
 use MarkupCarve\Carve\Node\Block\TableCell;
 use MarkupCarve\Carve\Node\Block\TableRow;
@@ -32,6 +33,7 @@ use MarkupCarve\Carve\Node\Block\ThematicBreak;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Node\Inline\Abbreviation;
 use MarkupCarve\Carve\Node\Inline\CaptionNumber;
+use MarkupCarve\Carve\Node\Inline\CitationGroup;
 use MarkupCarve\Carve\Node\Inline\Code;
 use MarkupCarve\Carve\Node\Inline\CriticComment;
 use MarkupCarve\Carve\Node\Inline\Delete;
@@ -46,8 +48,10 @@ use MarkupCarve\Carve\Node\Inline\Link;
 use MarkupCarve\Carve\Node\Inline\LiteralInline;
 use MarkupCarve\Carve\Node\Inline\Math;
 use MarkupCarve\Carve\Node\Inline\Mention;
+use MarkupCarve\Carve\Node\Inline\NonBreakingSpace;
 use MarkupCarve\Carve\Node\Inline\RawInline;
 use MarkupCarve\Carve\Node\Inline\RawText;
+use MarkupCarve\Carve\Node\Inline\Ruby;
 use MarkupCarve\Carve\Node\Inline\SmartPunctuation;
 use MarkupCarve\Carve\Node\Inline\SoftBreak;
 use MarkupCarve\Carve\Node\Inline\Span;
@@ -61,6 +65,7 @@ use MarkupCarve\Carve\Renderer\Utility\ConsumedAbbreviationDefinitions;
 use MarkupCarve\Carve\Renderer\Utility\DerivedLabelTrait;
 use MarkupCarve\Carve\Renderer\Utility\DocumentSentinels;
 use MarkupCarve\Carve\Renderer\Utility\EventDispatcherTrait;
+use MarkupCarve\Carve\Renderer\Utility\TableCellBlockFlattener;
 use MarkupCarve\Carve\Util\StringUtil;
 
 /**
@@ -72,8 +77,9 @@ use MarkupCarve\Carve\Util\StringUtil;
  * - Plain text email fallbacks
  * - Word count / reading time estimation
  */
-class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInterface
+class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInterface, ConversionDiagnosticCollector
 {
+    use ConversionDiagnosticCollectorTrait;
     use RenderLossCollectorTrait;
     use AbbreviationBudgetTrait;
     use DerivedLabelTrait;
@@ -162,10 +168,6 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
     {
         return $this->softBreakMode;
     }
-
-    /**
-     * Every abbreviation definition the author wrote, as source lines.
-     */
 
     /**
      * The first private-use code point this target's definition placeholder
@@ -333,7 +335,7 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
         // ordinary space in plain text. Done after trimming so placeholder-derived
         // leading indentation (e.g. in a line block) survives. A literal U+00A0 in
         // the author's text is left intact.
-        return str_replace("\u{E000}", ' ', $text);
+        return str_replace("\0", ' ', $text);
     }
 
     protected function renderNode(Node $node): string
@@ -366,6 +368,7 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
             return match (true) {
                 $node instanceof Document => $this->renderChildren($node),
                 $node instanceof Div => $this->renderDiv($node),
+                $node instanceof Section => $this->renderChildren($node),
                 $node instanceof AbbreviationDefinition
                 => $this->renderAbbreviationDefinition($node),
                 $node instanceof Paragraph => $this->renderParagraph($node),
@@ -412,7 +415,11 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
                 => $this->stripControls($node->getAlt()) . "\n\n",
                 $node instanceof Image => $this->stripControls($node->getAlt()),
                 $node instanceof Mention => $this->renderMention($node),
+                // No Citations extension: the verbatim raw rather than
+                // nothing, as carve-js and carve-rs emit here (#2289).
+                $node instanceof CitationGroup => $node->getRaw(),
                 $node instanceof Link => $this->renderLink($node),
+                $node instanceof Ruby => $this->renderRuby($node),
                 $node instanceof Delete => '~' . $this->renderChildren($node) . '~',
                 $node instanceof Substitution => '~' . $this->renderChildren($node->getOld()) . '~' . $this->renderChildren($node->getNew()),
                 $node instanceof Symbol => ':' . $this->stripControls($node->getName()) . ':',
@@ -422,6 +429,7 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
                 $node instanceof FootnoteRef => '[' . $this->stripControls($node->getLabel()) . ']',
                 $node instanceof HeadingRef => $this->renderHeadingRef($node),
                 $node instanceof CaptionNumber => $node->getNumber() === null ? '#' : (string)$node->getNumber(),
+                $node instanceof NonBreakingSpace => "\0",
                 $node instanceof SoftBreak => $this->softBreakMode === SoftBreakMode::Space ? ' ' : "\n",
                 $node instanceof HardBreak => "\n",
                 $node instanceof RawInline => $this->dropRaw($node, 'inline'),
@@ -521,9 +529,17 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
         $target = $node->getTargetId();
         // Exact match first, then a case-insensitive fallback (matches HtmlRenderer).
         $id = $this->headingIdTracker->findIdCaseInsensitive($target);
-        $label = $id === null ? null : $this->headingIdTracker->getTextForId($id, $this->smartTypography);
+        if ($id === null) {
+            return '</#' . $this->stripControls($target) . '>';
+        }
 
-        if ($id === null || $label === null) {
+        // Ask the budget before doing the work it would reject (carve-php#2647).
+        if (!$this->labelExpansionStillAffordable($id)) {
+            return $this->stripControls($target);
+        }
+
+        $label = $this->headingIdTracker->getTextForId($id, $this->smartTypography);
+        if ($label === null) {
             return '</#' . $this->stripControls($target) . '>';
         }
 
@@ -544,7 +560,7 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
             ? $this->stripControls($label)
             : $this->renderDerivedLabel($nodes);
 
-        return $this->chargeExpansion($rendered) ? $rendered : $this->stripControls($target);
+        return $this->chargeLabelExpansion($id, $rendered) ? $rendered : $this->stripControls($target);
     }
 
     protected function renderChildren(Node $node): string
@@ -555,6 +571,24 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
         }
 
         return $text;
+    }
+
+    protected function renderRuby(Ruby $node): string
+    {
+        $this->recordRubyFlattened($node);
+        $out = '';
+        foreach ($node->getPairs() as $pair) {
+            foreach ($pair['base'] as $base) {
+                $out .= $this->renderNode($base);
+            }
+            $out .= '(';
+            foreach ($pair['annotation'] as $annotation) {
+                $out .= $this->renderNode($annotation);
+            }
+            $out .= ')';
+        }
+
+        return $out;
     }
 
     /**
@@ -569,7 +603,7 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
             $text .= $this->renderNode($node);
         }
 
-        return str_replace("\u{E000}", ' ', $text);
+        return str_replace("\0", ' ', $text);
     }
 
     protected function renderParagraph(Paragraph $node): string
@@ -621,7 +655,7 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
             $prefix .= $this->stripControls($label) . "\n\n";
         }
 
-        return $prefix . $this->stripControls($node->getContent()) . "\n\n";
+        return $prefix . $this->stripControls(CodePayload::joinedLines($node->getContent())) . "\n\n";
     }
 
     /**
@@ -643,16 +677,8 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
 
         foreach ($node->getChildren() as $child) {
             if ($child instanceof Figure) {
-                $panelCaption = null;
-                $host = '';
-                foreach ($child->getChildren() as $part) {
-                    if ($part instanceof Caption) {
-                        $panelCaption = $part;
-                    } else {
-                        $host .= $this->renderNode($part);
-                    }
-                }
-                if ($panelCaption !== null) {
+                $host = implode('', array_map(\Closure::fromCallable([$this, 'renderNode']), $child->getTargets()));
+                foreach ($child->getCaptions() as $panelCaption) {
                     $output .= trim($this->renderChildren($panelCaption), StringUtil::TRIMMABLE_WHITESPACE) . "\n";
                 }
                 $output .= rtrim($host, "\n") . "\n\n";
@@ -666,54 +692,20 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
 
     protected function renderFigure(Figure $node): string
     {
-        $target = null;
-        foreach ($node->getChildren() as $child) {
-            if (!$child instanceof Caption) {
-                $target = $child;
-            }
-        }
+        $targets = $node->getTargets();
+        $target = $targets === [] ? null : $targets[count($targets) - 1];
         // The caption sits on its own line directly under the figure (`\n`),
         // matching carve-js / carve-rs; a blockquote target keeps the
         // blank-line separation.
         $sep = $target instanceof BlockQuote ? "\n\n" : "\n";
 
-        $output = '';
-        foreach ($node->getChildren() as $child) {
-            if ($child instanceof Caption) {
-                $output = rtrim($output, "\n") . $sep . rtrim($this->renderChildren($child), StringUtil::TRIMMABLE_WHITESPACE) . "\n\n";
-            } else {
-                $output .= $this->renderNode($child);
-            }
+        $output = implode('', array_map(\Closure::fromCallable([$this, 'renderNode']), $targets));
+        foreach ($node->getCaptions() as $caption) {
+            $output = rtrim($output, "\n") . $sep . rtrim($this->renderChildren($caption), StringUtil::TRIMMABLE_WHITESPACE) . "\n\n";
         }
 
         return $output;
     }
-
-    /**
-     * Drop the control characters this target does NOT emit.
-     *
-     * PART 9 §29 C0 CONTROLS ON THE RENDER TARGETS: after
-     * markup-carve/carve#963 the whitespace of the language is exactly U+0020,
-     * U+0009, U+000A and U+000D, and every OTHER C0 control - U+0000..U+0008,
-     * U+000B, U+000C, U+000E..U+001F - is ordinary CONTENT. PART 9 §29 T3 has the plain-text target EMIT the class, following the Markdown target: plain text is a text SERIALIZATION rather than a terminal format, so it takes the fidelity answer and not the device answer (§29 T3 records that half as a judgement rather than a measurement). A target that
-     * deletes it is lossy in the way markup-carve/carve#817 rejected for the
-     * wire, and the reason first offered for the strip - that a Markdown reader
-     * reclassifies these characters as whitespace - was measured against the
-     * CommonMark reference implementation and markdown-it in three modes and did
-     * not hold: all four keep them, and `-<VT>item` opens no list in any of them.
-     *
-     * WHAT STILL GOES. U+000D is WHITESPACE, not content, so it is stripped like
-     * the other whitespace this writer normalizes. DEL (U+007F) and the C1
-     * controls U+0080..U+009F stay stripped too: §29 T5 puts them outside that
-     * section, and this engine is deliberately the strict one there - CSI
-     * (U+009B) and OSC (U+009D) are single-character forms of the sequences §25
-     * exists to stop.
-     *
-     * The terminal target keeps its own broad strip; see
-     * AnsiRenderer::stripControls(). Narrowing THAT one would be a security
-     * regression, which is why the three targets spell this separately rather
-     * than sharing one function.
-     */
 
     /**
      * A lone image is a block-level image node, so it takes the block
@@ -805,10 +797,11 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
 
     protected function renderTable(Table $node): string
     {
+        $this->recordUnspellableTableSectionAttributes($node);
         $text = '';
         $layout = TableLayout::expand(
             $node,
-            fn (TableCell $cell): string => trim($this->renderChildren($cell), StringUtil::TRIMMABLE_WHITESPACE),
+            fn (TableCell $cell): string => trim($this->renderChildren($cell->hasBlockContent() ? TableCellBlockFlattener::flatten($cell) : $cell), StringUtil::TRIMMABLE_WHITESPACE),
         );
 
         foreach ($layout['rows'] as $row) {

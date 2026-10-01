@@ -5,12 +5,17 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\ProseMirror;
 
 use Closure;
+use MarkupCarve\Carve\Ast\OpaqueJsonPayloads;
 use MarkupCarve\Carve\Ast\PayloadDepth;
+use MarkupCarve\Carve\Ast\SourceSpan;
 use MarkupCarve\Carve\CarveConverter;
 use MarkupCarve\Carve\Extension\Frontmatter;
 use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
+use MarkupCarve\Carve\Node\Block\BlockExtension;
+use MarkupCarve\Carve\Node\Block\BlockNode;
 use MarkupCarve\Carve\Node\Block\BlockQuote;
 use MarkupCarve\Carve\Node\Block\Caption;
+use MarkupCarve\Carve\Node\Block\CitationDefinition;
 use MarkupCarve\Carve\Node\Block\CodeBlock;
 use MarkupCarve\Carve\Node\Block\Comment;
 use MarkupCarve\Carve\Node\Block\DefinitionDescription;
@@ -54,6 +59,8 @@ use MarkupCarve\Carve\Node\Inline\Math;
 use MarkupCarve\Carve\Node\Inline\Mention;
 use MarkupCarve\Carve\Node\Inline\RawInline;
 use MarkupCarve\Carve\Node\Inline\RawText;
+use MarkupCarve\Carve\Node\Inline\Ruby;
+use MarkupCarve\Carve\Node\Inline\SmallCaps;
 use MarkupCarve\Carve\Node\Inline\SoftBreak;
 use MarkupCarve\Carve\Node\Inline\Span;
 use MarkupCarve\Carve\Node\Inline\Strike;
@@ -194,15 +201,45 @@ class ProseMirrorToCarve
         $this->namelessMentions = new WeakMap();
 
         $rootAttrs = is_array($document['attrs'] ?? null) ? $document['attrs'] : [];
+        $content = $this->childrenOf($document);
+        $nodeDefinitions = [];
+        $beforeBody = false;
+        $seenBody = false;
+        $hasDefinitionNodes = false;
+        foreach ($content as $child) {
+            if (($child['type'] ?? null) !== 'carveAbbreviationDefinition') {
+                $seenBody = true;
+
+                continue;
+            }
+            if (!$hasDefinitionNodes) {
+                $beforeBody = !$seenBody;
+            }
+            $hasDefinitionNodes = true;
+            $definitionAttrs = is_array($child['attrs'] ?? null) ? $child['attrs'] : [];
+            $nodeDefinitions[] = [
+                'abbr' => self::asString($definitionAttrs['abbr'] ?? ''),
+                'expansion' => self::asString($definitionAttrs['expansion'] ?? ''),
+            ];
+        }
         $incomingAbbreviations = $rootAttrs['carveAbbreviations'] ?? [];
-        $this->incomingAbbreviations = is_array($incomingAbbreviations) ? array_filter(
-            $incomingAbbreviations,
-            'is_string',
-        ) : [];
+        $this->incomingAbbreviations = [];
+        if ($nodeDefinitions !== []) {
+            foreach ($nodeDefinitions as $definition) {
+                $this->incomingAbbreviations[$definition['abbr']] = $definition['expansion'];
+            }
+        } elseif (is_array($incomingAbbreviations)) {
+            $this->incomingAbbreviations = array_filter($incomingAbbreviations, 'is_string');
+        }
 
         $carveDocument = new Document();
-        foreach ($this->buildBlockPositionChildren($this->childrenOf($document)) as $node) {
+        foreach ($this->buildBlockPositionChildren($content) as $node) {
             $carveDocument->appendChild($node);
+        }
+        if ($nodeDefinitions !== []) {
+            $carveDocument->setAbbreviations($this->incomingAbbreviations);
+            $carveDocument->setAbbreviationDefinitions($nodeDefinitions);
+            $carveDocument->setAbbreviationsBeforeBody($beforeBody);
         }
 
         // After the tree is final, not while it is being built. A link mark
@@ -227,13 +264,11 @@ class ProseMirrorToCarve
         // key while their authored spelling stays on the node.
         $this->confirmLabelReferences($carveDocument, $this->collectLinkReferenceDefinitions($carveDocument));
 
-        // Restore document-level abbreviation definitions (carve-php#519). See
-        // the note in ProseMirrorRenderer::render(): without these the marks
-        // come back but the definitions do not, so the written source loses
-        // every expansion.
+        // Older editor documents carried definitions only in doc attrs. Read
+        // those when no definition nodes exist; new documents use the nodes.
         $attrs = $document['attrs'] ?? [];
         $abbreviations = is_array($attrs) ? $attrs['carveAbbreviations'] ?? null : null;
-        if (is_array($attrs) && is_array($abbreviations) && $abbreviations !== []) {
+        if ($nodeDefinitions === [] && is_array($attrs) && is_array($abbreviations) && $abbreviations !== []) {
             // Narrowed rather than asserted: the payload is decoded JSON, so
             // the values are whatever the caller sent. A non-string expansion
             // is not a definition, so it is skipped rather than coerced into
@@ -366,8 +401,9 @@ class ProseMirrorToCarve
     {
         /** @var array<string, mixed> $data */
         $data = json_decode($json, true, self::MAX_JSON_DEPTH, JSON_THROW_ON_ERROR);
+        $raw = json_decode($json, false, self::MAX_JSON_DEPTH, JSON_THROW_ON_ERROR);
 
-        return $this->convert($data);
+        return $this->convert(OpaqueJsonPayloads::restore($data, $raw));
     }
 
     /**
@@ -380,6 +416,35 @@ class ProseMirrorToCarve
         $name = $data['type'] ?? null;
         if (!is_string($name)) {
             throw new RuntimeException('Every ProseMirror node needs a string type');
+        }
+
+        if ($name === 'carveBlockExtension' && !isset($this->factories[$name])) {
+            $attrs = is_array($data['attrs'] ?? null) ? $data['attrs'] : [];
+            $extensionName = $attrs['name'] ?? null;
+            $version = $attrs['version'] ?? null;
+            $payload = isset($attrs['payload'])
+                ? $this->stringKeyedObject($attrs['payload'], 'carveBlockExtension payload must be an object')
+                : null;
+            $children = $this->childrenOf($data);
+            if (
+                !is_string($extensionName) || $extensionName === ''
+                || ($version !== null && !is_string($version))
+                || count($children) !== 1
+            ) {
+                throw new RuntimeException('carveBlockExtension needs a name and exactly one fallback block');
+            }
+            $fallback = $this->buildBlock($children[0]);
+            if (!$fallback instanceof BlockNode) {
+                throw new RuntimeException('carveBlockExtension fallback must be a block');
+            }
+            $extension = new BlockExtension($extensionName, $fallback, $version);
+            if ($payload !== null && !is_string($payload['format'] ?? null)) {
+                throw new RuntimeException('carveBlockExtension payload needs a format');
+            }
+            $extension->setPayload($payload);
+            $this->applyAttributes($extension, $data);
+
+            return $extension;
         }
 
         // A figure's SHORT caption is state, not a child, so the generic child
@@ -433,6 +498,7 @@ class ProseMirrorToCarve
         // on the table as state.
         if ($name === 'carveCaption') {
             $caption = new Caption();
+            $this->applyAttributes($caption, $data);
             foreach ($this->childrenOf($data) as $child) {
                 foreach ($this->buildInlines($child) as $built) {
                     $caption->appendChild($built);
@@ -445,6 +511,7 @@ class ProseMirrorToCarve
         // The renderer hoists Carve sections into this wrapper; unwrap it.
         if ($name === 'carveSection') {
             $section = new Section();
+            $this->applyAttributes($section, $data);
             foreach ($this->buildBlockPositionChildren($this->childrenOf($data)) as $built) {
                 $section->appendChild($built);
             }
@@ -480,7 +547,7 @@ class ProseMirrorToCarve
             return $node;
         }
 
-        $inline = in_array($node->getType(), ['paragraph', 'heading', 'definition_term', 'caption'], true);
+        $inline = in_array($node->getType(), ['paragraph', 'heading', 'definition_term', 'caption', 'citation_definition'], true);
         if ($inline) {
             $inlines = [];
             foreach ($this->childrenOf($data) as $child) {
@@ -836,6 +903,10 @@ class ProseMirrorToCarve
             return false;
         }
 
+        if ($name === 'carveBlockExtension' && !isset($this->factories[$name])) {
+            return true;
+        }
+
         $node = $this->instantiate($name, $data);
 
         return !($node instanceof InlineNode);
@@ -867,9 +938,7 @@ class ProseMirrorToCarve
                 && !isset(self::CONTENT_BEARING_MARKS[$node->getType()]);
 
             if ($previous !== null && $mergeable && SchemaMap::isSameMark($previous, $node)) {
-                foreach ($node->getChildren() as $child) {
-                    $previous->appendChild($child);
-                }
+                $previous->setChildren(array_merge($previous->getChildren(), $node->getChildren()));
                 // Recurse so nested runs inside the merged element coalesce too.
                 $this->replaceChildren($previous, $this->mergeAdjacentMarks($previous->getChildren()));
 
@@ -887,20 +956,14 @@ class ProseMirrorToCarve
     }
 
     /**
-     * Swap a node's children for a rebuilt list. Node exposes append and remove
-     * rather than a bulk setter, so the old ones are removed first.
+     * Swap a node's children for a rebuilt list.
      *
      * @param \MarkupCarve\Carve\Node\Node $node
      * @param array<\MarkupCarve\Carve\Node\Node> $children
      */
     protected function replaceChildren(Node $node, array $children): void
     {
-        foreach ($node->getChildren() as $existing) {
-            $node->removeChild($existing);
-        }
-        foreach ($children as $child) {
-            $node->appendChild($child);
-        }
+        $node->setChildren($children);
     }
 
     /**
@@ -934,6 +997,52 @@ class ProseMirrorToCarve
             );
 
             return [$this->wrapInMarks($node, $data['marks'] ?? [])];
+        }
+
+        if ($name === 'carveRuby') {
+            if (($data['content'] ?? []) !== []) {
+                throw new RuntimeException('carveRuby is an atom; its content belongs in pairs');
+            }
+            $attrs = is_array($data['attrs'] ?? null) ? $data['attrs'] : [];
+            $wirePairs = $attrs['pairs'] ?? null;
+            if (!is_array($wirePairs) || $wirePairs === []) {
+                throw new RuntimeException('carveRuby needs a non-empty pairs array');
+            }
+            $pairs = [];
+            foreach ($wirePairs as $wirePair) {
+                if (
+                    !is_array($wirePair) || !is_array($wirePair['base'] ?? null)
+                    || !is_array($wirePair['annotation'] ?? null)
+                ) {
+                    throw new RuntimeException('carveRuby pair needs base and annotation arrays');
+                }
+                $pair = ['base' => [], 'annotation' => []];
+                foreach (['base', 'annotation'] as $side) {
+                    $wireInlines = $wirePair[$side];
+                    if (!is_array($wireInlines)) {
+                        throw new RuntimeException('carveRuby pair content must be inline nodes');
+                    }
+                    foreach ($wireInlines as $wireInline) {
+                        $inlineData = $this->stringKeyedObject($wireInline, 'carveRuby pair content must be inline nodes');
+                        foreach ($this->buildInlines($inlineData) as $built) {
+                            if (!$built instanceof InlineNode) {
+                                throw new RuntimeException('carveRuby pair content must be inline nodes');
+                            }
+                            $pair[$side][] = $built;
+                        }
+                    }
+                }
+                if ($pair['base'] === []) {
+                    throw new RuntimeException('carveRuby pair needs a non-empty base');
+                }
+                $pair['base'] = $this->mergeInlineMarks($pair['base']);
+                $pair['annotation'] = $this->mergeInlineMarks($pair['annotation']);
+                $pairs[] = $pair;
+            }
+            $ruby = new Ruby($pairs);
+            $this->applyAttributes($ruby, $data);
+
+            return [$this->wrapInMarks($ruby, $data['marks'] ?? [])];
         }
 
         if ($name === 'text') {
@@ -990,6 +1099,17 @@ class ProseMirrorToCarve
 
         $node = $this->instantiate($name, $data);
         $this->applyAttributes($node, $data);
+        if (
+            $node instanceof RawInline || $node instanceof LiteralInline
+            || ($node instanceof Comment && $name === 'carveCommentInline')
+        ) {
+            $text = $this->editableTextContent($data);
+            if ($text !== null) {
+                $this->setState($node, 'content', $text);
+            }
+
+            return [$this->wrapInMarks($node, $data['marks'] ?? [])];
+        }
         if ($node instanceof Mention && isset($this->mentionsAsText[$node])) {
             return [$this->wrapInMarks(new Text($this->mentionsAsText[$node]), $data['marks'] ?? [])];
         }
@@ -1034,29 +1154,6 @@ class ProseMirrorToCarve
             $link->setAutolink(false);
         }
     }
-
-    /**
-     * Keep the heading-reference spelling only while the link still resolves by it.
-     *
-     * Same hazard as confirmAutolink(), one attribute over. A collapsed
-     * `[text][]` resolves against the heading whose RENDERED TEXT equals the
-     * label, and `ref` holds exactly that text. An editor that retypes the
-     * visible text has changed which heading the reference would find, so
-     * writing the authored `[old text][]` back would publish a reference to a
-     * heading the document no longer names - and silently discard the edit.
-     * The flag is therefore a HINT to be re-derived, not truth: when the text
-     * no longer matches, the link falls back to its inline form, which always
-     * renders correctly.
-     *
-     * The bound this leaves is deliberate rather than overlooked. An edit that
-     * changes only the MARKUP inside the label - unbolding `[*bold* heading][]`
-     * - keeps the rendered text, so the reference still resolves to the same
-     * heading and the authored markup is restored with it. That is a real loss
-     * of the edit, and it is the lesser of the two available ones: the
-     * alternative is writing `[bold heading](#bold-heading)`, which bakes a
-     * generated id into the source on every pass, which is the loss
-     * `Link::$fromHeadingReference` exists to prevent.
-     */
 
     /**
      * @param \MarkupCarve\Carve\Node\Node $node
@@ -1106,13 +1203,13 @@ class ProseMirrorToCarve
     /**
      * @param \MarkupCarve\Carve\Node\Node $node
      *
-     * @return array<string, string> label => href
+     * @return array<string, \MarkupCarve\Carve\Node\Block\LinkReferenceDefinition> label => definition
      */
     protected function collectLinkReferenceDefinitions(Node $node): array
     {
         $definitions = [];
         if ($node instanceof LinkReferenceDefinition) {
-            $definitions[LabelKey::normalize($node->getLabel())] = $node->getHref();
+            $definitions[LabelKey::normalize($node->getLabel())] = $node;
         }
 
         // Link definitions are last-wins after normalization, as on reparse.
@@ -1127,23 +1224,28 @@ class ProseMirrorToCarve
 
     /**
      * @param \MarkupCarve\Carve\Node\Node $node
-     * @param array<string, string> $definitions label => href
+     * @param array<string, \MarkupCarve\Carve\Node\Block\LinkReferenceDefinition> $definitions label => definition
      */
     protected function confirmLabelReferences(Node $node, array $definitions): void
     {
         if ($node instanceof Link && !$node->isFromHeadingReference() && $node->getReferenceLabel() !== null) {
-            $href = $definitions[LabelKey::normalize($node->getReferenceLabel())] ?? null;
+            $definition = $definitions[LabelKey::normalize($node->getReferenceLabel())] ?? null;
+            $href = $definition?->getHref();
             if ($href === null || $href !== $node->getDestination()) {
                 $this->setState($node, 'referenceLabel', null);
                 $this->setState($node, 'rawReferenceLabel', null);
             } else {
+                if (!$node->hasAttribute('class') && $definition->hasAttribute('class')) {
+                    $node->setClassList($definition->getClassList());
+                }
                 $this->confirmRawSpelling($node, (new HeadingIdTracker())->getPlainText($node));
             }
         }
 
         // An image resolves by the same definitions; its destination is `src`.
         if ($node instanceof Image && $node->getReferenceLabel() !== null) {
-            $href = $definitions[LabelKey::normalize($node->getReferenceLabel())] ?? null;
+            $definition = $definitions[LabelKey::normalize($node->getReferenceLabel())] ?? null;
+            $href = $definition?->getHref();
             if ($href === null || $href !== $node->getSource()) {
                 $this->setState($node, 'referenceLabel', null);
                 $this->setState($node, 'rawReferenceLabel', null);
@@ -1319,10 +1421,10 @@ class ProseMirrorToCarve
      */
     protected function emptyMarkNode(string $markType, array $markAttrs): Node
     {
-        if (!in_array($markType, ['link', 'carveSpan', 'carveAbbreviation', 'carveInsert', 'carveDelete'], true)) {
+        if (!in_array($markType, ['link', 'carveSpan', 'carveAbbreviation', 'carveInsert', 'carveDelete', 'carveSmallCaps'], true)) {
             throw new RuntimeException(sprintf(
                 'carveEmptyMark stands for a mark, and "%s" is not one the schema map names: '
-                    . 'expected link, carveSpan, carveAbbreviation, carveInsert or carveDelete',
+                    . 'expected link, carveSpan, carveAbbreviation, carveInsert, carveDelete or carveSmallCaps',
                 $markType,
             ));
         }
@@ -1363,8 +1465,8 @@ class ProseMirrorToCarve
         // The PRESERVATION nodes another bridge writes for a construct it has
         // no editable node for. They are on the wire (the map's
         // `preservationNodes`), not Carve types, and every path that can meet
-        // an inline node can meet one - a table cell among them, which is where
-        // three corpus documents still threw after the inline path learned it.
+        // an inline node can meet one. A table cell still threw after the
+        // inline path learned it.
         // Read from the map's own section rather than listed again here: the
         // map has THREE sections a bridge answers to, and a name restated in
         // code is a copy that stops being one the moment upstream adds a
@@ -1413,12 +1515,8 @@ class ProseMirrorToCarve
             $checked = self::asBool($itemAttrs['checked'] ?? false);
             $state = self::taskStateAttr($itemAttrs, $checked);
             $this->setState($node, 'taskMarker', $state ?? ($checked ? 'x' : ' '));
-        } elseif ($node instanceof Mention && $proseMirrorName === 'carveTag') {
-            // The name is the only place the flavor survives: the map resolves
-            // carveTag back to `mention`, and a Mention with no class reads as a
-            // link. carve-grammars sends this shape for every `#tag`, and
-            // without the class it came back spelled `@tag` - a different
-            // sigil, a different concept, and nothing reported.
+        } elseif ($node instanceof Mention && $carveType === 'tag') {
+            // A tag is a Mention with class `tag`; without it the node reads as a link.
             $this->setState($node, 'cssClass', 'tag');
         } elseif ($node instanceof Mention && $proseMirrorName === 'mention') {
             // The stock spelling brings the stock shape: tiptap's mention is an
@@ -1453,6 +1551,8 @@ class ProseMirrorToCarve
      *
      * @param \MarkupCarve\Carve\Node\Node $node
      * @param array<string, mixed> $data
+     *
+     * @throws \RuntimeException
      */
     protected function applyAttributes(Node $node, array $data): void
     {
@@ -1530,6 +1630,7 @@ class ProseMirrorToCarve
                     'spanMarker',
                     is_scalar($value) ? (string)$value : null,
                 ),
+                $node instanceof TableCell && $key === 'carveInheritedTextAlign' => true,
                 // An `alignment` on the wire IS the cell's own marker: the
                 // renderer publishes it only where the cell carries one, which
                 // is also how carve-rs reads it back. Recording that keeps the
@@ -1558,8 +1659,12 @@ class ProseMirrorToCarve
                 $node instanceof Math && $key === 'display' => $this->setState($node, 'display', self::asBool($value)),
                 $node instanceof Div && $key === 'label' => $this->setState($node, 'label', self::asString($value)),
                 $node instanceof Div && $key === 'title' => $this->setState($node, 'header', self::asString($value)),
+                $node instanceof Div && ($data['type'] ?? null) === 'carveDirective' && $key === 'kind' => true,
                 $node instanceof Div && $key === 'carveTyped' => $this->setState($node, 'typed', self::asBool($value)),
                 $node instanceof Div && $key === 'carveAttrs' => $this->applyCarveAttrs($node, $value),
+                $node instanceof BlockExtension && in_array($key, ['name', 'version', 'payload'], true) => true,
+                $node instanceof Caption && $key === 'short' => true,
+                $node instanceof Ruby && $key === 'pairs' => true,
                 $node instanceof Abbreviation && $key === 'title' => $this->setState($node, 'title', self::asString($value)),
                 $node instanceof InlineExtension && in_array($key, ['name', 'carveSource'], true) => $this->setState(
                     $node,
@@ -1585,14 +1690,25 @@ class ProseMirrorToCarve
                 $node instanceof LinkReferenceDefinition && $key === 'label' => $this->setState($node, 'label', self::asString($value)),
                 $node instanceof LinkReferenceDefinition && $key === 'href' => $this->setState($node, 'href', self::asString($value)),
                 $node instanceof LinkReferenceDefinition && $key === 'title' => $this->setState($node, 'title', self::asString($value)),
+                $node instanceof AbbreviationDefinition && $key === 'abbr' => $this->setState($node, 'abbr', self::asString($value)),
+                $node instanceof AbbreviationDefinition && $key === 'expansion' => $this->setState($node, 'expansion', self::asString($value)),
+                $node instanceof CitationDefinition && $key === 'key' => $this->setState($node, 'key', self::asString($value)),
                 $node instanceof Symbol && $key === 'name' => $this->setState($node, 'name', self::asString($value)),
                 // The editor keeps both halves as plain-text attrs; the node
                 // holds them as inline content (markup-carve/carve-php#2104).
-                $node instanceof Substitution && $key === 'oldText' => $this->fillSubstitutionHalf($node->getOld(), self::asString($value)),
-                $node instanceof Substitution && $key === 'newText' => $this->fillSubstitutionHalf($node->getNew(), self::asString($value)),
+                $node instanceof Substitution && $key === 'oldText' => !array_key_exists('old', $attrs)
+                    ? $this->fillSubstitutionHalf($node->getOld(), self::asString($value)) : true,
+                $node instanceof Substitution && $key === 'newText' => !array_key_exists('new', $attrs)
+                    ? $this->fillSubstitutionHalf($node->getNew(), self::asString($value)) : true,
+                $node instanceof Substitution && $key === 'old' => $this->fillSubstitutionHalfFromWire($node->getOld(), $value),
+                $node instanceof Substitution && $key === 'new' => $this->fillSubstitutionHalfFromWire($node->getNew(), $value),
+                $node instanceof BlockNode && $key === 'carvePos' => $this->setBlockPos($node, $value),
                 $node instanceof HeadingRef && $key === 'target' => $this->setState($node, 'targetId', self::asString($value)),
                 $node instanceof CitationGroup && $key === 'raw' => $this->setState($node, 'raw', self::asString($value)),
-                $node instanceof CitationGroup && $key === 'integral' => $this->setState($node, 'integral', self::asBool($value)),
+                // The group flag is the SUMMARY of its items (PART 12 §31), so
+                // it is not assigned - it is read down onto the items after
+                // this loop, once `items` has actually been applied.
+                $node instanceof CitationGroup && $key === 'integral' => true,
                 $node instanceof CitationGroup && $key === 'items' => $this->applyCitationItems($node, $value),
                 $node instanceof Mention && $key === 'cssClass' => $this->setState($node, 'cssClass', self::asString($value)),
                 $node instanceof Link && $key === 'carveReferenceDefinition' => true,
@@ -1619,6 +1735,11 @@ class ProseMirrorToCarve
                 continue;
             }
             if (($consumed[$key] ?? false) === true) {
+                continue;
+            }
+            if ($key === 'class' && is_array($value) && !$node instanceof Mention) {
+                $node->setClassList(array_values(array_filter($value, 'is_string')));
+
                 continue;
             }
             if (is_scalar($value)) {
@@ -1661,6 +1782,23 @@ class ProseMirrorToCarve
             if ($order !== []) {
                 $node->setAttributeOrder($order);
             }
+        }
+
+        if ($node instanceof Div && ($data['type'] ?? null) === 'carveDirective') {
+            $kind = $attrs['kind'] ?? null;
+            if (!is_string($kind) || !in_array($kind, Div::GENERATED_CONTENT_KINDS, true)) {
+                throw new RuntimeException('carveDirective needs a valid kind');
+            }
+            $node->setClassList(array_merge([$kind], $node->getClassList()));
+            $node->setTyped(true);
+        }
+
+        // The editor's whole-group `integral` is the authored `[+` shorthand, so
+        // it applies to every item that spells nothing of its own. Done here
+        // rather than in the loop above because the flag and `items` arrive in
+        // whichever order the editor stored them.
+        if ($node instanceof CitationGroup && self::asBool($attrs['integral'] ?? false)) {
+            $this->markCitationItemsIntegral($node);
         }
 
         // Older payloads did not carry whether a `carveDiv` was opened with a
@@ -1746,6 +1884,9 @@ class ProseMirrorToCarve
                     $item[$stringField] = $entry[$stringField];
                 }
             }
+            if (($entry['mode'] ?? null) === 'integral') {
+                $item['mode'] = 'integral';
+            }
             foreach (['number', 'useIndex'] as $integerField) {
                 if (is_int($entry[$integerField] ?? null)) {
                     $item[$integerField] = $entry[$integerField];
@@ -1773,6 +1914,30 @@ class ProseMirrorToCarve
         $node->setItems($items);
 
         return true;
+    }
+
+    /**
+     * Read a group's `integral` flag down onto the items that spell no mode.
+     *
+     * Only where NONE of them does: an editor that carries a per-item mode is
+     * the finer statement, and flattening it onto one value would lose the
+     * mixed group the field exists for.
+     */
+    private function markCitationItemsIntegral(CitationGroup $node): void
+    {
+        $items = $node->getItems();
+        foreach ($items as $item) {
+            if (array_key_exists('mode', $item)) {
+                return;
+            }
+        }
+
+        foreach ($items as &$item) {
+            $item['mode'] = 'integral';
+        }
+        unset($item);
+
+        $node->setItems($items);
     }
 
     /**
@@ -1841,11 +2006,6 @@ class ProseMirrorToCarve
     {
         return is_scalar($value) && (bool)$value;
     }
-
-    /**
-     * Node state lives in protected properties with no setters for most classes,
-     * so it is written by reflection - the same mechanism AstCodec decodes with.
-     */
 
     /**
      * Whether the payload carries children of its own, so a label attribute
@@ -2047,6 +2207,88 @@ class ProseMirrorToCarve
         return true;
     }
 
+    /**
+     * @throws \RuntimeException
+     */
+    private function fillSubstitutionHalfFromWire(SubstitutionHalf $half, mixed $value): bool
+    {
+        if (!is_array($value)) {
+            throw new RuntimeException('A substitution half must be an inline array');
+        }
+        $inlines = [];
+        foreach ($value as $wireInline) {
+            $data = $this->stringKeyedObject($wireInline, 'A substitution half must contain inline nodes');
+            foreach ($this->buildInlines($data) as $built) {
+                if (!$built instanceof InlineNode) {
+                    throw new RuntimeException('A substitution half must contain inline nodes');
+                }
+                $inlines[] = $built;
+            }
+        }
+        foreach ($half->getChildren() as $child) {
+            $half->removeChild($child);
+        }
+        foreach ($this->mergeInlineMarks($inlines) as $inline) {
+            $half->appendChild($inline);
+        }
+
+        return true;
+    }
+
+    private function setBlockPos(BlockNode $node, mixed $value): bool
+    {
+        if ($value === null) {
+            $node->setPos(null);
+
+            return true;
+        }
+        if (!is_array($value)) {
+            $this->droppedAttributes['carvePos'] = 'a source position must be an object with six integer coordinates';
+
+            return true;
+        }
+        $position = [];
+        foreach ($value as $key => $part) {
+            if (is_string($key)) {
+                $position[$key] = $part;
+            }
+        }
+        $span = SourceSpan::fromArray($position);
+        if ($span === null) {
+            $this->droppedAttributes['carvePos'] = 'a source position must contain six integer coordinates';
+
+            return true;
+        }
+        $node->setPos($span);
+
+        return true;
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     *
+     * @throws \RuntimeException
+     */
+    private function editableTextContent(array $data): ?string
+    {
+        $children = $data['content'] ?? null;
+        if ($children === null || $children === []) {
+            return null;
+        }
+        if (!is_array($children)) {
+            throw new RuntimeException('Editable inline content must contain text nodes');
+        }
+        $text = '';
+        foreach ($children as $child) {
+            if (!is_array($child) || ($child['type'] ?? null) !== 'text' || !is_string($child['text'] ?? null)) {
+                throw new RuntimeException('Editable inline content must contain text nodes');
+            }
+            $text .= $child['text'];
+        }
+
+        return $text;
+    }
+
     protected function setState(Node $node, string $property, mixed $value): bool
     {
         $reflection = new ReflectionClass($node);
@@ -2146,6 +2388,47 @@ class ProseMirrorToCarve
     }
 
     /**
+     * @throws \RuntimeException
+     *
+     * @return array<string, mixed>
+     */
+    private function stringKeyedObject(mixed $value, string $message): array
+    {
+        if (!is_array($value)) {
+            throw new RuntimeException($message);
+        }
+        $object = [];
+        foreach ($value as $key => $item) {
+            if (!is_string($key)) {
+                throw new RuntimeException($message);
+            }
+            $object[$key] = $item;
+        }
+
+        return $object;
+    }
+
+    /**
+     * @param list<\MarkupCarve\Carve\Node\Inline\InlineNode> $nodes
+     *
+     * @throws \RuntimeException
+     *
+     * @return list<\MarkupCarve\Carve\Node\Inline\InlineNode>
+     */
+    private function mergeInlineMarks(array $nodes): array
+    {
+        $merged = [];
+        foreach ($this->mergeAdjacentMarks($nodes) as $node) {
+            if (!$node instanceof InlineNode) {
+                throw new RuntimeException('Inline mark content must be inline nodes');
+            }
+            $merged[] = $node;
+        }
+
+        return $merged;
+    }
+
+    /**
      * @param array<string, mixed> $data
      *
      * @return array<int, array<string, mixed>>
@@ -2188,11 +2471,14 @@ class ProseMirrorToCarve
         'footnote_ref' => FootnoteRef::class,
         'footnote' => Footnote::class,
         'div' => Div::class,
+        'directive' => Div::class,
         'admonition' => Div::class,
+        'block_extension' => BlockExtension::class,
         'definition_list' => DefinitionList::class,
         'definition_term' => DefinitionTerm::class,
         'definition_description' => DefinitionDescription::class,
         'mention' => Mention::class,
+        'tag' => Mention::class,
         'inline_extension' => InlineExtension::class,
         'figure' => Figure::class,
         'figure_group' => FigureGroup::class,
@@ -2203,10 +2489,13 @@ class ProseMirrorToCarve
         'frontmatter' => Frontmatter::class,
         'raw_block' => RawBlock::class,
         'link_reference_definition' => LinkReferenceDefinition::class,
+        'abbreviation_def' => AbbreviationDefinition::class,
+        'citation_definition' => CitationDefinition::class,
         'inline_footnote' => InlineFootnote::class,
         'raw_inline' => RawInline::class,
         'literal_inline' => LiteralInline::class,
         'substitution' => Substitution::class,
+        'ruby' => Ruby::class,
         'symbol' => Symbol::class,
         'citation_group' => CitationGroup::class,
         'heading_ref' => HeadingRef::class,
@@ -2216,6 +2505,7 @@ class ProseMirrorToCarve
         'strike' => Strike::class,
         'code' => Code::class,
         'highlight' => Highlight::class,
+        'small_caps' => SmallCaps::class,
         'subscript' => Subscript::class,
         'superscript' => Superscript::class,
         'insert' => Insert::class,

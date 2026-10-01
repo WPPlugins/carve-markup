@@ -25,10 +25,13 @@ final class ReferenceShape
         'code_block' => ['content' => 'content', 'language' => 'lang'],
         'link' => ['destination' => 'href', 'title' => 'title', 'referenceLabel' => 'ref', 'rawReferenceLabel' => 'rawRef'],
         'image' => ['source' => 'src', 'alt' => 'alt', 'title' => 'title', 'referenceLabel' => 'ref', 'rawReferenceLabel' => 'rawRef'],
-        // The INLINE reference, which the reference calls `footnote_ref` and
-        // keys by `id`. The block definition is a different type and publishes
-        // `label` in PART 12 §7.
-        'footnote_ref' => ['label' => 'id'],
+        // The INLINE reference keys by `label`, the same name its `footnote`
+        // definition uses (carve#2213). It published `id` until that ruling,
+        // which the schema now forbids outright, and `attrs.id` - an authored
+        // `{#x}` rather than a lookup key - is why the old name was wrong.
+        // §11's decode carve-out for the old spelling is a MAY; carve-js and
+        // carve-rs both refuse it, and so does this map.
+        'footnote_ref' => ['label' => 'label'],
         // The reference calls a caption's number `n`, and the schema pins that
         // name with `additionalProperties: false` - publishing `number` is not a
         // cosmetic difference, it is invalid (carve-php#843).
@@ -76,6 +79,10 @@ final class ReferenceShape
         // `kind` is the admonition word (`::: warning`), which this engine keeps
         // as a class; `title` is the quoted opener.
         'admonition' => ['headerNodes' => 'title'],
+        // The schema gives a `directive` the same `title` an admonition has
+        // (CARVE-P12-057, carve#2247), so the quoted opener of a
+        // `::: toc "Contents"` publishes under the reference's name.
+        'directive' => ['headerNodes' => 'title'],
     ];
 
     /**
@@ -96,6 +103,9 @@ final class ReferenceShape
     public const TYPE_ALIASES = [
         'autolink' => 'link',
         'admonition' => 'div',
+        // A named container whose kind names generated content (CARVE-P12-057).
+        // Same class, same flag, a third wire name - see Div::directiveKind().
+        'directive' => 'div',
         // `#tag` is its own AST type in the reference, and this engine models it
         // as a Mention carrying a `tag` css class. A profile still classifies
         // both as `mention` - that is a TRUST CLASS, not the node's identity
@@ -138,6 +148,11 @@ final class ReferenceShape
      * @var array<string, array<string>>
      */
     public const INTERNAL_ONLY = [
+        // The extension's own data is OPAQUE (PART 12 §33), and the codec's
+        // reflection walk builds a node out of any nested array carrying a
+        // `type` key. A `{"type": "swimlane"}` inside a diagram spec is data, so
+        // `payload` is published and read by hand instead.
+        'block_extension' => ['extensionPayload'],
         // `user` / `name` carry the mention, and the css class says which of the
         // two it is. The destination is always empty (nothing links anywhere)
         // and the title never set, so both would publish noise the schema
@@ -155,14 +170,21 @@ final class ReferenceShape
         // The RAW marker stays internal - it holds `X` and the default `[ ]`.
         // What the author chose rides as `taskState`, published by the codec.
         'list_item' => ['taskMarker'],
-        'table_cell' => ['isHeader', 'rowspan', 'colspan', 'hasExplicitAlignment', 'hasExplicitVerticalAlignment'],
+        'table_cell' => ['isHeader', 'rowspan', 'colspan', 'hasExplicitAlignment', 'hasExplicitVerticalAlignment', 'blockContent'],
         'table_row' => ['isHeader'],
         // Fence width is a writer concern, recomputed when formatting.
-        'div' => ['typed', 'header'],
+        // `labelNodes` is the label READ AS THE INLINE RUN it is; the reference
+        // holds a label as text and scans it where it renders, so the nodes are
+        // this engine's own and the decoder reads them back off `label`.
+        'div' => ['typed', 'header', 'labelNodes'],
         // `typed` IS the type name on the wire; `header` is re-rendered from
         // `title`. `label` stays: the reference has it (`[Build]` on the opener
         // is authored content, verified against carve-js).
-        'admonition' => ['typed', 'header'],
+        'admonition' => ['typed', 'header', 'labelNodes'],
+        // `headerNodes` is NOT hidden here: the schema gained `directive.title`
+        // with carve#2247, so the quoted opener publishes through the field map
+        // above, the way an admonition's does.
+        'directive' => ['typed', 'header', 'labelNodes'],
         // `isAutolink` IS the type name on the wire; the single text child is
         // published as `text`.
         'autolink' => ['isAutolink', 'referenceLabel', 'title', 'fromHeadingReference'],
@@ -171,6 +193,9 @@ final class ReferenceShape
         // is told apart from one written on an attribute line above it, which
         // both land in `attrs.title`. A div's `header` is different: the
         // reference has no such field there, so that one stays internal.
+        //
+        // The payload's LINE COUNT needs no field either: `content` carries it,
+        // an all-blank payload being one newline per line (carve-php#2726).
         'code_block' => [],
         'link' => ['isAutolink', 'fromHeadingReference'],
         'thematic_break' => [],

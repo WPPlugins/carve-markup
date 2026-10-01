@@ -13,6 +13,7 @@ use WP_Post;
 use WP_Query;
 use WpCarve\Admin\BulkMigrate;
 use WpCarve\Admin\ImportExport;
+use WpCarve\Admin\MediaPicker;
 use WpCarve\Admin\PostEditor;
 use WpCarve\Admin\PostMode;
 use WpCarve\Admin\SettingsPage;
@@ -373,6 +374,7 @@ class Plugin
     {
         $asset = WPCARVE_DIR . 'assets/blocks/carve/index.asset.php';
         $deps = ['wp-blocks', 'wp-element', 'wp-block-editor', 'wp-components', 'wp-i18n'];
+        MediaPicker::enqueue();
         $ver = WPCARVE_VERSION;
         if (is_readable($asset)) {
             $data = require $asset;
@@ -423,6 +425,8 @@ class Plugin
             $deps[] = 'wpcarve-engine';
         }
 
+        $deps[] = MediaPicker::HANDLE;
+        $deps[] = InlineToggle::register();
         wp_enqueue_script(
             'wpcarve-editor',
             WPCARVE_URL . 'assets/blocks/carve/index.js',
@@ -684,7 +688,7 @@ class Plugin
 
         // Comment toolbar (independent of whether the post itself is Carve).
         if (Settings::get('enable_comments') && comments_open()) {
-            wp_enqueue_script('wpcarve-comment-toolbar', WPCARVE_URL . 'assets/js/comment-toolbar.js', [], $this->assetVersion('assets/js/comment-toolbar.js'), true);
+            wp_enqueue_script('wpcarve-comment-toolbar', WPCARVE_URL . 'assets/js/comment-toolbar.js', [InlineToggle::register()], $this->assetVersion('assets/js/comment-toolbar.js'), true);
             wp_localize_script('wpcarve-comment-toolbar', 'wpCarveComment', [
                 'previewUrl' => rest_url('carve/v1/preview-comment'),
                 'previewLabel' => __('Preview', 'carve-markup'),
@@ -692,6 +696,8 @@ class Plugin
                 'emptyText' => __('Nothing to preview yet.', 'carve-markup'),
                 'loadingText' => __('Rendering preview…', 'carve-markup'),
                 'errorText' => __('Preview failed - please try again.', 'carve-markup'),
+                'linkUrlLabel' => __('Link URL', 'carve-markup'),
+                'linkTextLabel' => __('Link text', 'carve-markup'),
             ]);
         }
 

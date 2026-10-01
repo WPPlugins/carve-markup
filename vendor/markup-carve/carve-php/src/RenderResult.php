@@ -10,6 +10,7 @@ final class RenderResult
      * @param string $value
      * @param list<array<string, mixed>> $losses
      * @param bool $truncated
+     * @param array<string, int> $lossCounts
      * @param int $totalLosses
      */
     public function __construct(
@@ -29,6 +30,10 @@ final class RenderResult
          * @readonly
          */
         public bool $truncated,
+        /**
+         * @readonly
+         */
+        public array $lossCounts = [],
     ) {
     }
 

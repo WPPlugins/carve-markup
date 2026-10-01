@@ -58,10 +58,10 @@
 	font-size: 11px;
 	line-height: 1.4;
 	padding: 1px 4px;
-	border: 1px solid rgba(255, 255, 255, 0.25);
+	border: 1px solid var(--wpcarve-code-picker-border, rgba(255, 255, 255, 0.25));
 	border-radius: 4px;
-	background: rgba(0, 0, 0, 0.35);
-	color: #fff;
+	background: var(--wpcarve-code-picker-background, rgba(0, 0, 0, 0.35));
+	color: var(--wpcarve-code-picker-color, #fff);
 	opacity: 0.55;
 	transition: opacity 0.15s ease;
 	cursor: pointer;
@@ -589,6 +589,7 @@ body[data-wpcarve-document-mode="split"] .wpcarve-scroll-sync {
 /* Code blocks: readable defaults (mermaid and slides reset these below). */
 .wpcarve pre:not(.mermaid),
 .wpcarve-preview pre:not(.mermaid) {
+	position: relative;
 	margin: 1em 0;
 	padding: 1em;
 	font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
@@ -652,15 +653,72 @@ body[data-wpcarve-document-mode="split"] .wpcarve-scroll-sync {
 	height: auto;
 }
 
+/* A block image - one the engine promotes out of its paragraph because blank
+   lines separate it - is still an inline element by default, so it sits beside
+   its neighbour exactly like an inline one and the structural distinction is
+   invisible. `li` and `dd` are left out on purpose: a tight item puts inline
+   content directly in them, so a direct `img` child there can be either kind
+   and CSS cannot tell which. The margin is the separation: the paragraph it was
+   promoted out of carried one, a bare `img` carries none. Bottom-only, so a
+   first child adds nothing above itself and the `> :last-child` rules already
+   in this file clear the trailing gap; `1em` rather than a fixed pixel or rem
+   value because the paragraphs here have no margin rule of their own and take
+   the UA's `1em`. `video` is inline by default too and survives `wp_kses` in
+   post context, so it takes the same treatment. */
+.wpcarve > :is(img, video),
+.wpcarve-preview > :is(img, video),
+.wpcarve :is(section, blockquote, aside, div, figure) > :is(img, video),
+.wpcarve-preview :is(section, blockquote, aside, div, figure) > :is(img, video) {
+	display: block;
+	margin-block: 0 1em;
+}
+
+/* A figcaption follows its image directly and the figure carries the block
+   rhythm itself, so the trailing margin would only push a caption away from
+   what it captions. */
+.wpcarve figure > :is(img, video),
+.wpcarve-preview figure > :is(img, video) {
+	margin-block: 0;
+}
+
 /* Inline marks: highlight (=..=), insert ({+..+}), delete ({-..-}). Soft,
    GitHub/CriticMarkup-style chips rather than the loud browser defaults. */
+
+/* The highlight carries its own ink, not the theme's: `color: inherit` over a
+   fixed light wash computes 1.01:1 on a dark theme. Its own token pair rather
+   than --carve-accent, so a highlight does not read as an admonition chip. */
 .wpcarve mark,
 .wpcarve-preview mark {
-	background: #fff8c5;
-	color: inherit;
+	--carve-highlight-background: #fff8c5;
+	--carve-highlight-ink: #1f2328;
+	background: var(--carve-highlight-background);
+	color: var(--carve-highlight-ink);
 	padding: 0.05em 0.2em;
 	border-radius: 3px;
 }
+
+/* A nested inline mark sets its own color, which on the highlight's wash is
+   somebody else's palette: `=mark with {+ins+}=` and a link inside a highlight
+   are both core syntax. The highlight's ink wins inside the highlight. */
+.wpcarve mark :is(a, del, ins),
+.wpcarve-preview mark :is(a, del, ins) {
+	color: inherit;
+}
+
+@media (prefers-color-scheme: dark) {
+:root:not([data-theme="light"]) .wpcarve mark,
+:root:not([data-theme="light"]) .wpcarve-preview mark {
+		--carve-highlight-background: #4a3a0a;
+		--carve-highlight-ink: #ffe9a8;
+	}
+}
+
+/* Site toggle forces dark regardless of the OS preference. */
+:root[data-theme="dark"] .wpcarve mark,
+:root[data-theme="dark"] .wpcarve-preview mark {
+		--carve-highlight-background: #4a3a0a;
+		--carve-highlight-ink: #ffe9a8;
+	}
 
 .wpcarve ins,
 .wpcarve-preview ins {
@@ -1096,7 +1154,7 @@ body[data-wpcarve-document-mode="split"] .wpcarve-scroll-sync {
 }
 
 /* Title / filename header bar (data-title from the preceding attribute line). */
-.wpcarve pre[data-title] {
+.wpcarve pre:not(.mermaid, .graphviz, .wavedrom, .abc, .plantuml):is([title], [data-title]) {
 	padding-top: 2.75em;
 }
 
@@ -1114,9 +1172,26 @@ body[data-wpcarve-document-mode="split"] .wpcarve-scroll-sync {
 	padding: 0.5em 1em;
 	font-size: 0.85em;
 	font-weight: 600;
-	color: #57606a;
-	background: #e6e8eb;
-	border-bottom: 1px solid #d0d7de;
+	color: var(--wpcarve-code-title-color, #57606a);
+	background: var(--wpcarve-code-title-background, #e6e8eb);
+	border-bottom: 1px solid var(--wpcarve-code-title-border, #d0d7de);
+	border-radius: 6px 6px 0 0;
+}
+
+/* Plain renderer output keeps a quoted fence title in the standard title
+   attribute. Enhanced blocks copy it to their wrapper; editor previews do not. */
+.wpcarve pre:not(.mermaid, .graphviz, .wavedrom, .abc, .plantuml)[title]:not([data-title])::before {
+	content: attr(title);
+	position: absolute;
+	top: 0;
+	right: 0;
+	left: 0;
+	padding: 0.5em 1em;
+	font-size: 0.85em;
+	font-weight: 600;
+	color: var(--wpcarve-code-title-color, #57606a);
+	background: var(--wpcarve-code-title-background, #e6e8eb);
+	border-bottom: 1px solid var(--wpcarve-code-title-border, #d0d7de);
 	border-radius: 6px 6px 0 0;
 }
 
@@ -1135,8 +1210,8 @@ body[data-wpcarve-document-mode="split"] .wpcarve-scroll-sync {
 	line-height: 1.3;
 	letter-spacing: 0.06em;
 	text-transform: uppercase;
-	color: #6b7280;
-	background: #eceff2;
+	color: var(--wpcarve-code-language-color, #6b7280);
+	background: var(--wpcarve-code-language-background, #eceff2);
 	border-radius: 4px;
 	pointer-events: none;
 	transition: opacity 0.15s ease;
@@ -1149,12 +1224,37 @@ body[data-wpcarve-document-mode="split"] .wpcarve-scroll-sync {
 
 /* Wrapped blocks: the wrapper renders the chrome, the pre's own copies off. */
 .wpcarve .wpcarve-codewrap pre[data-title]::before,
+.wpcarve .wpcarve-codewrap pre[title]::before,
 .wpcarve .wpcarve-codewrap pre[data-lang]::after {
 	content: none;
 }
 
 .wpcarve .wpcarve-codewrap[data-lang]:hover::after {
 	opacity: 0;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root:not([data-theme="light"]) {
+		--wpcarve-code-title-color: #aab4be;
+		--wpcarve-code-title-background: #21262d;
+		--wpcarve-code-title-border: #30363d;
+		--wpcarve-code-language-color: #aab4be;
+		--wpcarve-code-language-background: #30363d;
+		--wpcarve-code-picker-color: #aab4be;
+		--wpcarve-code-picker-background: #30363d;
+		--wpcarve-code-picker-border: #484f58;
+	}
+}
+
+:root[data-theme="dark"] {
+	--wpcarve-code-title-color: #aab4be;
+	--wpcarve-code-title-background: #21262d;
+	--wpcarve-code-title-border: #30363d;
+	--wpcarve-code-language-color: #aab4be;
+	--wpcarve-code-language-background: #30363d;
+	--wpcarve-code-picker-color: #aab4be;
+	--wpcarve-code-picker-background: #30363d;
+	--wpcarve-code-picker-border: #484f58;
 }
 
 /* ---- Torchlight / Phiki highlighted output ---- */
@@ -1165,26 +1265,41 @@ body[data-wpcarve-document-mode="split"] .wpcarve-scroll-sync {
    `<html data-theme="dark|light">` convention. */
 @media (prefers-color-scheme: dark) {
 	:root:not([data-theme="light"]) .wpcarve pre code.phiki-themes,
-	:root:not([data-theme="light"]) .wpcarve pre code.phiki-themes span {
+	:root:not([data-theme="light"]) .wpcarve pre code.phiki-themes span:not(.diff-marker) {
 		color: var(--phiki-dark-color) !important;
+	}
+
+	/* A diff row's wash is the row's own background, so nothing inside the row
+	   may repaint over it: not the marker, not the gutter, and not the syntax
+	   token spans, which cover the code itself. Only non-diff lines take the
+	   editor background, matching the `.line:not(.diff)` rule below. */
+	:root:not([data-theme="light"]) .wpcarve pre code.phiki-themes,
+	:root:not([data-theme="light"]) .wpcarve pre code.phiki-themes .line:not(.diff) span:not(.diff-marker):not(.line-number) {
 		background-color: var(--phiki-dark-background-color) !important;
 	}
 
 	/* Annotated lines ([tl! highlight] / ++ / --) carry their dark line
 	   background as --phiki-dark-background on the .line div; lines without
-	   the variable fall back to transparent (invalid var() unsets). */
-	:root:not([data-theme="light"]) .wpcarve pre code.phiki-themes .line {
+	   the variable fall back to transparent (invalid var() unsets). A `{.diff}`
+	   row is excluded: its marker is stripped before the engine runs, so it
+	   never carries the variable and this rule would unset the wash that
+	   pre.has-diff gives it. */
+	:root:not([data-theme="light"]) .wpcarve pre code.phiki-themes .line:not(.diff) {
 		background-color: var(--phiki-dark-background) !important;
 	}
 }
 
 :root[data-theme="dark"] .wpcarve pre code.phiki-themes,
-:root[data-theme="dark"] .wpcarve pre code.phiki-themes span {
+:root[data-theme="dark"] .wpcarve pre code.phiki-themes span:not(.diff-marker) {
 	color: var(--phiki-dark-color) !important;
+}
+
+:root[data-theme="dark"] .wpcarve pre code.phiki-themes,
+:root[data-theme="dark"] .wpcarve pre code.phiki-themes .line:not(.diff) span:not(.diff-marker):not(.line-number) {
 	background-color: var(--phiki-dark-background-color) !important;
 }
 
-:root[data-theme="dark"] .wpcarve pre code.phiki-themes .line {
+:root[data-theme="dark"] .wpcarve pre code.phiki-themes .line:not(.diff) {
 	background-color: var(--phiki-dark-background) !important;
 }
 

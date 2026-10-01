@@ -8,11 +8,13 @@ trait EscapesCarveConstructs
 {
     protected function quoteAttributeValue(string $value): string
     {
-        if (preg_match('/^[^\s"\'{}]+$/u', $value) === 1) {
+        // `\|` is the only pipe a table row's cell cut leaves in place
+        // ([CARVE-P2-019]), so a pipe is escaped wherever the value sits.
+        if (preg_match('/^[^\s"\'{}|]+$/u', $value) === 1) {
             return $value;
         }
 
-        return '"' . str_replace(['\\', '"'], ['\\\\', '\\"'], $value) . '"';
+        return '"' . str_replace(['\\', '"', '|'], ['\\\\', '\\"', '\\|'], $value) . '"';
     }
 
     /**
@@ -288,7 +290,7 @@ trait EscapesCarveConstructs
         }
 
         if (!str_contains($bareHandled, '#')) {
-            $line = $this->escapeUnlessAlreadyEscaped('/(?<![A-Za-z0-9&])(?<!(?<!\\\\)\{)#(?=[A-Za-z0-9-])/', $line);
+            $line = $this->escapeUnlessAlreadyEscaped('/(?<![A-Za-z0-9])(?<!(?<!\\\\)\{)#(?=[A-Za-z0-9-])/', $line);
         }
 
         if (!str_contains($bareHandled, '@')) {
@@ -323,6 +325,11 @@ trait EscapesCarveConstructs
         return $line;
     }
 
+    protected function restoreNumericReferenceHashes(string $text): string
+    {
+        return preg_replace('/&\\\\#(?=(?:[0-9]+|[xX][0-9A-Fa-f]+);)/', '&#', $text) ?? $text;
+    }
+
     /**
      * Escape the colon of a `:name` the text ends on, for a following node
      * whose spelling opens with `[` (markup-carve/carve#2068).
@@ -336,13 +343,6 @@ trait EscapesCarveConstructs
 
         return substr($text, 0, $colon) . '\\' . substr($text, $colon);
     }
-
-    /**
-     * The braced delimiters as a regex character class, minus any the caller
-     * converts itself.
-     *
-     * @param string $handled Literal characters the caller owns.
-     */
 
     /**
      * Escape the opening brace of every braced pair that is not escaped already.

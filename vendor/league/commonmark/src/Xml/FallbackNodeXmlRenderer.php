@@ -59,6 +59,9 @@ final class FallbackNodeXmlRenderer implements XmlNodeRendererInterface
 
         $reflClass = new \ReflectionClass($node);
         foreach ($reflClass->getProperties() as $property) {
+            if (PHP_VERSION_ID < 80100) {
+                $property->setAccessible(true);
+            }
             if (\in_array($property->getDeclaringClass()->getName(), [Node::class, AbstractBlock::class, AbstractInline::class], true)) {
                 continue;
             }
