@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Performance;
 
+use MarkupCarve\Carve\Parser\BlockGrammar;
 use MarkupCarve\Carve\Parser\LabelKey;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
 use MarkupCarve\Carve\Util\StringUtil;
@@ -57,6 +58,11 @@ final class BorrowedHtmlLayout
      * @var int
      */
     private const MAX_SOURCE_BYTES = 65536;
+
+    /**
+     * @var string
+     */
+    private const INLINE_MARKERS = '*/`[';
 
     /**
      * @param string $source
@@ -128,17 +134,49 @@ final class BorrowedHtmlLayout
 
     private function eligibleSource(string $source, bool $streaming): bool
     {
-        return ($streaming || strlen($source) <= self::MAX_SOURCE_BYTES)
-            && preg_match('/[^\x00-\x7F]|[\x00\x09\x0B\x0C\x0D]/', $source) !== 1
+        return ($streaming || strlen($source) <= self::MAX_SOURCE_BYTES || $this->largePlainSource($source))
+            && $this->eligibleText($source)
             && !str_starts_with($source, '---')
             && !str_contains($source, '[^')
             && !str_contains($source, '^[')
             && !str_contains($source, '[@')
             && !str_contains($source, '</#')
-            && !str_contains($source, '![')
             && !str_contains($source, '%%')
             && !str_contains($source, ':::')
-            && preg_match('/(?:^|\n)( *)- [^\n]*\n\n(?:\n)*\1- /', $source) !== 1;
+            && preg_match('/(?:^|\n)( *)([-*]) [^\n]*\n\n(?:\n)*\1\2 /', $source) === 0;
+    }
+
+    private function simpleImage(string $text): ?string
+    {
+        if (preg_match('/^!\[([A-Za-z0-9 ,.&-]*)\]\(([A-Za-z0-9:\/?#&=._%+-]+)\)$/D', $text, $match) !== 1) {
+            return null;
+        }
+        $label = $match[1];
+        $url = $match[2];
+        if (trim($label) !== $label || str_contains($label, '--') || str_contains($label, '...')) {
+            return null;
+        }
+        if (!$this->safeUrl($url) && preg_match('#^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$#D', $url) !== 1) {
+            return null;
+        }
+
+        return '<img src="' . $this->escapeAttribute($url) . '" alt="' . $this->escapeAttribute($label) . '">';
+    }
+
+    private function eligibleText(string $source): bool
+    {
+        if (preg_match('/[^\x00-\x7F]|[\x00\x09\x0B\x0C\x0D]/', $source) === 0) {
+            return true;
+        }
+
+        return strpbrk($source, "\x00\t\v\f\r*/_`[\"'") === false
+            && preg_match('/[^\x00-\x7F\p{L}\p{M}\p{N}]/u', $source) === 0;
+    }
+
+    private function largePlainSource(string $source): bool
+    {
+        // Keep the size budget for recursive layouts; larger plain paragraphs need no marker parsing.
+        return preg_match('/[*\/`\[\]{}^\\\\<>_~!@$=#\'":%+|]|--|\.\.\.|\((?:c|r|tm)\)|(?:^|\n)(?:[ .-]|[A-Za-z0-9]+[.)] )/', $source) === 0;
     }
 
     /**
@@ -148,7 +186,7 @@ final class BorrowedHtmlLayout
     {
         return array_fill_keys([
             'headings', 'paragraphs', 'blockQuotes', 'codeFences',
-            'thematicBreaks', 'unorderedListItems', 'orderedListItems',
+            'thematicBreaks', 'images', 'unorderedListItems', 'orderedListItems',
             'tableRows', 'linkDefinitions', 'consumedLines', 'activeDefinitions',
         ], 0);
     }
@@ -335,7 +373,7 @@ final class BorrowedHtmlLayout
 
                 continue;
             }
-            if (str_starts_with($line, '- ')) {
+            if (str_starts_with($line, '- ') || str_starts_with($line, '* ')) {
                 $rendered = $this->renderList($lines, $i, 0, $depth, $definitions, $stats);
                 if ($rendered === null) {
                     return null;
@@ -395,8 +433,17 @@ final class BorrowedHtmlLayout
 
                 continue;
             }
-            if ($this->blockish($line)) {
-                return null;
+            if (str_starts_with($line, '![')) {
+                $image = $this->simpleImage($line);
+                if ($image === null || (isset($lines[$i + 1]) && trim($lines[$i + 1]) !== '')) {
+                    return null;
+                }
+                $this->output->push($this->indent($depth), $image);
+                $this->accept($stats, 'images', $i, $i + 1);
+                $wrote = true;
+                $i++;
+
+                continue;
             }
             $start = $i;
             $this->output->push($this->indent($depth), '<p>');
@@ -437,12 +484,21 @@ final class BorrowedHtmlLayout
         if ($this->inlineComplex($text)) {
             return null;
         }
-        $plain = 0;
         $length = strlen($text);
-        for ($i = 0; $i < $length;) {
+        $i = strcspn($text, self::INLINE_MARKERS);
+        if ($i === $length) {
+            $this->output->text($text);
+
+            return true;
+        }
+        $plain = 0;
+        for (; $i < $length;) {
             $delimiter = $text[$i];
-            if (!str_contains('*/`[', $delimiter)) {
+            if (!str_contains(self::INLINE_MARKERS, $delimiter)) {
                 $i++;
+                if ($i < $length && !str_contains(self::INLINE_MARKERS, $text[$i])) {
+                    $i += strcspn($text, self::INLINE_MARKERS, $i);
+                }
 
                 continue;
             }
@@ -548,6 +604,11 @@ final class BorrowedHtmlLayout
      */
     private function renderList(array $lines, int $start, int $offset, int $depth, array $definitions, array &$stats): ?array
     {
+        if ($offset >= 2 * BlockGrammar::MAX_NESTING_DEPTH) {
+            return null;
+        }
+        $bullet = $lines[$start][$offset];
+        $marker = $bullet . ' ';
         $this->output->push($this->indent($depth), '<ul>');
         $i = $start;
         $count = count($lines);
@@ -557,7 +618,7 @@ final class BorrowedHtmlLayout
             if ($leading < $offset) {
                 break;
             }
-            if ($leading !== $offset || !str_starts_with(substr($line, $leading), '- ')) {
+            if ($leading !== $offset || !str_starts_with(substr($line, $leading), $marker)) {
                 return null;
             }
             $text = substr($line, $leading + 2);
@@ -573,7 +634,7 @@ final class BorrowedHtmlLayout
             if (isset($lines[$i])) {
                 $nextIndent = strlen($lines[$i]) - strlen(ltrim($lines[$i]));
                 if ($nextIndent > $offset) {
-                    if ($nextIndent !== $offset + 2 || !str_starts_with(substr($lines[$i], $nextIndent), '- ')) {
+                    if ($bullet !== '-' || $nextIndent !== $offset + 2 || !str_starts_with(substr($lines[$i], $nextIndent), '- ')) {
                         return null;
                     }
                     $this->output->push("\n");
@@ -591,7 +652,7 @@ final class BorrowedHtmlLayout
                 }
                 if (isset($lines[$next])) {
                     $nextLeading = strlen($lines[$next]) - strlen(ltrim($lines[$next]));
-                    if ($nextLeading === $offset && str_starts_with(substr($lines[$next], $nextLeading), '- ')) {
+                    if ($nextLeading === $offset && str_starts_with(substr($lines[$next], $nextLeading), $marker)) {
                         return null;
                     }
                 }

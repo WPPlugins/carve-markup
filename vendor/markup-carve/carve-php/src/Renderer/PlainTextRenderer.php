@@ -77,13 +77,18 @@ use MarkupCarve\Carve\Util\StringUtil;
  * - Plain text email fallbacks
  * - Word count / reading time estimation
  */
-class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInterface, ConversionDiagnosticCollector
+class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInterface, ConversionDiagnosticCollector, RenderTargetInterface, SmartTypographyRendererInterface, RenderEventsInterface
 {
     use ConversionDiagnosticCollectorTrait;
     use RenderLossCollectorTrait;
     use AbbreviationBudgetTrait;
     use DerivedLabelTrait;
     use EventDispatcherTrait;
+
+    public function getRenderTarget(): string
+    {
+        return RenderTarget::PLAIN;
+    }
 
     /**
      * Presentation renderers emit the resolved glyph; the Carve renderer emits
@@ -527,8 +532,7 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
     protected function renderHeadingRef(HeadingRef $node): string
     {
         $target = $node->getTargetId();
-        // Exact match first, then a case-insensitive fallback (matches HtmlRenderer).
-        $id = $this->headingIdTracker->findIdCaseInsensitive($target);
+        $id = $this->headingIdTracker->findId($target);
         if ($id === null) {
             return '</#' . $this->stripControls($target) . '>';
         }

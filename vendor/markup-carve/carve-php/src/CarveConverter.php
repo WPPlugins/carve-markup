@@ -26,6 +26,7 @@ use MarkupCarve\Carve\Extension\ResettableExtensionInterface;
 use MarkupCarve\Carve\Extension\StaticRenderExtensionInterface;
 use MarkupCarve\Carve\Extension\WikilinksExtension;
 use MarkupCarve\Carve\Filter\ProfileFilter;
+use MarkupCarve\Carve\Lint\SourceLinter;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Parser\BlockParser;
 use MarkupCarve\Carve\Performance\BorrowedExtensionPlan;
@@ -33,17 +34,26 @@ use MarkupCarve\Carve\Performance\BorrowedHtmlLayout;
 use MarkupCarve\Carve\Performance\HtmlOutput;
 use MarkupCarve\Carve\Renderer\AnsiRenderer;
 use MarkupCarve\Carve\Renderer\CarveRenderer;
+use MarkupCarve\Carve\Renderer\HeadingIdRendererInterface;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
 use MarkupCarve\Carve\Renderer\HtmlRenderer;
 use MarkupCarve\Carve\Renderer\MarkdownRenderer;
 use MarkupCarve\Carve\Renderer\PlainTextRenderer;
 use MarkupCarve\Carve\Renderer\RendererInterface;
+use MarkupCarve\Carve\Renderer\RenderEventsInterface;
 use MarkupCarve\Carve\Renderer\RenderLossAwareRendererInterface;
 use MarkupCarve\Carve\Renderer\RenderMode;
+use MarkupCarve\Carve\Renderer\RenderModeRendererInterface;
+use MarkupCarve\Carve\Renderer\RenderTargetInterface;
+use MarkupCarve\Carve\Renderer\SafeModeRendererInterface;
 use MarkupCarve\Carve\Renderer\SmartTypographyMode;
+use MarkupCarve\Carve\Renderer\SmartTypographyRendererInterface;
 use MarkupCarve\Carve\Renderer\SoftBreakMode;
+use MarkupCarve\Carve\Renderer\StaticRenderersInterface;
+use MarkupCarve\Carve\Renderer\StaticRenderExtensionsInterface;
 use MarkupCarve\Carve\Transform\RenderAwareTransformerInterface;
 use MarkupCarve\Carve\Transform\TransformerInterface;
+use MarkupCarve\Carve\Util\CycleCollection;
 use RuntimeException;
 use WeakMap;
 
@@ -55,29 +65,20 @@ class CarveConverter
     private bool $borrowedHtmlConfiguration = false;
 
     /**
-     * Carve specification version implemented by this library.
-     *
-     * Written into a document by `carve fmt --stamp` and compared against an
-     * existing stamp when deciding whether a document needs review, so a stale
-     * value tells a reader their document is current when it is not. Checked
-     * against the vendored grammar's `Version:` field by ReleaseVersionTest.
+     * Implemented Carve specification version, used by `carve fmt --stamp`.
+     * ReleaseVersionTest checks it against the vendored grammar.
      *
      * @var string
      */
     public const SPEC_VERSION = '0.1';
 
     /**
-     * Library version - the release this build is.
-     *
-     * Printed by `carve --version`, written into the provenance stamp, and
-     * quoted by embedders in bug reports. It is not kept correct by hand on
-     * release: ReleaseVersionTest compares it against the newest cut CHANGELOG
-     * section on every run, and CliTest against the versions documented in the
-     * README.
+     * Library release version, used by `carve --version` and provenance stamps.
+     * ReleaseVersionTest checks the CHANGELOG; CliTest checks the README.
      *
      * @var string
      */
-    public const LIB_VERSION = '0.1.10';
+    public const LIB_VERSION = '0.1.11';
 
     protected BlockParser $parser;
 
@@ -92,15 +93,9 @@ class CarveConverter
     protected ?ProfileFilter $profileFilter = null;
 
     /**
-     * Documents this converter has already filtered, so the render path does not
-     * filter one twice and reset its violations (carve-php#853).
-     *
-     * Keyed by object identity rather than by a flag on the Document, which
-     * would be transient state on a node type PART 12 pins the shape of.
-     *
-     * A weak-key map is essential here: a long-lived converter must not keep
-     * every document it has ever parsed alive merely to remember this
-     * transient fact.
+     * Documents already filtered by this converter (carve-php#853). Weak keys
+     * avoid retaining documents and prevent repeated filtering from resetting
+     * their violations.
      *
      * @var \WeakMap<\MarkupCarve\Carve\Node\Document, true>
      */
@@ -179,15 +174,8 @@ class CarveConverter
      */
     public static function carve(?BlockParser $parser = null): self
     {
-        // POSITIONS ON by default for this target. The writer emits collected
-        // definitions in the order the tree holds them (§7, PART 11 §6), and
-        // `orderCollectedDefinitions()` sorts by the spans §4 records - which
-        // are opt-in, so a parser without them left every definition reporting
-        // no span and the sort kept the collection order. Footnotes then came
-        // out before link definitions whatever the author wrote
-        // (carve-php#905).
-        //
-        // A caller that supplies its own parser keeps whatever it configured.
+        // Track positions so collected definitions retain source order (§7,
+        // PART 11 §6; carve-php#905). Preserve a supplied parser's settings.
         return self::create($parser ?? new BlockParser(false, false, false, true), new CarveRenderer());
     }
 
@@ -206,7 +194,28 @@ class CarveConverter
      */
     public static function toCarvePatch(string $source): SourcePatch
     {
-        return SourcePatch::create($source, self::toCarve($source), 'formatting', 'canonical-format');
+        $formatted = self::toCarve($source);
+        $patch = SourcePatch::create($source, $formatted, 'formatting', 'canonical-format');
+        if ($patch->edits !== []) {
+            $recoveredMetadata = false;
+            (new SourceLinter())->lint($source, static function () use (&$recoveredMetadata): void {
+                $recoveredMetadata = true;
+            });
+            if ($recoveredMetadata) {
+                return new SourcePatch($patch->sourceFingerprint, $patch->sourceBytes, [], [
+                    new SourceSuggestion(
+                        0,
+                        $patch->sourceBytes,
+                        $formatted,
+                        'formatting',
+                        'invalid-container-metadata',
+                        'Canonical formatting drops invalid container metadata; review the proposed source.',
+                    ),
+                ]);
+            }
+        }
+
+        return $patch;
     }
 
     /**
@@ -291,7 +300,7 @@ class CarveConverter
             $typographyMode = $smartTypography instanceof SmartTypographyMode
                 ? $smartTypography
                 : ($smartTypography ? SmartTypographyMode::Glyph : SmartTypographyMode::Source);
-            if (method_exists($this->renderer, 'setSmartTypography')) {
+            if ($this->renderer instanceof SmartTypographyRendererInterface || method_exists($this->renderer, 'setSmartTypography')) {
                 $this->renderer->setSmartTypography($typographyMode);
             }
         }
@@ -369,14 +378,14 @@ class CarveConverter
     }
 
     /**
-     * Enable or disable safe mode (HtmlRenderer only)
+     * Enable or disable safe mode (when supported by the renderer)
      *
      * @param \MarkupCarve\Carve\SafeMode|bool|null $safeMode True for defaults, SafeMode for custom, null/false to disable
      */
     public function setSafeMode(SafeMode|bool|null $safeMode): self
     {
         $this->borrowedHtmlConfiguration = false;
-        if (!$this->renderer instanceof HtmlRenderer) {
+        if (!$this->renderer instanceof SafeModeRendererInterface) {
             return $this;
         }
 
@@ -392,7 +401,7 @@ class CarveConverter
     }
 
     /**
-     * Set the render mode (HtmlRenderer only).
+     * Set the render mode (when supported by the renderer).
      *
      * `RenderMode::INTERACTIVE` (default) renders the live extension forms;
      * `RenderMode::STATIC` renders through each extension's static path (and
@@ -406,7 +415,7 @@ class CarveConverter
     {
         $this->borrowedHtmlConfiguration = false;
         $validated = RenderMode::validate($mode);
-        if ($this->renderer instanceof HtmlRenderer) {
+        if ($this->renderer instanceof RenderModeRendererInterface) {
             $this->renderer->setRenderMode($validated);
         }
 
@@ -414,11 +423,11 @@ class CarveConverter
     }
 
     /**
-     * Get the current render mode (HtmlRenderer only; INTERACTIVE otherwise).
+     * Get the renderer's mode, or INTERACTIVE when no mode capability is available.
      */
     public function getRenderMode(): string
     {
-        if ($this->renderer instanceof HtmlRenderer) {
+        if ($this->renderer instanceof RenderModeRendererInterface) {
             return $this->renderer->getRenderMode();
         }
 
@@ -426,17 +435,14 @@ class CarveConverter
     }
 
     /**
-     * Set the build-time renderers for client-script extensions (HtmlRenderer
-     * only). Each maps a source string to a rendered string and is used only in
-     * static mode (math → MathML/HTML, mermaid/chart → SVG/PNG markup). When the
-     * needed renderer is absent the extension falls back to source, never blank.
+     * Configure source-to-output callbacks through StaticRenderersInterface.
      *
      * @param array<string, \Closure(string): string> $renderers Source-to-string callables keyed by extension name.
      */
     public function setRenderers(array $renderers): self
     {
         $this->borrowedHtmlConfiguration = false;
-        if ($this->renderer instanceof HtmlRenderer) {
+        if ($this->renderer instanceof StaticRenderersInterface) {
             $this->renderer->setStaticRenderers($renderers);
         }
 
@@ -573,6 +579,11 @@ class CarveConverter
      */
     public function parse(string $djot): Document
     {
+        return CycleCollection::paused(fn (): Document => $this->parseDocument($djot));
+    }
+
+    private function parseDocument(string $djot): Document
+    {
         $this->enforceProfileMaxLength($djot);
         $this->ensureDefaultFrontmatter();
         $this->ensureDefaultMentions();
@@ -585,16 +596,9 @@ class CarveConverter
             }
         }
 
-        // A PROFILE FILTERS WHAT IS PUBLISHED, not only what is rendered.
-        // Filtering used to happen on the render path alone, so a host that
-        // denied a type and then serialized `parse()`'s result shipped the
-        // denied content in the tree - the HTML was right and the AST carried
-        // the code block the profile removed (carve-php#853). carve-js and
-        // carve-rs both filter before they serialize.
-        //
-        // Before the coalescer, not after: `to_text` degradation replaces nodes
-        // with Text, which can leave two runs adjacent, and §1a is about the
-        // tree that gets published.
+        // Filter before publishing the AST (carve-php#853). Must precede
+        // coalescing: to_text degradation can leave adjacent Text runs
+        // (PART 12 §1a).
         $document = $this->applyProfile($document);
         $this->filteredDocuments[$document] = true;
 
@@ -697,6 +701,11 @@ class CarveConverter
      */
     public function render(Document $document): string
     {
+        return CycleCollection::paused(fn (): string => $this->renderDocument($document));
+    }
+
+    private function renderDocument(Document $document): string
+    {
         $document = $this->prepareDocumentForRender($document);
 
         foreach ($this->extensions as $extension) {
@@ -747,14 +756,10 @@ class CarveConverter
 
             return $result;
         }
-        $target = match (true) {
-            $this->renderer instanceof HtmlRenderer => 'html',
-            $this->renderer instanceof MarkdownRenderer => 'markdown',
-            $this->renderer instanceof PlainTextRenderer => 'plain',
-            $this->renderer instanceof AnsiRenderer => 'ansi',
-            $this->renderer instanceof CarveRenderer => 'carve',
-            default => throw new LogicException('Checked rendering requires a renderer with a declared target.'),
-        };
+        if (!$this->renderer instanceof RenderTargetInterface) {
+            throw new LogicException('Checked rendering requires a renderer with a declared target.');
+        }
+        $target = $this->renderer->getRenderTarget();
         $this->renderer->beginRenderLossCollection($target, $maxRenderLosses);
         try {
             $value = $this->render($document);
@@ -790,7 +795,7 @@ class CarveConverter
     public function on(string $event, Closure $listener): self
     {
         $this->borrowedHtmlConfiguration = false;
-        if ($this->renderer instanceof HtmlRenderer) {
+        if ($this->renderer instanceof RenderEventsInterface) {
             $this->renderer->on($event, $listener);
         }
 
@@ -803,7 +808,7 @@ class CarveConverter
     public function off(?string $event = null): self
     {
         $this->borrowedHtmlConfiguration = false;
-        if ($this->renderer instanceof HtmlRenderer) {
+        if ($this->renderer instanceof RenderEventsInterface) {
             $this->renderer->off($event);
         }
 
@@ -836,15 +841,15 @@ class CarveConverter
     }
 
     /**
-     * Get the heading ID tracker (HtmlRenderer only)
+     * Get the renderer's heading ID tracker
      *
-     * @throws \LogicException If renderer is not HtmlRenderer
+     * @throws \LogicException If renderer does not implement HeadingIdRendererInterface
      */
     public function getHeadingIdTracker(): HeadingIdTracker
     {
         $this->borrowedHtmlConfiguration = false;
-        if (!$this->renderer instanceof HtmlRenderer) {
-            throw new LogicException('getHeadingIdTracker() is only supported with HtmlRenderer');
+        if (!$this->renderer instanceof HeadingIdRendererInterface) {
+            throw new LogicException('The renderer does not provide a heading ID tracker');
         }
 
         return $this->renderer->getHeadingIdTracker();
@@ -884,7 +889,7 @@ class CarveConverter
 
         // An extension offering a static-HTML render path is consulted first in
         // static mode, before its ordinary interactive listener fires.
-        if ($registeredExtension instanceof StaticRenderExtensionInterface && $this->renderer instanceof HtmlRenderer) {
+        if ($registeredExtension instanceof StaticRenderExtensionInterface && $this->renderer instanceof StaticRenderExtensionsInterface) {
             $this->renderer->addStaticRenderExtension($registeredExtension);
         }
 

@@ -247,6 +247,9 @@ final class AstSchema
                 $failure = self::check($value, $branch, $root, $path, $exempt);
                 if ($failure === null) {
                     $matched++;
+                    if ($keyword === 'anyOf') {
+                        break;
+                    }
 
                     continue;
                 }
@@ -305,7 +308,10 @@ final class AstSchema
         }
         $dispatch = [];
         foreach ($schema['allOf'] as $branch) {
-            $constant = is_array($branch) ? self::dispatchConstant($branch) : null;
+            if (!is_array($branch)) {
+                return [$schema, null];
+            }
+            $constant = self::dispatchConstant($branch);
             if ($constant === null || isset($dispatch[$constant])) {
                 return [$schema, null];
             }

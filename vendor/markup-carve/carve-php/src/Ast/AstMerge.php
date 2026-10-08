@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Ast;
 
 use InvalidArgumentException;
+use SplPriorityQueue;
 use stdClass;
 
 final class AstMerge
@@ -29,7 +30,16 @@ final class AstMerge
     public static function merge(array $base, array $ours, array $theirs, ?callable $resolve = null): array
     {
         $conflicts = [];
-        $merged = self::mergeValue($base, $ours, $theirs, '', $conflicts, $resolve);
+        if (json_encode(self::clean($ours), JSON_THROW_ON_ERROR) === json_encode(self::clean($theirs), JSON_THROW_ON_ERROR)) {
+            $merged = $ours;
+        } else {
+            $index = new AstStructuralIndex();
+            $oursIndex = $index->build($ours);
+            $theirsIndex = $index->build($theirs);
+            $baseIndex = $index->build($base);
+            $merged = self::mergeValue($baseIndex, $oursIndex, $theirsIndex, new AstMergePath(), $conflicts, $resolve);
+            unset($index, $baseIndex, $oursIndex, $theirsIndex);
+        }
         if ($merged === self::missing() || $conflicts !== []) {
             return ['ok' => false, 'ast' => null, 'conflicts' => $conflicts];
         }
@@ -43,11 +53,6 @@ final class AstMerge
         (new AstCodec())->decode($ast);
 
         return ['ok' => true, 'ast' => $ast, 'conflicts' => []];
-    }
-
-    private static function pointer(string $path, string|int $key): string
-    {
-        return $path . '/' . str_replace(['~', '/'], ['~0', '~1'], (string)$key);
     }
 
     private static function clean(mixed $value, bool $stripMetadata = true): mixed
@@ -86,34 +91,18 @@ final class AstMerge
         return $out;
     }
 
-    private static function stripMetadata(string $path): bool
+    private static function absent(): AstIndexedValue
     {
-        return !in_array('keyValues', explode('/', $path), true);
-    }
-
-    private static function equal(mixed $a, mixed $b, string $path = ''): bool
-    {
-        if ($a === self::missing() || $b === self::missing()) {
-            return $a === $b;
-        }
-
-        $stripMetadata = self::stripMetadata($path);
-
-        return json_encode(self::clean($a, $stripMetadata), JSON_THROW_ON_ERROR) === json_encode(self::clean($b, $stripMetadata), JSON_THROW_ON_ERROR);
-    }
-
-    private static function key(mixed $value, string $path): string
-    {
-        return json_encode(self::clean($value, self::stripMetadata($path)), JSON_THROW_ON_ERROR);
+        return new AstIndexedValue(self::missing(), -1);
     }
 
     /**
      * @return array<string, mixed>
      */
-    private static function conflictItem(string $reason, string $path, mixed $base, mixed $ours, mixed $theirs): array
+    private static function conflictItem(string $reason, AstMergePath $path, mixed $base, mixed $ours, mixed $theirs): array
     {
         $item = [
-            'path' => $path,
+            'path' => $path->pointer(),
             'reason' => $reason,
             'base' => $base === self::missing() ? null : $base,
             'ours' => $ours === self::missing() ? null : $ours,
@@ -132,7 +121,7 @@ final class AstMerge
 
     /**
      * @param string $reason
-     * @param string $path
+     * @param \MarkupCarve\Carve\Ast\AstMergePath $path
      * @param mixed $base
      * @param mixed $ours
      * @param mixed $theirs
@@ -143,7 +132,7 @@ final class AstMerge
      */
     private static function conflict(
         string $reason,
-        string $path,
+        AstMergePath $path,
         mixed $base,
         mixed $ours,
         mixed $theirs,
@@ -248,24 +237,28 @@ final class AstMerge
     /**
      * @param list<mixed> $base
      * @param list<mixed> $side
-     * @param string $path
+     * @param array<int|string, \MarkupCarve\Carve\Ast\AstIndexedValue> $baseNodes
+     * @param array<int|string, \MarkupCarve\Carve\Ast\AstIndexedValue> $sideNodes
      *
      * @return array{baseToSide: array<int, int>, sideToBase: array<int, int>, additions: list<int>}
      */
-    private static function matchSide(array $base, array $side, string $path): array
+    private static function matchSide(array $base, array $side, array $baseNodes, array $sideNodes): array
     {
         $baseToSide = [];
         $sideToBase = [];
         $exact = [];
         foreach ($side as $index => $value) {
-            $exact[self::key($value, $path)][] = $index;
+            $exact[$sideNodes[$index]->id][] = $index;
         }
+        $exactCursors = [];
         foreach ($base as $index => $value) {
-            $key = self::key($value, $path);
-            if (($exact[$key] ?? []) === []) {
+            $key = $baseNodes[$index]->id;
+            $cursor = $exactCursors[$key] ?? 0;
+            if (!isset($exact[$key][$cursor])) {
                 continue;
             }
-            $sideIndex = array_shift($exact[$key]);
+            $sideIndex = $exact[$key][$cursor];
+            $exactCursors[$key] = $cursor + 1;
             $baseToSide[$index] = $sideIndex;
             $sideToBase[$sideIndex] = $index;
         }
@@ -301,13 +294,16 @@ final class AstMerge
             }
         }
 
-        $kinds = [];
+        $baseKinds = [];
+        $sideKinds = [];
         foreach ($remainingBase() as $index) {
-            $kinds[self::kind($base[$index])] = true;
+            $baseKinds[self::kind($base[$index])][] = $index;
         }
-        foreach (array_keys($kinds) as $kind) {
-            $bs = array_values(array_filter($remainingBase(), static fn (int $i): bool => self::kind($base[$i]) === $kind));
-            $ss = array_values(array_filter($remainingSide(), static fn (int $i): bool => self::kind($side[$i]) === $kind));
+        foreach ($remainingSide() as $index) {
+            $sideKinds[self::kind($side[$index])][] = $index;
+        }
+        foreach ($baseKinds as $kind => $bs) {
+            $ss = $sideKinds[$kind] ?? [];
             if (count($bs) === 1 && count($ss) === 1) {
                 $baseToSide[$bs[0]] = $ss[0];
                 $sideToBase[$ss[0]] = $bs[0];
@@ -333,15 +329,17 @@ final class AstMerge
             }
         } else {
             $table = array_fill(0, $baseCount + 1, array_fill(0, $sideCount + 1, 0));
+            $baseKinds = array_map(static fn (int $index): string => self::kind($base[$index]), $bs);
+            $sideKinds = array_map(static fn (int $index): string => self::kind($side[$index]), $ss);
             for ($i = $baseCount - 1; $i >= 0; --$i) {
                 for ($j = $sideCount - 1; $j >= 0; --$j) {
-                    $table[$i][$j] = self::kind($base[$bs[$i]]) === self::kind($side[$ss[$j]])
+                    $table[$i][$j] = $baseKinds[$i] === $sideKinds[$j]
                         ? $table[$i + 1][$j + 1] + 1
                         : max($table[$i + 1][$j], $table[$i][$j + 1]);
                 }
             }
             for ($i = 0, $j = 0; $i < $baseCount && $j < $sideCount;) {
-                if (self::kind($base[$bs[$i]]) === self::kind($side[$ss[$j]])) {
+                if ($baseKinds[$i] === $sideKinds[$j]) {
                     $baseToSide[$bs[$i]] = $ss[$j];
                     $sideToBase[$ss[$j]] = $bs[$i];
                     ++$i;
@@ -362,44 +360,71 @@ final class AstMerge
     }
 
     /**
-     * @param int $index
      * @param array{sideToBase: array<int, int>} $match
      * @param int $length
+     *
+     * @return array<int, string>
      */
-    private static function anchor(int $index, array $match, int $length): string
+    private static function anchors(array $match, int $length): array
     {
-        $before = -1;
-        $after = -1;
-        for ($i = $index - 1; $i >= 0; --$i) {
-            if (isset($match['sideToBase'][$i])) {
-                $before = $match['sideToBase'][$i];
-
-                break;
-            }
+        $before = [];
+        $at = -1;
+        for ($i = 0; $i < $length; ++$i) {
+            $before[$i] = $at;
+            $at = $match['sideToBase'][$i] ?? $at;
         }
-        for ($i = $index + 1; $i < $length; ++$i) {
-            if (isset($match['sideToBase'][$i])) {
-                $after = $match['sideToBase'][$i];
-
-                break;
-            }
+        $anchors = [];
+        $at = -1;
+        for ($i = $length - 1; $i >= 0; --$i) {
+            $anchors[$i] = $before[$i] . ':' . $at;
+            $at = $match['sideToBase'][$i] ?? $at;
         }
 
-        return $before . ':' . $after;
+        return $anchors;
     }
 
     /**
-     * @param list<mixed> $base
-     * @param list<mixed> $ours
-     * @param list<mixed> $theirs
-     * @param string $path
+     * @param \MarkupCarve\Carve\Ast\AstIndexedValue $baseIndex
+     * @param \MarkupCarve\Carve\Ast\AstIndexedValue $oursIndex
+     * @param \MarkupCarve\Carve\Ast\AstIndexedValue $theirsIndex
+     * @param \MarkupCarve\Carve\Ast\AstMergePath $path
      * @param list<array<string, mixed>> $conflicts
      * @param callable|null $resolve
+     *
+     * @throws \InvalidArgumentException
      */
-    private static function mergeSequence(array $base, array $ours, array $theirs, string $path, array &$conflicts, ?callable $resolve): mixed
-    {
-        $om = self::matchSide($base, $ours, $path);
-        $tm = self::matchSide($base, $theirs, $path);
+    private static function mergeSequence(
+        AstIndexedValue $baseIndex,
+        AstIndexedValue $oursIndex,
+        AstIndexedValue $theirsIndex,
+        AstMergePath $path,
+        array &$conflicts,
+        ?callable $resolve,
+    ): mixed {
+        $base = $baseIndex->value;
+        $ours = $oursIndex->value;
+        $theirs = $theirsIndex->value;
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
+        if (!is_array($base) || !$arrayIsListFunction($base) || !is_array($ours) || !array_is_list($ours) || !is_array($theirs) || !array_is_list($theirs)) {
+            throw new InvalidArgumentException('Merge sequence requires list values.');
+        }
+        $om = self::matchSide($base, $ours, $baseIndex->children, $oursIndex->children);
+        $tm = self::matchSide($base, $theirs, $baseIndex->children, $theirsIndex->children);
         $values = [];
         $omitted = [];
         foreach ($base as $index => $value) {
@@ -412,13 +437,14 @@ final class AstMerge
                 continue;
             }
             if ($oi === null || $ti === null) {
-                $present = $oi === null ? $theirs[$ti] : $ours[$oi];
-                if (self::equal($value, $present, $path)) {
+                if ($baseIndex->children[$index]->id === ($oi === null ? $theirsIndex->children[$ti] : $oursIndex->children[$oi])->id) {
                     $omitted[$token] = true;
 
                     continue;
                 }
-                $resolved = self::conflict('delete-edit', self::pointer($path, $index), $value, $oi === null ? self::missing() : $ours[$oi], $ti === null ? self::missing() : $theirs[$ti], $conflicts, $resolve);
+                $previous = $path->push($index);
+                $resolved = self::conflict('delete-edit', $path, $value, $oi === null ? self::missing() : $ours[$oi], $ti === null ? self::missing() : $theirs[$ti], $conflicts, $resolve);
+                $path->pop($previous);
                 if ($resolved === self::missing()) {
                     $omitted[$token] = true;
                 } else {
@@ -427,7 +453,9 @@ final class AstMerge
 
                 continue;
             }
-            $merged = self::mergeValue($value, $ours[$oi], $theirs[$ti], self::pointer($path, $index), $conflicts, $resolve);
+            $previous = $path->push($index);
+            $merged = self::mergeValue($baseIndex->children[$index], $oursIndex->children[$oi], $theirsIndex->children[$ti], $path, $conflicts, $resolve);
+            $path->pop($previous);
             if ($merged === self::missing()) {
                 $omitted[$token] = true;
             } else {
@@ -438,18 +466,43 @@ final class AstMerge
         $ot = [];
         $tt = [];
         $used = [];
+        $oursAnchors = self::anchors($om, count($ours));
+        $theirsAnchors = self::anchors($tm, count($theirs));
+        $buckets = [];
+        $cursors = [];
+        $identities = [];
+        foreach ($tm['additions'] as $ti) {
+            $key = $theirsIndex->children[$ti]->id;
+            $anchor = $theirsAnchors[$ti];
+            $bucketKey = $anchor . "\0" . $key;
+            $buckets[$bucketKey][] = $ti;
+            $hint = self::identityHint($theirs[$ti]);
+            if ($hint !== null) {
+                $hintKey = $anchor . "\0" . $hint;
+                if (!isset($identities[$hintKey])) {
+                    $identities[$hintKey] = [[$key, $ti]];
+                } elseif ($identities[$hintKey][0][0] !== $key && count($identities[$hintKey]) === 1) {
+                    $identities[$hintKey][] = [$key, $ti];
+                }
+            }
+        }
         foreach ($om['additions'] as $oi) {
-            $same = null;
+            $key = $oursIndex->children[$oi]->id;
+            $anchor = $oursAnchors[$oi];
+            $bucketKey = $anchor . "\0" . $key;
+            $cursor = $cursors[$bucketKey] ?? 0;
+            $same = $buckets[$bucketKey][$cursor] ?? null;
             $oursHint = self::identityHint($ours[$oi]);
-            foreach ($tm['additions'] as $ti) {
-                if ($oursHint !== null && self::identityHint($theirs[$ti]) === $oursHint && self::anchor($oi, $om, count($ours)) === self::anchor($ti, $tm, count($theirs)) && !self::equal($ours[$oi], $theirs[$ti], $path)) {
-                    return self::conflict('concurrent-sequence-edit', $path, $base, $ours, $theirs, $conflicts, $resolve);
+            if ($oursHint !== null) {
+                $hintKey = $anchor . "\0" . $oursHint;
+                foreach ($identities[$hintKey] ?? [] as [$otherKey, $ti]) {
+                    if ($otherKey !== $key && ($same === null || $ti < $same)) {
+                        return self::conflict('concurrent-sequence-edit', $path, $base, $ours, $theirs, $conflicts, $resolve);
+                    }
                 }
-                if (!isset($used[$ti]) && self::anchor($oi, $om, count($ours)) === self::anchor($ti, $tm, count($theirs)) && self::equal($ours[$oi], $theirs[$ti], $path)) {
-                    $same = $ti;
-
-                    break;
-                }
+            }
+            if ($same !== null) {
+                $cursors[$bucketKey] = $cursor + 1;
             }
             $token = 'o' . $oi;
             $ot[$oi] = $token;
@@ -513,16 +566,24 @@ final class AstMerge
                 ++$incoming[$to];
             }
         }
-        $ready = array_keys(array_filter($incoming, static fn (int $count): bool => $count === 0));
+        $ready = new SplPriorityQueue();
+        $ready->setExtractFlags(SplPriorityQueue::EXTR_DATA);
+        foreach ($incoming as $token => $count) {
+            if ($count === 0) {
+                $ready->insert($token, [-ord($token[0]), -(int)substr($token, 1)]);
+            }
+        }
         $order = [];
-        while ($ready !== []) {
-            usort($ready, static fn (string $a, string $b): int => $a[0] <=> $b[0] ?: (int)substr($a, 1) <=> (int)substr($b, 1));
-            $token = array_shift($ready);
+        while (!$ready->isEmpty()) {
+            $token = $ready->extract();
+            if (!is_string($token)) {
+                throw new InvalidArgumentException('A merge ordering token must be a string');
+            }
             $order[] = $token;
             foreach (array_keys($edges[$token] ?? []) as $to) {
                 --$incoming[$to];
                 if ($incoming[$to] === 0) {
-                    $ready[] = $to;
+                    $ready->insert($to, [-ord($to[0]), -(int)substr($to, 1)]);
                 }
             }
         }
@@ -534,22 +595,31 @@ final class AstMerge
     }
 
     /**
-     * @param mixed $base
-     * @param mixed $ours
-     * @param mixed $theirs
-     * @param string $path
+     * @param \MarkupCarve\Carve\Ast\AstIndexedValue $baseIndex
+     * @param \MarkupCarve\Carve\Ast\AstIndexedValue $oursIndex
+     * @param \MarkupCarve\Carve\Ast\AstIndexedValue $theirsIndex
+     * @param \MarkupCarve\Carve\Ast\AstMergePath $path
      * @param list<array<string, mixed>> $conflicts
      * @param callable|null $resolve
      */
-    private static function mergeValue(mixed $base, mixed $ours, mixed $theirs, string $path, array &$conflicts, ?callable $resolve): mixed
-    {
-        if (self::equal($ours, $theirs, $path)) {
+    private static function mergeValue(
+        AstIndexedValue $baseIndex,
+        AstIndexedValue $oursIndex,
+        AstIndexedValue $theirsIndex,
+        AstMergePath $path,
+        array &$conflicts,
+        ?callable $resolve,
+    ): mixed {
+        $base = $baseIndex->value;
+        $ours = $oursIndex->value;
+        $theirs = $theirsIndex->value;
+        if ($oursIndex->id === $theirsIndex->id) {
             return $ours;
         }
-        if (self::equal($ours, $base, $path)) {
+        if ($oursIndex->id === $baseIndex->id) {
             return $theirs;
         }
-        if (self::equal($theirs, $base, $path)) {
+        if ($theirsIndex->id === $baseIndex->id) {
             return $ours;
         }
         if ($ours === self::missing() || $theirs === self::missing()) {
@@ -572,7 +642,7 @@ final class AstMerge
             return true;
         };
         if (is_array($base) && $arrayIsListFunction($base) && is_array($ours) && array_is_list($ours) && is_array($theirs) && array_is_list($theirs)) {
-            return self::mergeSequence($base, $ours, $theirs, $path, $conflicts, $resolve);
+            return self::mergeSequence($baseIndex, $oursIndex, $theirsIndex, $path, $conflicts, $resolve);
         }
         $arrayIsListFunction = function (array $array): bool {
             if (function_exists('array_is_list')) {
@@ -593,17 +663,19 @@ final class AstMerge
         if (is_array($base) && !$arrayIsListFunction($base) && is_array($ours) && !array_is_list($ours) && is_array($theirs) && !array_is_list($theirs)) {
             $out = [];
             foreach (array_unique(array_merge(array_keys($base), array_keys($ours), array_keys($theirs))) as $key) {
-                if (self::stripMetadata($path) && ($key === 'pos' || $key === 'srcByteLength')) {
+                if ($path->stripMetadata && ($key === 'pos' || $key === 'srcByteLength')) {
                     continue;
                 }
+                $previous = $path->push($key);
                 $value = self::mergeValue(
-                    array_key_exists($key, $base) ? $base[$key] : self::missing(),
-                    array_key_exists($key, $ours) ? $ours[$key] : self::missing(),
-                    array_key_exists($key, $theirs) ? $theirs[$key] : self::missing(),
-                    self::pointer($path, $key),
+                    $baseIndex->children[$key] ?? self::absent(),
+                    $oursIndex->children[$key] ?? self::absent(),
+                    $theirsIndex->children[$key] ?? self::absent(),
+                    $path,
                     $conflicts,
                     $resolve,
                 );
+                $path->pop($previous);
                 if ($value !== self::missing()) {
                     $out[$key] = $value;
                 }

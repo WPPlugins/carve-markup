@@ -12,11 +12,6 @@ use MarkupCarve\Carve\Util\StringUtil;
  */
 final class HtmlOutput
 {
-    /**
-     * @var list<string>
-     */
-    private array $parts = [];
-
     private string $pending = '';
 
     private bool $wrote = false;
@@ -28,38 +23,47 @@ final class HtmlOutput
         $this->sink = $sink === null ? null : Closure::fromCallable($sink);
     }
 
-    public function push(string ...$parts): void
+    public function push(string $first = '', string ...$parts): void
     {
         if ($this->discard) {
             return;
         }
         if ($this->sink === null) {
-            array_push($this->parts, ...$parts);
+            $this->pending .= $first;
+            foreach ($parts as $part) {
+                $this->pending .= $part;
+            }
 
             return;
         }
+        $this->pushPart($first);
         foreach ($parts as $part) {
-            $offset = 0;
-            $length = strlen($part);
-            while ($offset < $length) {
-                $end = min($length, $offset + 4096 - strlen($this->pending));
-                while ($end < $length && $end > $offset && (ord($part[$end]) & 0xC0) === 0x80) {
-                    $end--;
-                }
-                if ($end === $offset) {
-                    $this->flush();
+            $this->pushPart($part);
+        }
+    }
 
-                    continue;
-                }
-                $newline = strpos($part, "\n", $offset);
-                if ($newline !== false && $newline < $end) {
-                    $end = $newline + 1;
-                }
-                $this->pending .= substr($part, $offset, $end - $offset);
-                $offset = $end;
-                if (strlen($this->pending) === 4096 || str_ends_with($this->pending, "\n")) {
-                    $this->flush();
-                }
+    private function pushPart(string $part): void
+    {
+        $offset = 0;
+        $length = strlen($part);
+        while ($offset < $length) {
+            $end = min($length, $offset + 4096 - strlen($this->pending));
+            while ($end < $length && $end > $offset && (ord($part[$end]) & 0xC0) === 0x80) {
+                $end--;
+            }
+            if ($end === $offset) {
+                $this->flush();
+
+                continue;
+            }
+            $newline = strpos($part, "\n", $offset);
+            if ($newline !== false && $newline < $end) {
+                $end = $newline + 1;
+            }
+            $this->pending .= substr($part, $offset, $end - $offset);
+            $offset = $end;
+            if (strlen($this->pending) === 4096 || str_ends_with($this->pending, "\n")) {
+                $this->flush();
             }
         }
     }
@@ -80,14 +84,14 @@ final class HtmlOutput
             return;
         }
         if ($this->sink === null) {
-            $this->push($attribute ? StringUtil::escapeHtml($text)
-                : str_replace("\u{00A0}", '&nbsp;', htmlspecialchars($text, ENT_NOQUOTES | ENT_HTML5, 'UTF-8')));
+            $this->pending .= $attribute ? StringUtil::escapeHtml($text)
+                : str_replace("\u{00A0}", '&nbsp;', htmlspecialchars($text, ENT_NOQUOTES | ENT_HTML5, 'UTF-8'));
 
             return;
         }
         $length = strlen($text);
         for ($offset = 0; $offset < $length;) {
-            $end = min($length, $offset + 512);
+            $end = min($length, $offset + 4096);
             while ($end < $length && (ord($text[$end]) & 0xC0) === 0x80) {
                 $end--;
             }
@@ -118,6 +122,6 @@ final class HtmlOutput
             }
         }
 
-        return implode('', $this->parts);
+        return $sink === null ? $this->pending : '';
     }
 }

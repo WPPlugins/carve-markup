@@ -136,10 +136,11 @@ class FencedBlockParser
      */
     public function isCodeFenceCloser(string $line, string $fenceChar, int $fenceLength): bool
     {
-        // LINE PADDING, so PART 7's four characters and not `\s`. PCRE reads a
-        // VERTICAL TAB and a FORM FEED as `\s`, so a fence followed by one closed
-        // while the same fence followed by any other content character did not
-        // (markup-carve/carve#963).
+        if (($fenceChar === '`' || $fenceChar === '~') && ($line[0] ?? '') !== $fenceChar) {
+            return false;
+        }
+
+        // Only spaces and tabs may pad a closer (carve#963).
         $pattern = '/^(' . preg_quote($fenceChar, '/') . '+)[ \t]*$/';
         if (preg_match($pattern, $line, $m) !== 1) {
             return false;
@@ -153,9 +154,31 @@ class FencedBlockParser
      *
      * @param string $line The line to check
      *
-     * @return array{fence: string, length: int, className: string, label: string|null}|null
+     * @return array{fence: string, length: int, className: string, label: string|null, invalidMetadata: bool}|null
      */
     public function parseDivFenceOpener(string $line): ?array
+    {
+        $valid = $this->parseValidDivFenceOpener($line);
+        if ($valid !== null) {
+            return $valid + ['invalidMetadata' => false];
+        }
+        if (preg_match('/^(:{3,}) +([a-zA-Z0-9_][a-zA-Z0-9_-]*)(?=$|[\s\x{FEFF}"{\[“”])[^\r\n]*$/uD', $line, $match) !== 1) {
+            return null;
+        }
+
+        return [
+            'fence' => $match[1],
+            'length' => strlen($match[1]),
+            'className' => $match[2],
+            'label' => null,
+            'invalidMetadata' => true,
+        ];
+    }
+
+    /**
+     * @return array{fence: string, length: int, className: string, label: string|null}|null
+     */
+    private function parseValidDivFenceOpener(string $line): ?array
     {
         // Fast early exit: divs start with :
         if (!isset($line[0]) || $line[0] !== ':') {
@@ -382,6 +405,10 @@ class FencedBlockParser
      */
     public function parseFencedCommentOpenerAnyColumn(string $line): ?array
     {
+        if (static::class === self::class && ($line[strspn($line, " \t")] ?? '') !== '%') {
+            return null;
+        }
+
         return $this->parseFencedCommentOpener(ltrim($line, " \t"));
     }
 
@@ -398,11 +425,9 @@ class FencedBlockParser
 
     public function isFencedCommentCloser(string $line, int $fenceLength): bool
     {
-        if (preg_match('/^(%{3,})/', $line, $m) !== 1) {
-            return false;
-        }
+        $length = strspn($line, '%');
 
-        return strlen($m[1]) === $fenceLength;
+        return $length >= 3 && $length === $fenceLength;
     }
 
     /**

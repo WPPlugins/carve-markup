@@ -84,7 +84,7 @@ use Normalizer;
 /**
  * Renders AST to Markdown (CommonMark compatible where possible)
  */
-class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInterface, ConversionDiagnosticCollector
+class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInterface, ConversionDiagnosticCollector, RenderTargetInterface, SmartTypographyRendererInterface, SymbolRendererInterface, RenderEventsInterface
 {
     use ConversionDiagnosticCollectorTrait;
     use RenderLossCollectorTrait;
@@ -92,6 +92,11 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
     use DerivedLabelTrait;
 
     use EventDispatcherTrait;
+
+    public function getRenderTarget(): string
+    {
+        return RenderTarget::MARKDOWN;
+    }
 
     /**
      * Presentation renderers emit the resolved glyph; the Carve renderer emits
@@ -686,7 +691,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
     {
         $pattern = '/' . $this->narrowedSentinelClass . '/u';
 
-        if (preg_match_all($pattern, $markdown, $matches, PREG_OFFSET_CAPTURE) < 1) {
+        if (preg_match($pattern, $markdown) !== 1) {
             return $markdown;
         }
 
@@ -716,36 +721,40 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         // exactly like the character it replaces; here it cannot.
         $pairs = str_contains($line, '_') ? $this->pairableUnderscoresPerBlock($line) : [];
 
-        $out = '';
-        $read = 0;
-        foreach ($matches[0] as $index => [$sentinel, $offset]) {
-            $offset = (int)$offset;
-            $char = $character[$sentinel];
+        $index = 0;
 
-            $at = $offset - 2 * $index;
-            // TWO FAMILIES, TWO TESTS, AND A THIRD CASE ALREADY SETTLED. M1b
-            // asks whether a delimiter of the same character stands beside the
-            // candidate. M2b asks WHERE ON THE LINE the candidate stands, and
-            // this is the finished document, so the answer it gets here is the
-            // answer for a line NO CONTAINER ENCLOSES - the only kind that
-            // reaches it undecided. A line inside a container had its position
-            // settled where the writer prefixed it, while the prefix was still
-            // separable from the content (markup-carve/carve#1330), and arrives
-            // carrying that answer.
-            $keep = isset($lookahead[$sentinel])
-                ? $this->lookaheadEscapes($char, $line, $at, substr($markdown, $offset + strlen($sentinel), 1))
-                : isset($kept[$sentinel])
-                || (isset($authored[$sentinel])
-                    ? $this->opensAnAtxHeading($line, $at)
-                    : $this->adjacentToLiveDelimiter($line, $at, $char)
-                        || ($char === '_' && isset($pairs[$at])));
+        return preg_replace_callback(
+            $pattern,
+            function (array $match) use ($character, $authored, $kept, $lookahead, $line, $pairs, $markdown, &$index): string {
+                $sentinel = $match[0][0];
+                $offset = (int)$match[0][1];
+                $char = $character[$sentinel];
 
-            $out .= substr($markdown, $read, $offset - $read);
-            $out .= $keep ? ($char === '@' ? '<!---->@' : '\\' . $char) : $char;
-            $read = $offset + strlen($sentinel);
-        }
+                $at = $offset - 2 * $index++;
+                // TWO FAMILIES, TWO TESTS, AND A THIRD CASE ALREADY SETTLED. M1b
+                // asks whether a delimiter of the same character stands beside the
+                // candidate. M2b asks WHERE ON THE LINE the candidate stands, and
+                // this is the finished document, so the answer it gets here is the
+                // answer for a line NO CONTAINER ENCLOSES - the only kind that
+                // reaches it undecided. A line inside a container had its position
+                // settled where the writer prefixed it, while the prefix was still
+                // separable from the content (markup-carve/carve#1330), and arrives
+                // carrying that answer.
+                $keep = isset($lookahead[$sentinel])
+                    ? $this->lookaheadEscapes($char, $line, $at, substr($markdown, $offset + strlen($sentinel), 1))
+                    : isset($kept[$sentinel])
+                    || (isset($authored[$sentinel])
+                        ? $this->opensAnAtxHeading($line, $at)
+                        : $this->adjacentToLiveDelimiter($line, $at, $char)
+                            || ($char === '_' && isset($pairs[$at])));
 
-        return $out . substr($markdown, $read);
+                return $keep ? ($char === '@' ? '<!---->@' : '\\' . $char) : $char;
+            },
+            $markdown,
+            -1,
+            $count,
+            PREG_OFFSET_CAPTURE,
+        ) ?? $markdown;
     }
 
     /**
@@ -1603,10 +1612,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
     protected function renderHeadingRef(HeadingRef $node): string
     {
         $target = $node->getTargetId();
-        // Exact match first, then a case-insensitive fallback so a lowercase
-        // `</#getting-started>` resolves to a case-preserved id and the emitted
-        // href uses the ACTUAL id (matches HtmlRenderer).
-        $id = $this->headingIdTracker->findIdCaseInsensitive($target);
+        $id = $this->headingIdTracker->findId($target);
         if ($id !== null && !$this->labelExpansionStillAffordable($id)) {
             // Ask the budget before doing the work it would reject
             // (carve-php#2647).
@@ -2376,17 +2382,16 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         if ($node instanceof Heading) {
             $this->headingIds[$this->headingIdTracker->getIdForHeading($node)] = true;
         } elseif ($node instanceof HeadingRef) {
-            // Record the ACTUAL (case-preserved) heading id a `</#id>` resolves
-            // to, so a heading that is a case-insensitive crossref target still
-            // emits its `{#id}` anchor.
-            $resolvedId = $this->headingIdTracker->findIdCaseInsensitive($node->getTargetId());
+            // Record the heading id a `</#id>` resolves to, so a heading that is
+            // a crossref target still emits its `{#id}` anchor.
+            $resolvedId = $this->headingIdTracker->findId($node->getTargetId());
             if ($resolvedId !== null) {
                 $referencedIds[$resolvedId] = true;
             }
         } elseif ($node instanceof Link) {
             $destination = $node->getDestination();
             if ($destination !== null && str_starts_with($destination, '#')) {
-                $resolvedId = $this->headingIdTracker->findIdCaseInsensitive(substr($destination, 1));
+                $resolvedId = $this->headingIdTracker->findId(substr($destination, 1));
                 if ($resolvedId !== null) {
                     $referencedIds[$resolvedId] = true;
                 }
@@ -3406,17 +3411,19 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
     protected function renderLink(Link $node): string
     {
+        $destination = (string)$node->getDestination();
+        // A fragment naming a heading this target writes goes to its GFM slug
+        // (PART 11 §11); any other destination keeps the authored one (§11a).
+        $slug = str_starts_with($destination, '#') ? ($this->gfmSlugs[substr($destination, 1)] ?? null) : null;
+        // BEFORE the label, because the label is inside the link and
+        // `CARVE-P2-024` orders losses by document position.
+        $url = $slug !== null ? '#' . $slug : $this->encodeMarkdownDestination($destination, $node);
         $this->linkTextDepth++;
         try {
             $text = $this->renderChildren($node);
         } finally {
             $this->linkTextDepth--;
         }
-        $destination = (string)$node->getDestination();
-        // A fragment naming a heading this target writes goes to its GFM slug
-        // (PART 11 §11); any other destination keeps the authored one (§11a).
-        $slug = str_starts_with($destination, '#') ? ($this->gfmSlugs[substr($destination, 1)] ?? null) : null;
-        $url = $slug !== null ? '#' . $slug : $this->encodeMarkdownDestination($destination);
         $title = $node->getTitle();
 
         if ($title !== null) {
@@ -3459,7 +3466,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         }
 
         $alt = $this->escapeImageAlt($this->stripControls($node->getAlt()));
-        $src = $this->encodeMarkdownDestination((string)$node->getSource());
+        $src = $this->encodeMarkdownDestination((string)$node->getSource(), $node, self::DESTINATION_SINK_IMAGE);
         $title = $node->getTitle();
 
         if ($title !== null) {
@@ -3484,7 +3491,9 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
     protected function renderImageTag(Image $node, string $attrs): string
     {
         $serializer = $this->attributeSerializer();
-        $src = $this->stripControls($this->sanitizeUrl((string)$node->getSource()));
+        $src = $this->stripControls(
+            $this->sanitizeUrl((string)$node->getSource(), self::DESTINATION_SINK_IMAGE, $node),
+        );
         $html = '<img src="' . $serializer->escapeAttribute($src) . '"'
             . ' alt="' . $serializer->escapeAttribute($this->stripControls($node->getAlt())) . '"';
 
@@ -3901,9 +3910,12 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      * this is the same sink one step removed (PART 9 section 25,
      * markup-carve/carve#385).
      */
-    protected function sanitizeUrl(string $url): string
-    {
-        return HtmlRenderer::blankDangerousScheme($url);
+    protected function sanitizeUrl(
+        string $url,
+        string $sink = self::DESTINATION_SINK_LINK,
+        ?Node $node = null,
+    ): string {
+        return $this->blankDeniedDestination($url, $sink, $node);
     }
 
     /**
@@ -3950,9 +3962,12 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      * `java<DEL>script:` through and this engine did not); the character
      * references were not (carve-php#1062).
      */
-    protected function encodeMarkdownDestination(string $url): string
-    {
-        $url = $this->sanitizeUrl($this->stripControls($url));
+    protected function encodeMarkdownDestination(
+        string $url,
+        ?Node $node = null,
+        string $sink = self::DESTINATION_SINK_LINK,
+    ): string {
+        $url = $this->sanitizeUrl($this->stripControls($url), $sink, $node);
         $url = strtr($url, [
             ' ' => '%20',
             '(' => '%28',

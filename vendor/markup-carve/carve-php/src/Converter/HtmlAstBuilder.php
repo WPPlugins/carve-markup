@@ -29,6 +29,10 @@ use Throwable;
  *
  * @internal
  *
+ * @phpstan-import-type ImportedNode from \MarkupCarve\Carve\Converter\HtmlAstBuildResult
+ * @phpstan-import-type CodeBlockNode from \MarkupCarve\Carve\Converter\HtmlAstBuildResult
+ * @phpstan-import-type ContainerNode from \MarkupCarve\Carve\Converter\HtmlAstBuildResult
+ * @phpstan-import-type FigureGroupNode from \MarkupCarve\Carve\Converter\HtmlAstBuildResult
  * @phpstan-import-type DocumentTree from \MarkupCarve\Carve\Converter\HtmlAstBuildResult
  * @phpstan-import-type Attrs from \MarkupCarve\Carve\Converter\HtmlAstBuildResult
  * @phpstan-import-type TableCellNode from \MarkupCarve\Carve\Converter\HtmlAstBuildResult
@@ -79,14 +83,17 @@ final class HtmlAstBuilder
         return $this->session->retainedTablePartitions;
     }
 
-    private static function importPath(DOMElement $node): string
+    private function importPath(DOMElement $node): string
     {
         $parts = [];
         for ($current = $node; $current instanceof DOMElement && !in_array(strtolower(HtmlDomLoader::elementName($current)), ['carve-import-root', 'html', 'body'], true); $current = $current->parentNode) {
-            $index = 1;
-            for ($sibling = $current->previousSibling; $sibling !== null; $sibling = $sibling->previousSibling) {
-                $index++;
+            if (!isset($this->session->pathSiblingIndices[$current])) {
+                $index = 1;
+                foreach ($current->parentNode->childNodes ?? [] as $sibling) {
+                    $this->session->pathSiblingIndices[$sibling] = $index++;
+                }
             }
+            $index = $this->session->pathSiblingIndices[$current] ?? 1;
             array_unshift($parts, strtolower(HtmlDomLoader::elementName($current)) . '[' . $index . ']');
         }
 
@@ -171,9 +178,27 @@ final class HtmlAstBuilder
     /**
      * @throws \LogicException
      *
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private static function nodeList(mixed $value): array
+    {
+        $nodes = self::recordList($value);
+        foreach ($nodes as $node) {
+            if (!isset($node['type']) || !is_string($node['type'])) {
+                throw new LogicException('An imported node must have a string type.');
+            }
+        }
+        /** @var list<ImportedNode> $nodes */
+
+        return $nodes;
+    }
+
+    /**
+     * @throws \LogicException
+     *
+     * @return list<array<string, mixed>>
+     */
+    private static function recordList(mixed $value): array
     {
         if ($value === null) {
             return [];
@@ -210,6 +235,14 @@ final class HtmlAstBuilder
         /** @var list<array<string, mixed>> $value */
 
         return $value;
+    }
+
+    /**
+     * @return ImportedNode
+     */
+    private static function importedNode(mixed $value): array
+    {
+        return self::nodeList([$value])[0];
     }
 
     /**
@@ -263,7 +296,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function collectedFootnotes(): array
     {
@@ -557,6 +590,7 @@ final class HtmlAstBuilder
             'srcByteLength' => $sourceByteLength ?? strlen($html),
             'children' => $children,
         ];
+        $tree['children'] = self::nodeList($tree['children']);
         $this->resolveSectionIds($tree);
         if ($this->sourceSafe) {
             foreach ($tree['children'] as &$child) {
@@ -564,6 +598,8 @@ final class HtmlAstBuilder
             }
             unset($child);
         }
+
+        $tree['children'] = self::nodeList($tree['children']);
 
         return new HtmlAstBuildResult($tree, $this->session, $this->sourceSafe);
     }
@@ -631,7 +667,7 @@ final class HtmlAstBuilder
                 return true;
             };
             if ($arrayIsListFunction($value)) {
-                $children = self::nodeList($value);
+                $children = self::recordList($value);
                 foreach ($children as &$child) {
                     $this->markLiteralSymbolText($child);
                 }
@@ -651,19 +687,22 @@ final class HtmlAstBuilder
     /**
      * @param list<\DOMNode> $nodes
      *
-     * @return list<array<string, mixed>>
+     * @throws \LogicException
+     *
+     * @return list<ImportedNode>
      */
     private function blocks(array $nodes): array
     {
         $blocks = [];
         $pending = [];
+        $validatedDefinitionList = null;
         $flush = function () use (&$blocks, &$pending): void {
             $children = $this->hoistedRun($pending);
             $this->normalizeInlineBoundaries($children);
             $children = $this->trimBlockEdges($children);
             $pending = [];
             if ($children !== []) {
-                if (count($children) === 1 && ($children[0]['type'] ?? null) === 'image') {
+                if (count($children) === 1 && $children[0]['type'] === 'image') {
                     $blocks[] = $children[0];
                 } else {
                     $blocks[] = HtmlImportNodes::paragraph($children);
@@ -672,13 +711,13 @@ final class HtmlAstBuilder
         };
 
         foreach ($nodes as $index => $node) {
-            if ($node instanceof DOMComment && self::commentBreaksACellRow($node, $this->listTableForBlockCells)) {
+            if ($node instanceof DOMComment && self::commentBreaksACellRow($node, $this->listTableForBlockCells, $this->session->tableBlockCells)) {
                 continue;
             }
             if ($node instanceof DOMComment) {
                 $inlineRun = self::some(
                     $pending,
-                    static fn (array $part): bool => ($part['type'] ?? null) !== 'text'
+                    static fn (array $part): bool => $part['type'] !== 'text'
                         || trim(self::stringValue($part['value'] ?? null)) !== '',
                 );
                 if (!$inlineRun) {
@@ -731,7 +770,16 @@ final class HtmlAstBuilder
                     && self::attrsValue($produced[0]['attrs'] ?? null) === []
                 ) {
                     $next = array_shift($produced);
-                    $blocks[$last]['items'] = array_merge(self::nodeList($blocks[$last]['items'] ?? null), self::nodeList($next['items'] ?? null));
+                    if ($validatedDefinitionList !== $last) {
+                        $blocks[$last]['items'] = self::nodeList($blocks[$last]['items'] ?? null);
+                        $validatedDefinitionList = $last;
+                    }
+                    if (!is_array($blocks[$last]['items'])) {
+                        throw new LogicException('Definition list items must be a node list.');
+                    }
+                    foreach (self::nodeList($next['items'] ?? null) as $item) {
+                        $blocks[$last]['items'][] = $item;
+                    }
                     if (($next['loose'] ?? false) === true) {
                         $blocks[$last]['loose'] = true;
                     }
@@ -749,7 +797,7 @@ final class HtmlAstBuilder
         }
         $flush();
 
-        return $blocks;
+        return self::nodeList($blocks);
     }
 
     private function isBlock(DOMNode $node): bool
@@ -828,7 +876,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function block(DOMNode $node): array
     {
@@ -911,7 +959,7 @@ final class HtmlAstBuilder
                 $this->addHint($quote, "\0carve-leading-blank");
             }
 
-            return [$quote];
+            return self::nodeList([$quote]);
         }
         if ($tag === 'pre') {
             if ($this->session->inInlineProjection && strtolower($node->getAttribute('role')) !== 'img') {
@@ -1031,7 +1079,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function section(DOMElement $node): array
     {
@@ -1048,7 +1096,7 @@ final class HtmlAstBuilder
             return $blocks;
         }
         foreach ($blocks as &$block) {
-            if (($block['type'] ?? null) === 'heading') {
+            if ($block['type'] === 'heading') {
                 $headingAttrs = self::attrsValue($block['attrs'] ?? null);
                 $headingAttrs['id'] = $node->getAttribute('id');
                 $headingAttrs['order'] = array_merge(['#id'], array_values(array_diff($headingAttrs['order'] ?? [], ['#id'])));
@@ -1083,13 +1131,16 @@ final class HtmlAstBuilder
      *
      * @phpstan-param DocumentTree $tree
      *
-     * @param array<string, mixed> $tree
+     * @param array $tree
      */
     private function resolveSectionIds(array &$tree): void
     {
         $headings = [];
         $written = [];
         $this->collectHeadingIds($tree, $headings, $written);
+        if ($headings === []) {
+            return;
+        }
         $slugs = $this->renderedHeadingSlugs($tree);
         $kept = [];
         foreach ($headings as $index => $heading) {
@@ -1146,7 +1197,9 @@ final class HtmlAstBuilder
      * The slug the renderer derives for each heading, from its converted
      * content; null when the decoded headings do not line up with the tree.
      *
-     * @param array<string, mixed> $tree
+     * @phpstan-param DocumentTree $tree
+     *
+     * @param array $tree
      *
      * @return array<int, string>|null
      */
@@ -1295,7 +1348,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return array<string, mixed>
+     * @return ContainerNode
      */
     private function details(DOMElement $node): array
     {
@@ -1342,7 +1395,7 @@ final class HtmlAstBuilder
 
     /**
      * @param \DOMElement $summary
-     * @param list<array<string, mixed>> $inlines
+     * @param list<ImportedNode> $inlines
      */
     private function summaryCanBeTitle(DOMElement $summary, array $inlines): bool
     {
@@ -1583,7 +1636,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return array<string, mixed>
+     * @return CodeBlockNode
      */
     private function codeBlock(DOMElement $node): array
     {
@@ -1638,7 +1691,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return array<string, mixed>
+     * @return ImportedNode
      */
     private function list(DOMElement $node, bool $ordered): array
     {
@@ -1739,11 +1792,11 @@ final class HtmlAstBuilder
             $this->removeStructuralClass($list, 'task-list');
         }
 
-        return $list;
+        return self::importedNode($list);
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function listBlocks(DOMElement $node, bool $ordered): array
     {
@@ -1767,7 +1820,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function endnotes(DOMElement $section): array
     {
@@ -1817,7 +1870,7 @@ final class HtmlAstBuilder
             ];
             $this->addHint($definition, "\0carve-indent-blank-lines");
             $this->addHint($definition, "\0carve-compact-definition");
-            $this->session->footnoteDefinitions[] = $definition;
+            $this->session->footnoteDefinitions[] = self::importedNode($definition);
         }
         if (!$found) {
             return $this->blocks($this->children($section));
@@ -1904,7 +1957,7 @@ final class HtmlAstBuilder
      * ahead of the list, because `: text` with no term re-reads as a paragraph
      * (markup-carve/carve#2384). A list left with no entry is not written.
      *
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function definitionListBlocks(DOMElement $node): array
     {
@@ -1926,7 +1979,7 @@ final class HtmlAstBuilder
         // A leading <dd> can end in a definition list, which this one would
         // join on re-read; merge it the way a sibling <dl> is (carve#2369).
         $last = array_key_last($before);
-        if ($last !== null && ($before[$last]['type'] ?? null) === 'definition_list' && $this->attrs($node, []) === []) {
+        if ($last !== null && $before[$last]['type'] === 'definition_list' && $this->attrs($node, []) === []) {
             $before[$last]['items'] = array_merge(self::nodeList($before[$last]['items'] ?? null), $items);
             $this->session->mergedDefinitionLists[$node] = null;
 
@@ -1979,7 +2032,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param list<array<string, mixed>> $items
+     * @param list<ImportedNode> $items
      * @param \DOMElement $child
      */
     private function appendDefinitionItem(array &$items, DOMElement $child): void
@@ -1997,22 +2050,29 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return array<string, mixed>|null
+     * @return ImportedNode|null
      */
     private function table(DOMElement $node): ?array
     {
         $rows = [];
         $listForm = $this->listTableForBlockCells && $this->tableHasBlockCell($node);
-        /** @var list<list<list<array<string, mixed>>|null>> $cellBlockGrid */
+        /** @var list<list<list<ImportedNode>|null>> $cellBlockGrid */
         $cellBlockGrid = [];
         /** @var list<list<array{align: ?string, valign: ?string}|null>> $ownAlignmentGrid */
         $ownAlignmentGrid = [];
-        $keptRows = [];
+        /** @var \SplObjectStorage<\DOMElement, int> $rowIndices */
+        $rowIndices = new SplObjectStorage();
+        /** @var \SplObjectStorage<\DOMNode, int> $sectionKeys */
+        $sectionKeys = new SplObjectStorage();
+        /** @var array<int, list<int>> $sectionIndices */
+        $sectionIndices = [];
         $headerRows = 0;
         $sawBodyRow = false;
         /** @var array<int, int> $rowspans */
         $rowspans = [];
-        foreach (HtmlTableStructure::directTableRows($node) as $rowElement) {
+        $sourceRows = HtmlTableStructure::directTableRows($node);
+        foreach ($sourceRows as $rowElement) {
+            $sectionTag = $rowElement->parentNode instanceof DOMElement ? strtolower(HtmlDomLoader::elementName($rowElement->parentNode)) : '';
             $cells = [];
             $cellBlocks = [];
             $ownAlignment = [];
@@ -2073,7 +2133,10 @@ final class HtmlAstBuilder
                     }
                 }
                 $skipAttrs = ['colspan', 'rowspan'];
-                if (in_array(strtolower($cellElement->getAttribute('scope')), ['col', 'row'], true)) {
+                if (
+                    in_array(strtolower($cellElement->getAttribute('scope')), ['col', 'row'], true)
+                    && !($sectionTag === 'tfoot' && strtolower($cellElement->getAttribute('scope')) === 'col')
+                ) {
                     $skipAttrs[] = 'scope';
                 }
                 if ($horizontal !== null) {
@@ -2114,7 +2177,7 @@ final class HtmlAstBuilder
                     $cells,
                     static fn (array $cell): bool => self::cellWritesBlank($cell),
                 );
-                if ($blank) {
+                if ($blank && $this->sourceSafe) {
                     $this->session->droppedBlankTableRows[$rowElement] = null;
 
                     continue;
@@ -2124,7 +2187,15 @@ final class HtmlAstBuilder
                     $this->attachAttrs($row, $rowElement);
                 }
                 $rows[] = $row;
-                $keptRows[] = $rowElement;
+                $rowIndex = count($rows) - 1;
+                $rowIndices[$rowElement] = $rowIndex;
+                $parent = $rowElement->parentNode;
+                if ($parent !== null) {
+                    if (!$sectionKeys->offsetExists($parent)) {
+                        $sectionKeys[$parent] = count($sectionKeys);
+                    }
+                    $sectionIndices[$sectionKeys[$parent]][] = $rowIndex;
+                }
                 if ($rowIsAllHeader && !$sawBodyRow) {
                     ++$headerRows;
                 } else {
@@ -2137,16 +2208,12 @@ final class HtmlAstBuilder
                 $this->session->droppedBlankTableRows[$rowElement] = null;
             }
         }
-        if ($rows === []) {
-            $attributedSection = false;
-            foreach ($node->childNodes as $section) {
-                if ($section instanceof DOMElement && in_array(strtolower(HtmlDomLoader::elementName($section)), ['thead', 'tbody', 'tfoot'], true) && $this->attrs($section, []) !== []) {
-                    $attributedSection = true;
-                }
+        if ($rows === [] && $this->sourceSafe) {
+            if ($sourceRows === []) {
+                $this->session->droppedEmptyElements[$node] = null;
             }
-            if (!$attributedSection || $this->sourceSafe) {
-                return null;
-            }
+
+            return null;
         }
         $columnAlignments = [];
         if ($rows !== []) {
@@ -2181,20 +2248,8 @@ final class HtmlAstBuilder
             return $this->listTableOf($node, $rows, $cellBlockGrid, $ownAlignmentGrid);
         }
         $table = ['type' => 'table', 'rows' => $rows];
-        $headerAt = static function (int $r, int $c) use (&$headerAt, $rows): bool {
-            $cell = $rows[$r]['cells'][$c] ?? null;
-            if ($cell === null) {
-                return false;
-            }
-            if (($cell['span'] ?? null) === 'rowspan') {
-                return $r > 0 && $headerAt($r - 1, $c);
-            }
-            if (($cell['span'] ?? null) === 'colspan') {
-                return $c > 0 && $headerAt($r, $c - 1);
-            }
-
-            return $cell['header'];
-        };
+        $headers = $this->tableHeaders($rows);
+        $headerAt = static fn (int $r, int $c): bool => $headers[$r][$c] ?? false;
         $groups = ['headRows' => 0, 'footRows' => 0, 'bodies' => []];
         $phase = 0;
         $valid = true;
@@ -2206,10 +2261,10 @@ final class HtmlAstBuilder
             }
             $tag = strtolower(HtmlDomLoader::elementName($section));
             if ($tag === 'tr') {
-                $index = array_search($section, $keptRows, true);
-                if ($index === false) {
+                if (!$rowIndices->offsetExists($section)) {
                     continue;
                 }
+                $index = $rowIndices[$section];
                 $last = array_key_last($plans);
                 if ($last !== null && $plans[$last]['section'] === null) {
                     $plans[$last]['indices'][] = $index;
@@ -2217,17 +2272,20 @@ final class HtmlAstBuilder
                     $plans[] = ['section' => null, 'indices' => [$index]];
                 }
             } elseif (in_array($tag, ['thead', 'tbody', 'tfoot'], true)) {
-                $plans[] = ['section' => $section, 'indices' => array_keys(array_filter($keptRows, static fn (DOMElement $row): bool => $row->parentNode === $section))];
+                $indices = $sectionKeys->offsetExists($section) ? $sectionIndices[$sectionKeys[$section]] : [];
+                $plans[] = ['section' => $section, 'indices' => $indices];
             }
         }
         foreach ($plans as $plan) {
             $section = $plan['section'];
             $tag = $section !== null ? strtolower(HtmlDomLoader::elementName($section)) : 'tbody';
             $rank = ['thead' => 0, 'tbody' => 1, 'tfoot' => 2][$tag];
-            $valid = $valid && $rank >= $phase;
-            $phase = $rank;
             $indices = $plan['indices'];
             $count = count($indices);
+            if ($count > 0) {
+                $valid = $valid && $rank >= $phase;
+                $phase = $rank;
+            }
             $own = $section !== null ? $this->attrs($section, []) : [];
             $hasSectionAttrs = $hasSectionAttrs || $own !== [];
             if ($tag === 'tbody') {
@@ -2245,28 +2303,51 @@ final class HtmlAstBuilder
                         $rowHeadColumns = $rowHeadColumns === null ? $lead : min($rowHeadColumns, $lead);
                     }
                 }
-                $groups['bodies'][] = array_merge(['headRows' => $bodyHead, 'bodyRows' => $count - $bodyHead], $rowHeadColumns > 0 ? ['rowHeadColumns' => $rowHeadColumns] : [], $own !== [] ? ['attrs' => $own] : []);
-            } else {
-                $prefix = $tag === 'thead' ? 'head' : 'foot';
-                $groups[$prefix . 'Rows'] += $count;
+                $group = [
+                    'headRows' => $bodyHead,
+                    'bodyRows' => $count - $bodyHead,
+                ];
+                if ($rowHeadColumns > 0) {
+                    $group['rowHeadColumns'] = $rowHeadColumns;
+                }
                 if ($own !== []) {
-                    if (isset($groups[$prefix . 'Attrs'])) {
-                        $valid = false;
+                    $group['attrs'] = $own;
+                }
+                $groups['bodies'][] = $group;
+            } else {
+                if ($tag === 'thead') {
+                    $groups['headRows'] += $count;
+                    if ($own !== []) {
+                        $valid = $valid && !isset($groups['headAttrs']);
+                        $groups['headAttrs'] = $own;
                     }
-                    $groups[$prefix . 'Attrs'] = $own;
+                } else {
+                    $groups['footRows'] += $count;
+                    if ($own !== []) {
+                        $valid = $valid && !isset($groups['footAttrs']);
+                        $groups['footAttrs'] = $own;
+                    }
                 }
             }
         }
-        if (!isset($groups['headAttrs']) && $groups['headRows'] === 0 && count($groups['bodies']) === 1 && $headerRows > 0) {
+        if (!isset($groups['headAttrs']) && $groups['headRows'] === 0 && count($groups['bodies']) === 1 && $headerRows > 0 && $groups['bodies'][0]['headRows'] > 0) {
             $absorbed = min($headerRows, $groups['bodies'][0]['headRows']);
             $groups['headRows'] = $absorbed;
             $groups['bodies'][0]['headRows'] -= $absorbed;
+            if ($groups['bodies'][0]['headRows'] === 0 && $groups['bodies'][0]['bodyRows'] === 0 && !isset($groups['bodies'][0]['attrs'])) {
+                $groups['bodies'] = [];
+            }
         }
         $counted = $groups['headRows'] + $groups['footRows'] + array_sum(array_column($groups['bodies'], 'bodyRows')) + array_sum(array_column($groups['bodies'], 'headRows'));
-        if ($valid && $counted === count($rows) && ($hasSectionAttrs || $groups['footRows'] > 0 || count($groups['bodies']) > 1)) {
+        if (
+            $valid && $counted === count($rows) && ($hasSectionAttrs || $groups['footRows'] > 0 || count($groups['bodies']) > 1
+            || $groups['headRows'] !== $headerRows || array_sum(array_column($groups['bodies'], 'headRows')) > 0
+            || in_array(0, array_column($groups['bodies'], 'bodyRows'), true))
+        ) {
             $table['rowGroups'] = $groups;
-            $this->session->retainedTablePartitions[self::importPath($node)] = true;
-            foreach ($node->childNodes as $section) {
+            $tablePath = $this->importPath($node);
+            $this->session->retainedTablePartitions[$tablePath] = true;
+            foreach ($node->childNodes as $sectionIndex => $section) {
                 if (!$section instanceof DOMElement || !in_array(strtolower(HtmlDomLoader::elementName($section)), ['thead', 'tbody', 'tfoot'], true)) {
                     continue;
                 }
@@ -2278,7 +2359,8 @@ final class HtmlAstBuilder
                 if (isset($attrs['classes'])) {
                     $names[] = 'class';
                 }
-                $this->session->retainedTableAttributes[self::importPath($section)] = $names;
+                $sectionPath = $tablePath . '/' . strtolower(HtmlDomLoader::elementName($section)) . '[' . ($sectionIndex + 1) . ']';
+                $this->session->retainedTableAttributes[$sectionPath] = $names;
             }
         }
 
@@ -2305,7 +2387,7 @@ final class HtmlAstBuilder
             $this->addHint($table, "\0carve-delimiter-row");
         }
 
-        return $table;
+        return self::importedNode($table);
     }
 
     /**
@@ -2319,7 +2401,7 @@ final class HtmlAstBuilder
             return false;
         }
         foreach ($cell['children'] as $child) {
-            $type = $child['type'] ?? null;
+            $type = $child['type'];
             if ($type === 'hard_break' || $type === 'soft_break') {
                 continue;
             }
@@ -2349,33 +2431,44 @@ final class HtmlAstBuilder
     }
 
     /**
+     * @param list<array{cells: list<ImportedNode>}> $rows
+     *
+     * @return list<list<bool>>
+     */
+    private function tableHeaders(array $rows): array
+    {
+        $headers = [];
+        foreach ($rows as $r => $row) {
+            $flags = [];
+            foreach ($row['cells'] as $c => $cell) {
+                $flags[] = match ($cell['span'] ?? null) {
+                    'rowspan' => $headers[$r - 1][$c] ?? false,
+                    'colspan' => $flags[$c - 1] ?? false,
+                    default => ($cell['header'] ?? false) === true,
+                };
+            }
+            $headers[] = $flags;
+        }
+
+        return $headers;
+    }
+
+    /**
      * The pipe-table grid, written as the `::: list-table` it is equivalent to
      * (docs/html-import-contract.md in the spec, "A table whose cells hold
      * blocks can be written as a list table").
      *
      * @param \DOMElement $node
-     * @param list<array{cells: list<array<string, mixed>>}> $rows
-     * @param list<list<list<array<string, mixed>>|null>> $cellBlockGrid
+     * @param list<array{cells: list<ImportedNode>}> $rows
+     * @param list<list<list<ImportedNode>|null>> $cellBlockGrid
      * @param list<list<array{align: ?string, valign: ?string}|null>> $ownAlignmentGrid
      *
-     * @return array<string, mixed>
+     * @return ImportedNode
      */
     private function listTableOf(DOMElement $node, array $rows, array $cellBlockGrid, array $ownAlignmentGrid): array
     {
-        $headerAt = static function (int $r, int $c) use (&$headerAt, $rows): bool {
-            $cell = $rows[$r]['cells'][$c] ?? null;
-            if ($cell === null) {
-                return false;
-            }
-            if (($cell['span'] ?? null) === 'rowspan') {
-                return $r > 0 && $headerAt($r - 1, $c);
-            }
-            if (($cell['span'] ?? null) === 'colspan') {
-                return $c > 0 && $headerAt($r, $c - 1);
-            }
-
-            return ($cell['header'] ?? false) === true;
-        };
+        $headers = $this->tableHeaders($rows);
+        $headerAt = static fn (int $r, int $c): bool => $headers[$r][$c] ?? false;
         $leading = static function (int $r) use ($headerAt, $rows): int {
             $n = 0;
             $count = count($rows[$r]['cells']);
@@ -2420,13 +2513,13 @@ final class HtmlAstBuilder
                 $children = $cellBlockGrid[$r][$c] ?? [];
                 if (
                     count($children) === 1
-                    && ($children[0]['type'] ?? null) === 'paragraph'
+                    && $children[0]['type'] === 'paragraph'
                     && !isset($children[0]['attrs'])
                     && count(self::nodeList($children[0]['children'] ?? null)) === 1
                 ) {
-                    $text = self::nodeList($children[0]['children'])[0];
+                    $text = self::nodeList($children[0]['children'] ?? null)[0];
                     $value = $text['value'] ?? null;
-                    if (($text['type'] ?? null) === 'text' && !isset($text['attrs']) && ($value === '^' || $value === '<')) {
+                    if ($text['type'] === 'text' && !isset($text['attrs']) && ($value === '^' || $value === '<')) {
                         $children[0]['children'] = [['type' => 'escaped_text', 'value' => $value]];
                     }
                 }
@@ -2583,11 +2676,11 @@ final class HtmlAstBuilder
                 $names[] = $name;
             }
         }
-        $this->session->displacedFigureAttributes[self::importPath($node)] = $names;
+        $this->session->displacedFigureAttributes[$this->importPath($node)] = $names;
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function figure(DOMElement $node): array
     {
@@ -2612,14 +2705,14 @@ final class HtmlAstBuilder
         $target = count($body) === 1 ? $body[0] : null;
         if (
             is_array($target)
-            && ($target['type'] ?? null) === 'paragraph'
+            && $target['type'] === 'paragraph'
             && !isset($target['attrs'])
             && count(self::nodeList($target['children'] ?? null)) === 1
-            && ((self::nodeList($target['children'] ?? null)[0]['type'] ?? null) === 'image')
+            && (self::nodeList($target['children'] ?? null)[0]['type'] === 'image')
         ) {
             $target = self::nodeList($target['children'] ?? null)[0];
         }
-        if (is_array($target) && ($target['type'] ?? null) === 'table') {
+        if (is_array($target) && $target['type'] === 'table') {
             $tableHasCaption = ($target['caption'] ?? []) !== [];
             if (!$captionDeclared) {
                 return [$target];
@@ -2651,10 +2744,10 @@ final class HtmlAstBuilder
         }
         if (
             is_array($target)
-            && ($target['type'] ?? null) === 'paragraph'
+            && $target['type'] === 'paragraph'
             && !isset($target['attrs'])
             && count(self::nodeList($target['children'] ?? null)) === 1
-            && ((self::nodeList($target['children'] ?? null)[0]['type'] ?? null) === 'image')
+            && (self::nodeList($target['children'] ?? null)[0]['type'] === 'image')
         ) {
             $target = self::nodeList($target['children'] ?? null)[0];
         }
@@ -2671,7 +2764,7 @@ final class HtmlAstBuilder
         if (
             is_array($target)
             && $caption !== []
-            && in_array($target['type'] ?? null, ['image', 'block_quote', 'code_block'], true)
+            && in_array($target['type'], ['image', 'block_quote', 'code_block'], true)
         ) {
             // Only an image has an attribute slot of its own under a caption
             // line; any other target shares the figure's line, merged the way
@@ -2694,7 +2787,7 @@ final class HtmlAstBuilder
                 $figure['attrs'] = $merged;
             }
 
-            return [$figure];
+            return self::nodeList([$figure]);
         }
 
         if ($keepsRaw && $caption !== [] && !self::aRowRefusesTheRegion($node)) {
@@ -2741,7 +2834,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return array<string, mixed>
+     * @return FigureGroupNode
      */
     private function figureGroup(DOMElement $node): array
     {
@@ -2761,6 +2854,8 @@ final class HtmlAstBuilder
         }
         $this->attachAttrs($group, $node);
         $this->removeStructuralClass($group, 'carve-figure-group');
+
+        /** @var FigureGroupNode $group */
 
         return $group;
     }
@@ -2802,8 +2897,8 @@ final class HtmlAstBuilder
      * @phpstan-param Attrs $inner
      * @phpstan-param Attrs $outer
      *
-     * @param array<string, mixed> $outer
-     * @param array<string, mixed> $inner
+     * @param array $outer
+     * @param array $inner
      *
      * @return Attrs
      */
@@ -2866,7 +2961,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function container(DOMElement $node): array
     {
@@ -2992,7 +3087,7 @@ final class HtmlAstBuilder
             // nowhere to go - the same loss the codec exit takes on
             // `::: toc "Contents"`, and the two exits have to agree.
             // markup-carve/carve#2247 asks where it should live.
-            if ($title !== [] && ($container['type'] ?? null) !== 'directive') {
+            if ($title !== [] && $container['type'] !== 'directive') {
                 $container['title'] = $title;
             }
             if ($label !== null) {
@@ -3024,9 +3119,9 @@ final class HtmlAstBuilder
      * A directive publishes `children` even when its body is empty.
      *
      * @param string $kind
-     * @param list<array<string, mixed>> $children
+     * @param list<ImportedNode> $children
      *
-     * @return array<string, mixed>
+     * @return ContainerNode
      */
     private function namedContainer(string $kind, array $children): array
     {
@@ -3038,12 +3133,12 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param list<array<string, mixed>> $nodes
+     * @param list<ImportedNode> $nodes
      */
     private function stripOpenerTitleQuotes(array &$nodes): void
     {
         foreach ($nodes as &$node) {
-            if (($node['type'] ?? null) === 'text') {
+            if ($node['type'] === 'text') {
                 $node['value'] = str_replace('"', '', self::stringValue($node['value'] ?? null));
             }
             if (is_array($node['children'] ?? null)) {
@@ -3135,7 +3230,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function blockInlines(DOMNode $node): array
     {
@@ -3146,7 +3241,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function captionInlines(DOMNode $node): array
     {
@@ -3162,7 +3257,7 @@ final class HtmlAstBuilder
                     $out !== []
                     && $current !== []
                     && ($previousWasBlock || $currentIsBlock)
-                    && !$this->captionBoundaryHasSpace($out[array_key_last($out)], false)
+                    && !$this->captionBoundaryHasSpace(self::importedNode($out[array_key_last($out)]), false)
                     && !$this->captionBoundaryHasSpace($current[0], true)
                 ) {
                     $out[] = HtmlImportNodes::text(' ');
@@ -3177,22 +3272,24 @@ final class HtmlAstBuilder
         } finally {
             $this->session->inCaption = $previousCaptionState;
         }
-        $out = $this->hoistedRun($out);
+        $out = $this->hoistedRun(self::nodeList($out));
         $this->normalizeInlineBoundaries($out);
 
         return $this->trimBlockEdges($out);
     }
 
     /**
-     * @param array<string, mixed> $node
+     * @phpstan-param ImportedNode $node
+     *
+     * @param array $node
      * @param bool $atStart
      */
     private function captionBoundaryHasSpace(array $node, bool $atStart): bool
     {
-        if (($node['type'] ?? null) === 'hard_break') {
+        if ($node['type'] === 'hard_break') {
             return true;
         }
-        if (in_array($node['type'] ?? null, ['text', 'code'], true)) {
+        if (in_array($node['type'], ['text', 'code'], true)) {
             $pattern = $atStart ? '/^[ \t\n\r\f]/' : '/[ \t\n\r\f]$/';
 
             return preg_match($pattern, self::stringValue($node['value'] ?? null)) === 1;
@@ -3211,7 +3308,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param list<array<string, mixed>> $nodes
+     * @param list<ImportedNode> $nodes
      */
     private function normalizeInlineBoundaries(array &$nodes): void
     {
@@ -3260,7 +3357,9 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param array<string, mixed> $node
+     * @phpstan-param ImportedNode $node
+     *
+     * @param array $node
      */
     private function normalizeHardBreakPadding(array &$node): void
     {
@@ -3287,14 +3386,16 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param array<string, mixed> $node
+     * @phpstan-param ImportedNode $node
+     *
+     * @param array $node
      */
     private function inlineStartsWithSpace(array $node): bool
     {
-        if (($node['type'] ?? null) === 'text') {
+        if ($node['type'] === 'text') {
             return preg_match('/^[ \t]/', self::stringValue($node['value'] ?? null)) === 1;
         }
-        if (($node['type'] ?? null) === 'code') {
+        if ($node['type'] === 'code') {
             return preg_match('/^[ \t]/', self::stringValue($node['value'] ?? null)) === 1;
         }
         $children = self::nodeList($node['children'] ?? null);
@@ -3303,14 +3404,16 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param array<string, mixed> $node
+     * @phpstan-param ImportedNode $node
+     *
+     * @param array $node
      */
     private function inlineEndsWithSpace(array $node): bool
     {
-        if (($node['type'] ?? null) === 'text') {
+        if ($node['type'] === 'text') {
             return preg_match('/[ \t]$/', self::stringValue($node['value'] ?? null)) === 1;
         }
-        if (($node['type'] ?? null) === 'code') {
+        if ($node['type'] === 'code') {
             return preg_match('/[ \t]$/', self::stringValue($node['value'] ?? null)) === 1;
         }
         $children = self::nodeList($node['children'] ?? null);
@@ -3320,16 +3423,18 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param array<string, mixed> $node
+     * @phpstan-param ImportedNode $node
+     *
+     * @param array $node
      */
     private function trimInlineLeading(array &$node): void
     {
-        if (($node['type'] ?? null) === 'text') {
-            $node['value'] = preg_replace('/^[ \t]+/', '', self::stringValue($node['value'] ?? null)) ?? $node['value'];
+        if ($node['type'] === 'text') {
+            $node['value'] = preg_replace('/^[ \t]+/', '', self::stringValue($node['value'] ?? null)) ?? self::stringValue($node['value'] ?? null);
 
             return;
         }
-        if (($node['type'] ?? null) === 'span' && self::attrsValue($node['attrs'] ?? null) !== []) {
+        if ($node['type'] === 'span' && self::attrsValue($node['attrs'] ?? null) !== []) {
             return;
         }
         $plain = $this->plainInlineText([$node]);
@@ -3344,16 +3449,18 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param array<string, mixed> $node
+     * @phpstan-param ImportedNode $node
+     *
+     * @param array $node
      */
     private function trimInlineTrailing(array &$node): void
     {
-        if (($node['type'] ?? null) === 'text') {
-            $node['value'] = preg_replace('/[ \t]+$/', '', self::stringValue($node['value'] ?? null)) ?? $node['value'];
+        if ($node['type'] === 'text') {
+            $node['value'] = preg_replace('/[ \t]+$/', '', self::stringValue($node['value'] ?? null)) ?? self::stringValue($node['value'] ?? null);
 
             return;
         }
-        if (($node['type'] ?? null) === 'span' && self::attrsValue($node['attrs'] ?? null) !== []) {
+        if ($node['type'] === 'span' && self::attrsValue($node['attrs'] ?? null) !== []) {
             return;
         }
         $plain = $this->plainInlineText([$node]);
@@ -3371,7 +3478,7 @@ final class HtmlAstBuilder
     /**
      * @param list<\DOMNode> $nodes
      *
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function inlines(array $nodes): array
     {
@@ -3399,12 +3506,12 @@ final class HtmlAstBuilder
         }
 
         foreach ($out as $index => $inline) {
-            if (($inline['type'] ?? null) !== 'code' || ($inline['value'] ?? null) !== '') {
+            if ($inline['type'] !== 'code' || ($inline['value'] ?? null) !== '') {
                 continue;
             }
             $tail = array_slice($out, $index + 1);
             if (
-                $tail !== [] && self::every($tail, static fn (array $part): bool => ($part['type'] ?? null) === 'text' && trim(self::stringValue($part['value'] ?? null)) === '')
+                $tail !== [] && self::every($tail, static fn (array $part): bool => $part['type'] === 'text' && trim(self::stringValue($part['value'] ?? null)) === '')
             ) {
                 $out = array_slice($out, 0, $index + 1);
 
@@ -3419,7 +3526,7 @@ final class HtmlAstBuilder
      * Whether the last (`$end`) or first inline of `$nodes` ends in something
      * other than whitespace. Containers are read through to their text.
      *
-     * @param list<array<string, mixed>> $nodes
+     * @param list<ImportedNode> $nodes
      * @param bool $end
      */
     private static function edgeIsContent(array $nodes, bool $end): bool
@@ -3453,9 +3560,9 @@ final class HtmlAstBuilder
      * Close an inline run: hoist the edge whitespace of every link and span in
      * it, then merge the neighboring text.
      *
-     * @param list<array<string, mixed>> $nodes
+     * @param list<ImportedNode> $nodes
      *
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function hoistedRun(array $nodes): array
     {
@@ -3470,10 +3577,10 @@ final class HtmlAstBuilder
      * merges with whitespace already there (markup-carve/carve#2361).
      * Whitespace-only content stays, and so does U+00A0, which is content.
      *
-     * @param list<array<string, mixed>> $nodes
+     * @param list<ImportedNode> $nodes
      * @param bool $withinLinkOrSpan
      *
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function hoistEdgeSpace(array $nodes, bool $withinLinkOrSpan = false): array
     {
@@ -3505,8 +3612,8 @@ final class HtmlAstBuilder
             $lead = false;
             $trail = false;
             $children = self::nodeList($node['children'] ?? null);
-            $linkOrSpan = !$withinLinkOrSpan && in_array($node['type'] ?? null, ['link', 'span'], true);
-            $formatting = $withinLinkOrSpan && in_array($node['type'] ?? null, [
+            $linkOrSpan = !$withinLinkOrSpan && in_array($node['type'], ['link', 'span'], true);
+            $formatting = $withinLinkOrSpan && in_array($node['type'], [
                 'emphasis', 'strong', 'underline', 'strike', 'highlight',
                 'insert', 'delete', 'superscript', 'subscript',
             ], true);
@@ -3514,12 +3621,12 @@ final class HtmlAstBuilder
                 $children = $this->coalesceText($this->hoistEdgeSpace($children, true));
                 $node['children'] = $children;
             }
-            $blankOnly = self::every($children, static fn (array $child): bool => ($child['type'] ?? null) === 'text'
+            $blankOnly = self::every($children, static fn (array $child): bool => $child['type'] === 'text'
                 && preg_match('/^[ \t]*$/D', self::stringValue($child['value'] ?? null)) === 1);
             if (($linkOrSpan || $formatting) && !$blankOnly) {
                 if ($startsBlank($children[0])) {
                     $lead = true;
-                    $children[0]['value'] = preg_replace('/^[ \t]+/', '', self::stringValue($children[0]['value'])) ?? '';
+                    $children[0]['value'] = preg_replace('/^[ \t]+/', '', self::stringValue($children[0]['value'] ?? null)) ?? '';
                     if ($children[0]['value'] === '') {
                         array_shift($children);
                     }
@@ -3527,7 +3634,7 @@ final class HtmlAstBuilder
                 $last = array_key_last($children);
                 if ($last !== null && $endsBlank($children[$last])) {
                     $trail = true;
-                    $children[$last]['value'] = preg_replace('/[ \t]+$/', '', self::stringValue($children[$last]['value'])) ?? '';
+                    $children[$last]['value'] = preg_replace('/[ \t]+$/', '', self::stringValue($children[$last]['value'] ?? null)) ?? '';
                     if ($children[$last]['value'] === '') {
                         array_pop($children);
                     }
@@ -3535,7 +3642,7 @@ final class HtmlAstBuilder
                 if ($lead || $trail) {
                     $node['children'] = $children;
                     if (isset($node['rawRef'], $node['ref'])) {
-                        $label = $this->plainInlineText($children);
+                        $label = $this->plainInlineText(self::nodeList($children));
                         $ref = self::stringValue($node['ref']);
                         $node['rawRef'] = '[' . $label . ']' . ($label === $ref ? '[]' : '[' . $ref . ']');
                     }
@@ -3556,7 +3663,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function inline(DOMNode $node): array
     {
@@ -3571,7 +3678,7 @@ final class HtmlAstBuilder
             if (
                 str_contains($node->textContent, '%}')
                 || preg_match('/\R\s*\R/u', $node->textContent) === 1
-                || self::commentBreaksACellRow($node, $this->listTableForBlockCells)
+                || self::commentBreaksACellRow($node, $this->listTableForBlockCells, $this->session->tableBlockCells)
                 || self::commentBreaksAHeadingLine($node)
             ) {
                 return [];
@@ -3630,34 +3737,7 @@ final class HtmlAstBuilder
             return [['type' => 'hard_break']];
         }
         if ($tag === 'math') {
-            $content = $this->mathTex($node);
-            if ($content === null) {
-                if ($this->importMode !== 'roundtrip') {
-                    $text = self::linearMathText($node);
-
-                    return $text === null ? [] : [HtmlImportNodes::text($text)];
-                }
-                $html = HtmlDomLoader::serialize($node);
-                $this->keepRaw($node);
-
-                return [
-                    [
-                        'type' => 'raw_inline',
-                        'content' => rtrim($html, "\n"),
-                        'format' => 'html',
-                    ],
-                ];
-            }
-
-            $math = [
-                'type' => 'math',
-                'display' => strtolower($node->getAttribute('display')) === 'block',
-                'content' => $content,
-            ];
-            // `display` and `alttext` are read as the node; `xmlns` is the element's namespace.
-            $this->attachAttrs($math, $node, ['xmlns', 'display', 'alttext']);
-
-            return [$math];
+            return $this->inlineMath($node);
         }
         if ($tag === 'span') {
             $token = trim($node->textContent);
@@ -3709,167 +3789,10 @@ final class HtmlAstBuilder
             ];
         }
         if ($tag === 'img') {
-            if (self::carriesNoDestination($node->getAttribute('src'))) {
-                $alt = $node->getAttribute('alt');
-                if ($alt !== '' && $node->hasAttribute('title')) {
-                    return [
-                        [
-                            'type' => 'span',
-                            'children' => [HtmlImportNodes::text($alt)],
-                            'attrs' => [
-                                'keyValues' => ['title' => $node->getAttribute('title')],
-                                'order' => ['title'],
-                            ],
-                        ],
-                    ];
-                }
-
-                return $alt === '' ? [] : [HtmlImportNodes::text($alt)];
-            }
-            if (
-                $this->importMode === 'roundtrip'
-                && (str_contains($node->getAttribute('alt'), '[') || str_contains($node->getAttribute('alt'), '\\'))
-            ) {
-                $html = $this->sanitizedElementHtml($node);
-                $serialized = HtmlDomLoader::serialize($node);
-                if ($html === rtrim($serialized, "\n")) {
-                    $this->keepRaw($node);
-                }
-
-                return [
-                    [
-                        'type' => 'raw_inline',
-                        'content' => $html,
-                        'format' => 'html',
-                    ],
-                ];
-            }
-            $image = [
-                'type' => 'image',
-                'src' => $node->getAttribute('src'),
-                'alt' => $node->getAttribute('alt'),
-            ];
-            if ($node->hasAttribute('title')) {
-                $image['title'] = $node->getAttribute('title');
-            }
-            if ($this->importMode === 'roundtrip' && $this->sourceSafe && $node->hasAttribute('data-djot-ref')) {
-                $ref = $node->getAttribute('data-djot-ref');
-                $image['ref'] = $ref;
-                $image['rawRef'] = '![' . $node->getAttribute('alt') . ']'
-                    . ($ref === $node->getAttribute('alt') ? '[]' : '[' . $ref . ']');
-                $this->session->referenceDefinitions[$ref] = $node->getAttribute('src');
-            }
-            $skip = ['src', 'alt', 'title'];
-            if ($this->importMode === 'roundtrip') {
-                $skip[] = 'data-djot-ref';
-            }
-            $this->attachAttrs($image, $node, $skip);
-
-            return [$image];
+            return $this->inlineImage($node);
         }
         if ($tag === 'a') {
-            // Raw HTML would write a denied destination the report says was dropped.
-            if ($this->importMode === 'roundtrip' && !self::holdsADeniedDestination($node)) {
-                foreach ($node->getElementsByTagName('img') as $image) {
-                    if (preg_match('/[\\[\\]\\\\]/', $image->getAttribute('alt')) === 1) {
-                        $html = HtmlDomLoader::serialize($node);
-                        $this->keepRaw($node);
-
-                        return [
-                            [
-                                'type' => 'raw_inline',
-                                'content' => rtrim($html, "\n"),
-                                'format' => 'html',
-                            ],
-                        ];
-                    }
-                }
-            }
-            $children = $this->inlines($this->children($node));
-            if (self::carriesNoDestination($node->getAttribute('href'))) {
-                $skip = ['href'];
-                foreach ($node->attributes as $attribute) {
-                    if (str_starts_with(strtolower(HtmlDomLoader::attributeName($attribute)), 'data-djot-')) {
-                        $skip[] = strtolower(HtmlDomLoader::attributeName($attribute));
-                    }
-                }
-                $attrs = $this->attrs($node, $skip);
-                if ($attrs !== []) {
-                    return [['type' => 'span', 'children' => $children, 'attrs' => $attrs]];
-                }
-
-                return $children;
-            }
-            if ($node->hasAttribute('data-djot-inline-footnote-html')) {
-                $content = $this->inlineHtml($node->getAttribute('data-djot-inline-footnote-html'));
-                $class = $node->getAttribute('data-djot-inline-footnote-class');
-
-                return [
-                    [
-                        'type' => 'span',
-                        'children' => $content,
-                        'attrs' => [
-                            'classes' => [$class === '' ? 'fn' : $class],
-                            'order' => ['.class'],
-                        ],
-                    ],
-                ];
-            }
-            if ($node->hasAttribute('data-djot-footnote-label')) {
-                return [
-                    [
-                        'type' => 'footnote_ref',
-                        'label' => $node->getAttribute('data-djot-footnote-label'),
-                    ],
-                ];
-            }
-            if (strtolower($node->getAttribute('role')) === 'doc-noteref') {
-                $href = $node->getAttribute('href');
-                $fragment = str_starts_with($href, '#') ? substr($href, 1) : trim($node->textContent);
-
-                return [['type' => 'footnote_ref', 'label' => $this->footnoteLabel($fragment)]];
-            }
-            if ($this->session->inFootnoteDefinition && str_starts_with($node->getAttribute('href'), '#fnref')) {
-                return [];
-            }
-            if ($node->hasAttribute('data-djot-autolink')) {
-                $autolink = [
-                    'type' => 'autolink',
-                    'href' => $node->getAttribute('href'),
-                    'text' => trim($node->textContent),
-                ];
-                $this->attachAttrs($autolink, $node, ['href', 'data-djot-autolink']);
-
-                return [$autolink];
-            }
-            $link = ['type' => 'link', 'href' => $node->getAttribute('href'), 'children' => $children];
-            if ($this->importMode === 'roundtrip' && $node->hasAttribute('data-djot-ref')) {
-                $labelText = $this->plainInlineText($children);
-                $ref = $node->getAttribute('data-djot-ref');
-                if ($ref === '') {
-                    $ref = trim($labelText);
-                }
-                if ($ref !== '' && !str_contains($labelText, ']') && !str_contains($ref, ']')) {
-                    $link['ref'] = $ref;
-                    $collapsed = $labelText === $ref;
-                    $link['rawRef'] = '[' . $labelText . ']'
-                        . ($collapsed ? '[]' : '[' . $ref . ']');
-                    $this->session->referenceDefinitions[$ref] = $node->getAttribute('href');
-                }
-            }
-            if ($node->hasAttribute('title')) {
-                $link['title'] = $node->getAttribute('title');
-            }
-            $skip = ['href', 'title', 'data-djot-autolink', 'data-djot-footnote-label'];
-            if ($this->importMode === 'roundtrip') {
-                $skip[] = 'data-djot-ref';
-            }
-            if ($this->hasClass($node, 'index-backref')) {
-                $skip[] = 'aria-label';
-            }
-            $this->attachAttrs($link, $node, $skip);
-
-            return [$link];
+            return $this->inlineLink($node);
         }
         if ($tag === 'code') {
             if ($node->textContent === '') {
@@ -4020,7 +3943,223 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
+     */
+    private function inlineMath(DOMElement $node): array
+    {
+        $content = $this->mathTex($node);
+        if ($content === null) {
+            if ($this->importMode !== 'roundtrip') {
+                $text = self::linearMathText($node);
+
+                return $text === null ? [] : [HtmlImportNodes::text($text)];
+            }
+            $html = HtmlDomLoader::serialize($node);
+            $this->keepRaw($node);
+
+            return [
+                [
+                    'type' => 'raw_inline',
+                    'content' => rtrim($html, "\n"),
+                    'format' => 'html',
+                ],
+            ];
+        }
+
+        $math = [
+            'type' => 'math',
+            'display' => strtolower($node->getAttribute('display')) === 'block',
+            'content' => $content,
+        ];
+        // `display` and `alttext` are read as the node; `xmlns` is the element's namespace.
+        $this->attachAttrs($math, $node, ['xmlns', 'display', 'alttext']);
+
+        return [$math];
+    }
+
+    /**
+     * @return list<ImportedNode>
+     */
+    private function inlineImage(DOMElement $node): array
+    {
+        if (self::carriesNoDestination($node->getAttribute('src'))) {
+            $alt = $node->getAttribute('alt');
+            if ($alt !== '' && $node->hasAttribute('title')) {
+                return [
+                    [
+                        'type' => 'span',
+                        'children' => [HtmlImportNodes::text($alt)],
+                        'attrs' => [
+                            'keyValues' => ['title' => $node->getAttribute('title')],
+                            'order' => ['title'],
+                        ],
+                    ],
+                ];
+            }
+
+            return $alt === '' ? [] : [HtmlImportNodes::text($alt)];
+        }
+        if (
+            $this->importMode === 'roundtrip'
+            && (str_contains($node->getAttribute('alt'), '[') || str_contains($node->getAttribute('alt'), '\\'))
+        ) {
+            $html = $this->sanitizedElementHtml($node);
+            $serialized = HtmlDomLoader::serialize($node);
+            if ($html === rtrim($serialized, "\n")) {
+                $this->keepRaw($node);
+            }
+
+            return [
+                [
+                    'type' => 'raw_inline',
+                    'content' => $html,
+                    'format' => 'html',
+                ],
+            ];
+        }
+        $image = [
+            'type' => 'image',
+            'src' => $node->getAttribute('src'),
+            'alt' => $node->getAttribute('alt'),
+        ];
+        if ($node->hasAttribute('title')) {
+            $image['title'] = $node->getAttribute('title');
+        }
+        if ($this->importMode === 'roundtrip' && $this->sourceSafe && $node->hasAttribute('data-djot-ref')) {
+            $ref = $node->getAttribute('data-djot-ref');
+            $image['ref'] = $ref;
+            $image['rawRef'] = '![' . $node->getAttribute('alt') . ']'
+                . ($ref === $node->getAttribute('alt') ? '[]' : '[' . $ref . ']');
+            $this->session->referenceDefinitions[$ref] = $node->getAttribute('src');
+        }
+        $skip = ['src', 'alt', 'title'];
+        if ($this->importMode === 'roundtrip') {
+            $skip[] = 'data-djot-ref';
+        }
+        $this->attachAttrs($image, $node, $skip);
+
+        return [$image];
+    }
+
+    /**
+     * @return list<ImportedNode>
+     */
+    private function inlineLink(DOMElement $node): array
+    {
+        // Raw HTML would write a denied destination the report says was dropped.
+        if ($this->importMode === 'roundtrip' && !self::holdsADeniedDestination($node)) {
+            foreach ($node->getElementsByTagName('img') as $image) {
+                if (preg_match('/[\\[\\]\\\\]/', $image->getAttribute('alt')) === 1) {
+                    $html = HtmlDomLoader::serialize($node);
+                    $this->keepRaw($node);
+
+                    return [
+                        [
+                            'type' => 'raw_inline',
+                            'content' => rtrim($html, "\n"),
+                            'format' => 'html',
+                        ],
+                    ];
+                }
+            }
+        }
+        $outerKinds = $this->session->inlineTypeStack;
+        if (!self::carriesNoDestination($node->getAttribute('href'))) {
+            $this->session->inlineTypeStack = [];
+        }
+        try {
+            $children = $this->inlines($this->children($node));
+        } finally {
+            $this->session->inlineTypeStack = $outerKinds;
+        }
+        if (self::carriesNoDestination($node->getAttribute('href'))) {
+            $skip = ['href'];
+            foreach ($node->attributes as $attribute) {
+                if (str_starts_with(strtolower(HtmlDomLoader::attributeName($attribute)), 'data-djot-')) {
+                    $skip[] = strtolower(HtmlDomLoader::attributeName($attribute));
+                }
+            }
+            $attrs = $this->attrs($node, $skip);
+            if ($attrs !== []) {
+                return [['type' => 'span', 'children' => $children, 'attrs' => $attrs]];
+            }
+
+            return $children;
+        }
+        if ($node->hasAttribute('data-djot-inline-footnote-html')) {
+            $content = $this->inlineHtml($node->getAttribute('data-djot-inline-footnote-html'));
+            $class = $node->getAttribute('data-djot-inline-footnote-class');
+
+            return [
+                [
+                    'type' => 'span',
+                    'children' => $content,
+                    'attrs' => [
+                        'classes' => [$class === '' ? 'fn' : $class],
+                        'order' => ['.class'],
+                    ],
+                ],
+            ];
+        }
+        if ($node->hasAttribute('data-djot-footnote-label')) {
+            return [
+                [
+                    'type' => 'footnote_ref',
+                    'label' => $node->getAttribute('data-djot-footnote-label'),
+                ],
+            ];
+        }
+        if (strtolower($node->getAttribute('role')) === 'doc-noteref') {
+            $href = $node->getAttribute('href');
+            $fragment = str_starts_with($href, '#') ? substr($href, 1) : trim($node->textContent);
+
+            return [['type' => 'footnote_ref', 'label' => $this->footnoteLabel($fragment)]];
+        }
+        if ($this->session->inFootnoteDefinition && str_starts_with($node->getAttribute('href'), '#fnref')) {
+            return [];
+        }
+        if ($node->hasAttribute('data-djot-autolink')) {
+            $autolink = [
+                'type' => 'autolink',
+                'href' => $node->getAttribute('href'),
+                'text' => trim($node->textContent),
+            ];
+            $this->attachAttrs($autolink, $node, ['href', 'data-djot-autolink']);
+
+            return [$autolink];
+        }
+        $link = ['type' => 'link', 'href' => $node->getAttribute('href'), 'children' => $children];
+        if ($this->importMode === 'roundtrip' && $node->hasAttribute('data-djot-ref')) {
+            $labelText = $this->plainInlineText(self::nodeList($children));
+            $ref = $node->getAttribute('data-djot-ref');
+            if ($ref === '') {
+                $ref = trim($labelText);
+            }
+            if ($ref !== '' && !str_contains($labelText, ']') && !str_contains($ref, ']')) {
+                $link['ref'] = $ref;
+                $collapsed = $labelText === $ref;
+                $link['rawRef'] = '[' . $labelText . ']'
+                    . ($collapsed ? '[]' : '[' . $ref . ']');
+                $this->session->referenceDefinitions[$ref] = $node->getAttribute('href');
+            }
+        }
+        if ($node->hasAttribute('title')) {
+            $link['title'] = $node->getAttribute('title');
+        }
+        $skip = ['href', 'title', 'data-djot-autolink', 'data-djot-footnote-label'];
+        if ($this->importMode === 'roundtrip') {
+            $skip[] = 'data-djot-ref';
+        }
+        if ($this->hasClass($node, 'index-backref')) {
+            $skip[] = 'aria-label';
+        }
+        $this->attachAttrs($link, $node, $skip);
+
+        return [$link];
+    }
+
+    /**
+     * @return list<ImportedNode>
      */
     private function ruby(DOMElement $element): array
     {
@@ -4113,7 +4252,7 @@ final class HtmlAstBuilder
         if ($output === []) {
             return [];
         }
-        if (count($output) === 1 && ($output[0]['type'] ?? null) === 'ruby') {
+        if (count($output) === 1 && $output[0]['type'] === 'ruby') {
             $this->attachAttrs($output[0], $element);
 
             return $output;
@@ -4129,8 +4268,8 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param list<array<string, mixed>> $run
-     * @param list<array<string, mixed>> $output
+     * @param list<array{base: list<ImportedNode>, annotation: list<ImportedNode>}> $run
+     * @param list<ImportedNode> $output
      */
     private static function flushRubyRun(array &$run, array &$output): void
     {
@@ -4166,7 +4305,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return list<array<string, mixed>>|null
+     * @return list<ImportedNode>|null
      */
     private function roundTripBlocks(DOMElement $node): ?array
     {
@@ -4184,7 +4323,7 @@ final class HtmlAstBuilder
             'UTF-8',
         );
         $tree = (new AstCodec())->encode(CarveConverter::create()->parse($source));
-        $children = self::nodeList($tree['children'] ?? null);
+        $children = self::nodeList($tree['children']);
 
         if (
             isset($children[0])
@@ -4195,7 +4334,7 @@ final class HtmlAstBuilder
             }
             $this->setPrivateAttribute($children[0], "\0carve-stored-source", $source);
 
-            return [$children[0]];
+            return self::nodeList([$children[0]]);
         }
 
         return $children;
@@ -4214,31 +4353,9 @@ final class HtmlAstBuilder
 
     private function mathTex(DOMElement $node): ?string
     {
-        foreach ($node->childNodes as $semantics) {
-            if (!$semantics instanceof DOMElement || strtolower(HtmlDomLoader::elementName($semantics)) !== 'semantics') {
-                continue;
-            }
-            foreach ($semantics->childNodes as $annotation) {
-                if (!$annotation instanceof DOMElement || strtolower(HtmlDomLoader::elementName($annotation)) !== 'annotation') {
-                    continue;
-                }
-                $encoding = strtolower(trim($annotation->getAttribute('encoding')));
-                if (!in_array($encoding, ['application/x-tex', 'text/x-tex', 'latex'], true)) {
-                    continue;
-                }
-                $content = trim($annotation->textContent);
-                if ($content !== '') {
-                    return $content;
-                }
-            }
-        }
-        $alttext = trim($node->getAttribute('alttext'));
-        if ($alttext !== '') {
-            return $alttext;
-        }
-        $alt = self::hiddenFormulaImageAlt($node);
+        $content = HtmlMathTex::resolve($node)['content'];
 
-        return $alt === '' ? null : $alt;
+        return $content === '' ? null : $content;
     }
 
     /**
@@ -4248,12 +4365,7 @@ final class HtmlAstBuilder
      */
     public static function hiddenFormulaImageAlt(DOMElement $math): string
     {
-        if (!self::mathIsHidden($math)) {
-            return '';
-        }
-        $image = self::fallbackImage($math);
-
-        return $image === null ? '' : trim($image->getAttribute('alt'));
+        return HtmlMathTex::hiddenFormulaImageAlt($math);
     }
 
     /**
@@ -4262,20 +4374,7 @@ final class HtmlAstBuilder
      */
     public static function isDroppedFormulaImage(DOMElement $image): bool
     {
-        $alt = trim($image->getAttribute('alt'));
-        if ($alt === '') {
-            return false;
-        }
-        $previous = self::adjacentElement($image, false);
-        if ($previous === null) {
-            return false;
-        }
-        $math = strtolower(HtmlDomLoader::elementName($previous)) === 'math' ? $previous : self::soleMath($previous);
-        if ($math === null || self::fallbackImage($math) !== $image) {
-            return false;
-        }
-
-        return self::mathTexContent($math) === $alt;
+        return HtmlMathTex::isDroppedFormulaImage($image);
     }
 
     /**
@@ -4283,27 +4382,7 @@ final class HtmlAstBuilder
      */
     public static function mathTexContent(DOMElement $math): string
     {
-        foreach ($math->childNodes as $semantics) {
-            if (!$semantics instanceof DOMElement || strtolower(HtmlDomLoader::elementName($semantics)) !== 'semantics') {
-                continue;
-            }
-            foreach ($semantics->childNodes as $annotation) {
-                if (!$annotation instanceof DOMElement || strtolower(HtmlDomLoader::elementName($annotation)) !== 'annotation') {
-                    continue;
-                }
-                $encoding = strtolower(trim($annotation->getAttribute('encoding')));
-                if (!in_array($encoding, ['application/x-tex', 'text/x-tex', 'latex'], true)) {
-                    continue;
-                }
-                $content = trim($annotation->textContent);
-                if ($content !== '') {
-                    return $content;
-                }
-            }
-        }
-        $alttext = trim($math->getAttribute('alttext'));
-
-        return $alttext !== '' ? $alttext : self::hiddenFormulaImageAlt($math);
+        return HtmlMathTex::resolve($math)['content'];
     }
 
     /**
@@ -4373,15 +4452,19 @@ final class HtmlAstBuilder
      * A pipe-table row is one line, so a comment holding a line break has no
      * spelling in a cell (markup-carve/carve#2372). A list-table cell is not a
      * row, so it is not held to that.
+     *
+     * @param \DOMComment $comment
+     * @param bool $listTableForBlockCells
+     * @param \SplObjectStorage<\DOMElement, bool>|null $tableBlockCells Decisions for a stable import DOM.
      */
-    public static function commentBreaksACellRow(DOMComment $comment, bool $listTableForBlockCells): bool
+    public static function commentBreaksACellRow(DOMComment $comment, bool $listTableForBlockCells, ?SplObjectStorage $tableBlockCells = null): bool
     {
         if (preg_match('/[\r\n]/', $comment->textContent) !== 1) {
             return false;
         }
         $cell = self::enclosingCell($comment);
 
-        return $cell !== null && !($listTableForBlockCells && self::tableHoldsABlockCell($cell));
+        return $cell !== null && !($listTableForBlockCells && self::tableHoldsABlockCell($cell, $tableBlockCells));
     }
 
     /**
@@ -4416,20 +4499,32 @@ final class HtmlAstBuilder
     /**
      * Whether the table around this cell is written as a list table under
      * `listTableForBlockCells`, the same test `table()` applies.
+     *
+     * @param \DOMElement $cell
+     * @param \SplObjectStorage<\DOMElement, bool>|null $tableBlockCells Decisions for a stable import DOM.
      */
-    public static function tableHoldsABlockCell(DOMElement $cell): bool
+    public static function tableHoldsABlockCell(DOMElement $cell, ?SplObjectStorage $tableBlockCells = null): bool
     {
         for ($table = $cell->parentNode; $table instanceof DOMElement; $table = $table->parentNode) {
             if (strtolower(HtmlDomLoader::elementName($table)) !== 'table') {
                 continue;
             }
+            if ($tableBlockCells !== null && isset($tableBlockCells[$table])) {
+                return $tableBlockCells[$table];
+            }
+            $holdsBlocks = false;
             foreach ($table->getElementsByTagName('*') as $candidate) {
                 if (in_array(strtolower(HtmlDomLoader::elementName($candidate)), ['td', 'th'], true) && self::cellHoldsBlocks($candidate)) {
-                    return true;
+                    $holdsBlocks = true;
+
+                    break;
                 }
             }
+            if ($tableBlockCells !== null) {
+                $tableBlockCells[$table] = $holdsBlocks;
+            }
 
-            return false;
+            return $holdsBlocks;
         }
 
         return false;
@@ -4441,90 +4536,8 @@ final class HtmlAstBuilder
             || ($node instanceof DOMText && preg_match('/^[ \t\n\r\f]*$/D', $node->textContent) === 1);
     }
 
-    private static function adjacentElement(DOMNode $node, bool $forward): ?DOMElement
-    {
-        $sibling = $forward ? $node->nextSibling : $node->previousSibling;
-        while ($sibling !== null && self::isBlankOrComment($sibling)) {
-            $sibling = $forward ? $sibling->nextSibling : $sibling->previousSibling;
-        }
-
-        return $sibling instanceof DOMElement ? $sibling : null;
-    }
-
     /**
-     * The `<math>` a `<span>` holds and nothing else.
-     */
-    private static function soleMath(DOMElement $wrapper): ?DOMElement
-    {
-        if (strtolower(HtmlDomLoader::elementName($wrapper)) !== 'span') {
-            return null;
-        }
-        $math = null;
-        foreach ($wrapper->childNodes as $child) {
-            if (self::isBlankOrComment($child)) {
-                continue;
-            }
-            if ($math !== null || !$child instanceof DOMElement || strtolower(HtmlDomLoader::elementName($child)) !== 'math') {
-                return null;
-            }
-            $math = $child;
-        }
-
-        return $math;
-    }
-
-    /**
-     * The `<img>` that renders a formula for a reader without MathML: the
-     * next element after the `<math>`, or after a `<span>` holding only it.
-     */
-    private static function fallbackImage(DOMElement $math): ?DOMElement
-    {
-        $found = self::adjacentElement($math, true);
-        $wrapper = $math->parentNode;
-        if ($found === null && $wrapper instanceof DOMElement && self::soleMath($wrapper) === $math) {
-            $found = self::adjacentElement($wrapper, true);
-        }
-
-        return $found !== null && strtolower(HtmlDomLoader::elementName($found)) === 'img' ? $found : null;
-    }
-
-    private static function mathIsHidden(DOMElement $math): bool
-    {
-        if (self::hiddenByStyle($math)) {
-            return true;
-        }
-        $wrapper = $math->parentNode;
-
-        return $wrapper instanceof DOMElement && self::soleMath($wrapper) === $math && self::hiddenByStyle($wrapper);
-    }
-
-    /**
-     * The effective inline `display` is `none`: the last declaration wins, an
-     * `!important` one first.
-     */
-    private static function hiddenByStyle(DOMElement $node): bool
-    {
-        $display = null;
-        $important = false;
-        foreach (explode(';', $node->getAttribute('style')) as $declaration) {
-            $parts = explode(':', $declaration, 2);
-            if (count($parts) !== 2 || strtolower(trim($parts[0])) !== 'display') {
-                continue;
-            }
-            $value = strtolower(trim($parts[1]));
-            $isImportant = preg_match('/!\s*important$/D', $value) === 1;
-            if ($important && !$isImportant) {
-                continue;
-            }
-            $display = trim((string)preg_replace('/!\s*important$/D', '', $value));
-            $important = $isImportant;
-        }
-
-        return $display === 'none';
-    }
-
-    /**
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function inlineHtml(string $html): array
     {
@@ -4607,13 +4620,13 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param list<array<string, mixed>> $nodes
+     * @param list<ImportedNode> $nodes
      */
     private function plainInlineText(array $nodes): string
     {
         $text = '';
         foreach ($nodes as $node) {
-            if (($node['type'] ?? null) === 'text') {
+            if ($node['type'] === 'text') {
                 $text .= self::stringValue($node['value'] ?? null);
             } elseif (is_array($node['children'] ?? null)) {
                 $text .= $this->plainInlineText(self::nodeList($node['children']));
@@ -4659,9 +4672,9 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param list<array<string, mixed>> $blocks
+     * @param list<ImportedNode> $blocks
      *
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function flattenBlocks(array $blocks): array
     {
@@ -4676,13 +4689,15 @@ final class HtmlAstBuilder
             }
         }
 
-        return $this->coalesceText($out);
+        return $this->coalesceText(self::nodeList($out));
     }
 
     /**
-     * @param array<string, mixed> $node
+     * @phpstan-param ImportedNode $node
      *
-     * @return list<array<string, mixed>>
+     * @param array $node
+     *
+     * @return list<ImportedNode>
      */
     private function projectToInlines(array $node): array
     {
@@ -4714,7 +4729,7 @@ final class HtmlAstBuilder
             'text' => true,
             'underline' => true,
         ];
-        $type = $node['type'] ?? null;
+        $type = $node['type'];
         // A block comment reaching an inline-only slot is spelled inline: a
         // line comment there would swallow the rest of the row.
         if ($type === 'comment' && ($node['block'] ?? false) === true) {
@@ -4725,7 +4740,7 @@ final class HtmlAstBuilder
 
             return [['type' => 'comment', 'content' => $content, 'delimited' => true, 'block' => false]];
         }
-        if (is_string($type) && isset($inlineTypes[$type])) {
+        if (isset($inlineTypes[$type])) {
             return [$node];
         }
         // A code block reaching an inline-only slot becomes a code SPAN, which is
@@ -4778,7 +4793,7 @@ final class HtmlAstBuilder
                 array_push($out, ...$projected);
             }
 
-            return $out;
+            return self::nodeList($out);
         }
         if ($type === 'table') {
             // The cell walk below does not reach a nested table's own caption,
@@ -4798,7 +4813,7 @@ final class HtmlAstBuilder
                 }
             }
 
-            return $out;
+            return self::nodeList($out);
         }
 
         $out = [];
@@ -4812,8 +4827,8 @@ final class HtmlAstBuilder
                 if (
                     $out !== []
                     && $projected !== []
-                    && !isset($inlineTypes[$child['type'] ?? ''])
-                    && !$this->inlineEndsWithSpace($out[count($out) - 1])
+                    && !isset($inlineTypes[$child['type']])
+                    && !$this->inlineEndsWithSpace(self::importedNode($out[count($out) - 1]))
                     && !$this->inlineStartsWithSpace($projected[0])
                 ) {
                     $out[] = HtmlImportNodes::text(' ');
@@ -4824,7 +4839,7 @@ final class HtmlAstBuilder
             }
         }
 
-        return $out;
+        return self::nodeList($out);
     }
 
     /**
@@ -4910,16 +4925,16 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param list<array<string, mixed>> $nodes
+     * @param list<ImportedNode> $nodes
      *
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function coalesceText(array $nodes): array
     {
         $out = [];
         foreach ($nodes as $node) {
             $last = array_key_last($out);
-            if ($last !== null && ($node['type'] ?? null) === 'text' && ($out[$last]['type'] ?? null) === 'text') {
+            if ($last !== null && $node['type'] === 'text' && $out[$last]['type'] === 'text') {
                 $out[$last]['value'] = self::stringValue($out[$last]['value'] ?? null)
                     . self::stringValue($node['value'] ?? null);
             } else {
@@ -4931,11 +4946,11 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @param list<array<string, mixed>> $nodes
+     * @param list<ImportedNode> $nodes
      * @param bool $leading
      * @param bool $trailing
      *
-     * @return list<array<string, mixed>>
+     * @return list<ImportedNode>
      */
     private function trimBlockEdges(array $nodes, bool $leading = true, bool $trailing = true): array
     {
@@ -4949,7 +4964,7 @@ final class HtmlAstBuilder
         }
         while ($trailing && $nodes !== []) {
             $last = array_key_last($nodes);
-            if (($nodes[$last]['type'] ?? null) !== 'text') {
+            if ($nodes[$last]['type'] !== 'text') {
                 break;
             }
             $value = self::stringValue($nodes[$last]['value'] ?? null);
@@ -4962,7 +4977,7 @@ final class HtmlAstBuilder
 
         foreach ($nodes as $index => &$node) {
             if (
-                !in_array($node['type'] ?? null, [
+                !in_array($node['type'], [
                     'emphasis', 'strong', 'underline', 'strike', 'highlight',
                     'insert', 'delete', 'superscript', 'subscript',
                 ], true)
@@ -4971,7 +4986,7 @@ final class HtmlAstBuilder
             }
             $children = self::nodeList($node['children'] ?? null);
             if (
-                self::every($children, static fn (array $child): bool => ($child['type'] ?? null) === 'text'
+                self::every($children, static fn (array $child): bool => $child['type'] === 'text'
                 && preg_match('/^[ \t]*$/D', self::stringValue($child['value'] ?? null)) === 1)
             ) {
                 continue;
@@ -4979,10 +4994,10 @@ final class HtmlAstBuilder
             $previous = $nodes[$index - 1] ?? null;
             $next = $nodes[$index + 1] ?? null;
             $before = $previous === null ? $leading
-                : (($previous['type'] ?? null) === 'hard_break' || $this->inlineEndsWithSpace($previous));
+                : ($previous['type'] === 'hard_break' || $this->inlineEndsWithSpace($previous));
             $after = $next === null ? $trailing
-                : (($next['type'] ?? null) === 'hard_break'
-                    || (($next['type'] ?? null) === 'text' && $this->inlineStartsWithSpace($next)));
+                : ($next['type'] === 'hard_break'
+                    || ($next['type'] === 'text' && $this->inlineStartsWithSpace($next)));
             $node['children'] = $this->trimBlockEdges($children, $before, $after);
         }
         unset($node);

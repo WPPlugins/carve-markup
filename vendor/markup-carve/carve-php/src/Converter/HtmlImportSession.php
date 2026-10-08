@@ -11,10 +11,17 @@ use SplObjectStorage;
  * Mutable state and DOM decisions owned by one HTML import.
  *
  * @internal
+ *
+ * @phpstan-import-type ImportedNode from \MarkupCarve\Carve\Converter\HtmlAstBuildResult
  */
 final class HtmlImportSession
 {
     public ?DOMDocument $builtDocument = null;
+
+    /**
+     * @var \SplObjectStorage<\DOMNode, int>
+     */
+    public SplObjectStorage $pathSiblingIndices;
 
     /**
      * Serialized summary titles; null keeps the summary as body content.
@@ -83,6 +90,11 @@ final class HtmlImportSession
      */
     public SplObjectStorage $flattenedSummaryBlocks;
 
+    /**
+     * @var \SplObjectStorage<\DOMElement, bool>
+     */
+    public SplObjectStorage $tableBlockCells;
+
     public ?bool $tableCellAllowsEmptyCode = null;
 
     /**
@@ -91,7 +103,7 @@ final class HtmlImportSession
     public array $footnoteTargets = [];
 
     /**
-     * @var list<array<string, mixed>>
+     * @var list<ImportedNode>
      */
     public array $footnoteDefinitions = [];
 
@@ -130,6 +142,7 @@ final class HtmlImportSession
 
     public function __construct()
     {
+        $this->pathSiblingIndices = new SplObjectStorage();
         $this->summaryTitles = new SplObjectStorage();
         $this->droppedEmptyElements = new SplObjectStorage();
         $this->droppedEmptyHeadings = new SplObjectStorage();
@@ -139,5 +152,6 @@ final class HtmlImportSession
         $this->droppedBlankTableRows = new SplObjectStorage();
         $this->mergedDefinitionLists = new SplObjectStorage();
         $this->flattenedSummaryBlocks = new SplObjectStorage();
+        $this->tableBlockCells = new SplObjectStorage();
     }
 }

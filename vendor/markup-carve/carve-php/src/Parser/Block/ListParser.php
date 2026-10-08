@@ -11,17 +11,41 @@ use MarkupCarve\Carve\Parser\Utility\IndentationHelper;
 use MarkupCarve\Carve\Util\StringUtil;
 
 /**
- * Parser for list blocks (bullet, ordered, task lists).
+ * Parses bullet, ordered, and task-list markers.
+ * `+` requires PlusBulletExtension; definition lists are parsed by BlockParser.
  *
- * This class handles parsing of:
- * - Bullet lists (-, *, +)
- * - Ordered lists (1., 1), roman numerals, alphabetical)
- * - Task lists (- [ ], - [x])
- *
- * Definition lists are handled by DefinitionListParser.
+ * @phpstan-type ListMarker array{type: string, marker: string, content: string, start?: int, checked?: bool, taskMarker?: string, style?: string, marker_indent?: int, ambiguous?: bool, alpha_start?: int, alpha_style?: string, bareMarker?: bool, attributes?: array<string, string|list<string>>, attributesWidth?: int}
  */
 class ListParser
 {
+    /**
+     * @var int
+     */
+    private const PARSED_MARKER_CACHE_LIMIT = 128;
+
+    /**
+     * @var int
+     */
+    private const PARSED_MARKER_CACHE_LINE_BYTES = 2048;
+
+    /**
+     * @var array<string, ListMarker|null>
+     */
+    private array $parsedMarkerCache = [];
+
+    /**
+     * @var array<string, int|null>
+     */
+    private array $markerWalkCache = [];
+
+    private ?string $largeMarkerLine = null;
+
+    /**
+     * @var array|null
+     * @phpstan-var ListMarker|null
+     */
+    private ?array $largeMarker = null;
+
     /**
      * Roman numeral values for conversion
      *
@@ -105,6 +129,13 @@ class ListParser
     protected const MARKER_ATTRIBUTE_CACHE_LIMIT = 4096;
 
     /**
+     * Subclass validation results; clear when validation settings change.
+     *
+     * @var array<string, array<string, string|list<string>>|null>
+     */
+    protected array $instanceMarkerAttributeCache = [];
+
+    /**
      * Allow (or disallow) `+` as a bullet marker alongside `-` and `*`.
      *
      * A `+` is only ever a bullet when followed by a space and non-empty
@@ -117,6 +148,10 @@ class ListParser
      */
     public function allowPlusBullet(bool $enable = true): void
     {
+        $this->parsedMarkerCache = [];
+        $this->markerWalkCache = [];
+        $this->largeMarkerLine = null;
+        $this->largeMarker = null;
         $this->bulletMarkerClass = $enable ? '-*+' : '-*';
         $this->markerHeads = null;
         $this->markerTokens = null;
@@ -126,18 +161,9 @@ class ListParser
     }
 
     /**
-     * The marker grammar, spelled ONCE, as the regex up to the item's CONTENT.
-     *
-     * Appending a CAPTURE of the tail gives the patterns
-     * `parseListItemMarkerBase()` matches; appending the same tail as a
-     * LOOKAHEAD gives the ones `markerContentOffset()` matches. Two renderings
-     * of one spelling, because a second spelling of this grammar in a hot path
-     * is how a wrong content offset would silently change the way ordinary
-     * documents parse - and this repo already carries two spellings of the
-     * marker prefix that do not agree with each other.
-     *
-     * Ordered as PART 9 tries them, roman before alpha, because a roman
-     * numeral that fails `romanToInt()` falls THROUGH to the alpha branch.
+     * Shared marker prefixes for content capture and offset lookahead.
+     * Try roman numerals before alphabetical markers (PART 9); invalid roman
+     * numerals fall through to the alphabetical branch.
      *
      * @return array<string, string>
      */
@@ -153,6 +179,39 @@ class ListParser
         }
 
         return $this->markerHeads = $heads;
+    }
+
+    /**
+     * Whether any marker token from {@see self::markerTokens()} can start at `$at`.
+     *
+     * A byte screen in front of the pattern cascade: every head opens with a
+     * bullet, `.`, a digit run or a letter run, and a digit or letter run must be
+     * followed by `.` or `)`. Most lines a container walk probes are not markers,
+     * and each would otherwise try every pattern. Keep it in step with the tokens.
+     */
+    protected function markerTokenCanStartAt(string $line, int $at): bool
+    {
+        if (static::class !== self::class) {
+            return true;
+        }
+        $first = $line[$at] ?? '';
+        if ($first === '') {
+            return false;
+        }
+        if ($first === '.' || str_contains($this->bulletMarkerClass, $first)) {
+            return true;
+        }
+
+        $run = strspn($line, '0123456789', $at);
+        if ($run === 0) {
+            $run = strspn($line, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ', $at);
+        }
+        if ($run === 0) {
+            return false;
+        }
+        $delimiter = $line[$at + $run] ?? '';
+
+        return $delimiter === '.' || $delimiter === ')';
     }
 
     /**
@@ -231,13 +290,31 @@ class ListParser
      */
     public function markerWalkOffset(string $line, int $from = 0): ?int
     {
+        $cacheable = $this::class === self::class && strlen($line) <= self::PARSED_MARKER_CACHE_LINE_BYTES;
+        $key = $cacheable ? substr($line, $from) : '';
+        if ($cacheable && array_key_exists($key, $this->markerWalkCache)) {
+            $cached = $this->markerWalkCache[$key];
+
+            return $cached === null ? null : $from + $cached;
+        }
         $offset = $this->markerContentOffset($line, $from);
         if ($offset === null) {
             return null;
         }
-
+        $starts = [$from];
         while (($next = $this->markerContentOffset($line, $offset)) !== null) {
+            if ($cacheable) {
+                $starts[] = $offset;
+            }
             $offset = $next;
+        }
+        if ($cacheable && count($starts) <= 256) {
+            if (count($this->markerWalkCache) + count($starts) > 256) {
+                $this->markerWalkCache = [];
+            }
+            foreach ($starts as $start) {
+                $this->markerWalkCache[substr($line, $start)] = $offset - $start;
+            }
         }
 
         return $offset;
@@ -401,6 +478,11 @@ class ListParser
      */
     public function markerHeadAt(string $line, int $from = 0): ?array
     {
+        $first = $line[$from] ?? '';
+        if ($first !== '-' && $first !== '*' && $first !== '.' && !$this->markerTokenCanStartAt($line, $from)) {
+            return null;
+        }
+
         foreach ($this->offsetPatterns() as $name => $pattern) {
             if (preg_match($pattern, $line, $m, 0, $from) !== 1) {
                 continue;
@@ -462,14 +544,22 @@ class ListParser
      */
     protected function markerAttributes(string $body): ?array
     {
-        if (array_key_exists($body, self::$markerAttributeCache)) {
-            return self::$markerAttributeCache[$body];
+        if (strlen($body) > self::PARSED_MARKER_CACHE_LINE_BYTES) {
+            return $this->validateMarkerAttributes($body);
         }
-        if (count(self::$markerAttributeCache) >= self::MARKER_ATTRIBUTE_CACHE_LIMIT) {
-            self::$markerAttributeCache = [];
+        if (static::class === self::class) {
+            $cache = &self::$markerAttributeCache;
+        } else {
+            $cache = &$this->instanceMarkerAttributeCache;
+        }
+        if (array_key_exists($body, $cache)) {
+            return $cache[$body];
+        }
+        if (count($cache) >= self::MARKER_ATTRIBUTE_CACHE_LIMIT) {
+            $cache = [];
         }
 
-        return self::$markerAttributeCache[$body] = $this->validateMarkerAttributes($body);
+        return $cache[$body] = $this->validateMarkerAttributes($body);
     }
 
     /**
@@ -487,10 +577,49 @@ class ListParser
      *
      * @param string $line The line to parse
      *
-     * @return array{type: string, marker: string, content: string, start?: int, checked?: bool, taskMarker?: string, style?: string, marker_indent?: int, ambiguous?: bool, alpha_start?: int, alpha_style?: string, bareMarker?: bool, attributes?: array<string, string|list<string>>, attributesWidth?: int}|null
+     * @return ListMarker|null
      */
     public function parseListItemMarker(string $line): ?array
     {
+        if (static::class !== self::class) {
+            return $this->parseListItemMarkerUncached($line);
+        }
+        if (strlen($line) > self::PARSED_MARKER_CACHE_LINE_BYTES) {
+            if (strlen($line) > 131072) {
+                return $this->parseListItemMarkerUncached($line);
+            }
+            if ($this->largeMarkerLine === $line) {
+                return $this->largeMarker;
+            }
+            $this->largeMarkerLine = $line;
+
+            return $this->largeMarker = $this->parseListItemMarkerUncached($line);
+        }
+        $first = $line[0] ?? '';
+        if ($first !== '-' && $first !== '*' && $first !== '.' && !$this->markerTokenCanStartAt($line, 0)) {
+            return null;
+        }
+
+        if (array_key_exists($line, $this->parsedMarkerCache)) {
+            return $this->parsedMarkerCache[$line];
+        }
+        if (count($this->parsedMarkerCache) >= self::PARSED_MARKER_CACHE_LIMIT) {
+            $this->parsedMarkerCache = [];
+        }
+
+        return $this->parsedMarkerCache[$line] = $this->parseListItemMarkerUncached($line);
+    }
+
+    /**
+     * @return ListMarker|null
+     */
+    private function parseListItemMarkerUncached(string $line): ?array
+    {
+        $first = $line[0] ?? '';
+        if ($first !== '-' && $first !== '*' && $first !== '.' && !$this->markerTokenCanStartAt($line, 0)) {
+            return null;
+        }
+
         // A `{...}` attribute block ABUTTING the marker (no space before `{`)
         // attaches its attributes to the <li> (Carve addition, grammar
         // `item_attributes`). Strip a valid block so the bare marker patterns

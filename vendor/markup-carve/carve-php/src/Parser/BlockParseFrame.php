@@ -12,11 +12,20 @@ namespace MarkupCarve\Carve\Parser;
 final class BlockParseFrame
 {
     /**
-     * Per-line map for the line array currently being parsed.
+     * Source-line map, shared with unchanged colon bodies.
      *
      * @var array<int, int>|null
      */
     public ?array $currentLineMap = null;
+
+    /**
+     * First entry for this body in the shared line map.
+     */
+    public int $currentLineMapBase = 0;
+
+    public ?ColonFenceIndex $colonFenceIndex = null;
+
+    public int $colonFenceBase = 0;
 
     /**
      * Where THIS level's content begins on each source line, in bytes.
@@ -53,4 +62,37 @@ final class BlockParseFrame
      * @var array{comment: array<int, int>, colon: array<int, int>, code: array<string, array{runs: array<int, int>, lastAtLeast: array<int, int>}>}|null
      */
     public ?array $fenceCloserIndexCache = null;
+
+    /**
+     * Exact column-zero code closers for literal colon-fence bodies.
+     *
+     * @var array{comment: array<int, int>, colon: array<int, int>, code: array<string, array{runs: array<int, int>, lastAtLeast: array<int, int>}>}|null
+     */
+    public ?array $literalFenceCloserIndexCache = null;
+
+    /**
+     * Exact code-fence closers grouped by source column and run character.
+     *
+     * @var array<int, array<string, array{runs: array<int, int>, lastAtLeast: array<int, int>}>>|null
+     */
+    public ?array $viewCodeClosers = null;
+
+    public ?IndexedFenceView $descriptionFenceView = null;
+
+    public ?RangeMaximum $descriptionBoundaryView = null;
+
+    /**
+     * @var array<int, int>
+     */
+    public array $descriptionBoundaryPositions = [];
+
+    public function sourceLineFor(int $index): int
+    {
+        if ($index < 0) {
+            return -1;
+        }
+        $index += $this->currentLineMapBase;
+
+        return $this->currentLineMap[$index] ?? ($this->currentLineMap === null ? $index : -1);
+    }
 }

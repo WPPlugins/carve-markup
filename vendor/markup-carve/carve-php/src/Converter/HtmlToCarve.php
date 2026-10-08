@@ -393,6 +393,9 @@ class HtmlToCarve
 
         try {
             $diagnostics = $this->inspectImportLoss($html);
+            foreach ($this->sourcePartitionDiagnostics as $diagnostic) {
+                $this->addImportDiagnostic($diagnostics, 'table-degraded', 'The retained table attributes cannot preserve its explicit row-group partition', 'warning', '/');
+            }
         } finally {
             $this->releaseImportInspection();
         }
@@ -407,7 +410,11 @@ class HtmlToCarve
 
     private function releaseImportInspection(): void
     {
+        $this->sourceTablePartitions = [];
+        $this->sourcePartitionDiagnostics = [];
         $this->inspectedContentKey = null;
+        $this->listTableInspection = null;
+        $this->tableCommentShapes = null;
         $this->inspectedCarve = null;
         $this->emittedHasRawHtml = null;
         $this->builtImportDocument = null;
@@ -425,6 +432,7 @@ class HtmlToCarve
 
     private function captureBuiltImport(HtmlImportSession $session): void
     {
+        $this->sourceTablePartitions = $session->retainedTablePartitions;
         $this->builtImportDocument = $session->builtDocument;
         $this->summaryImportTitles = $session->summaryTitles;
         $this->keptRawImportElements = $session->keptRawElements;
@@ -508,6 +516,9 @@ class HtmlToCarve
             return [];
         }
 
+        $this->listTableInspection = new SplObjectStorage();
+        $this->tableCommentShapes = new SplObjectStorage();
+        $this->termlessImportDescriptions = new SplObjectStorage();
         $isDocument = HtmlDomLoader::isDocument($html);
         $doc = $this->builtImportDocument;
         if ($doc === null) {
@@ -536,6 +547,9 @@ class HtmlToCarve
             $this->inspectedContentKey = null;
             $this->survivingImportAttributes = null;
             $this->emittedImportValues = [];
+            $this->listTableInspection = null;
+            $this->tableCommentShapes = null;
+            $this->termlessImportDescriptions = null;
         }
 
         return $diagnostics;
@@ -596,7 +610,7 @@ class HtmlToCarve
         $index = 0;
         foreach ($nodes as $child) {
             $index++;
-            if ($child instanceof DOMComment && HtmlAstBuilder::commentBreaksACellRow($child, $this->listTableForBlockCells)) {
+            if ($child instanceof DOMComment && HtmlAstBuilder::commentBreaksACellRow($child, $this->listTableForBlockCells, $this->tableCommentShapes)) {
                 $this->addImportDiagnostic(
                     $diagnostics,
                     'element-dropped',
@@ -678,6 +692,17 @@ class HtmlToCarve
             return;
         }
         $tag = strtolower(HtmlDomLoader::elementName($node));
+        if ($tag === 'table' && isset($this->droppedEmptyImportElements[$node])) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'table-degraded',
+                'Dropped a rowless table, including its attributes and caption: Carve source cannot spell a table without rows',
+                'warning',
+                $path,
+            );
+
+            return;
+        }
         $parent = $node->parentNode;
         if (
             $parent instanceof DOMElement
@@ -734,7 +759,7 @@ class HtmlToCarve
             $this->entrylessImportDefinitionLists[$path] = true;
         }
         $list = $tag === 'dd' ? $this->enclosingDefinitionList($node) : null;
-        if ($list !== null && in_array($node, HtmlAstBuilder::leadingTermlessDescriptions($list), true)) {
+        if ($list !== null && isset($this->leadingImportDescriptions($list)[$node])) {
             $this->addImportDiagnostic(
                 $diagnostics,
                 'element-unwrapped',
@@ -758,6 +783,63 @@ class HtmlToCarve
             return;
         }
 
+        $this->inspectImportElementAttributes($node, $tag, $path, $diagnostics);
+
+        if ($tag === 'math') {
+            // Check attributes first, then consume math descendants as one unit.
+            $this->inspectMath($node, $path, $diagnostics);
+
+            return;
+        }
+
+        if ($this->inspectImportContentLosses($node, $tag, $path, $diagnostics)) {
+            return;
+        }
+
+        // Before the children, as the other engines order it.
+        if ($this->directAstInlineFlattens($node)) {
+            $keepsContent = $this->directAstHasSurvivingContent($node);
+            $this->addImportDiagnostic(
+                $diagnostics,
+                $keepsContent ? 'element-unwrapped' : 'element-dropped',
+                $keepsContent ? $this->flattenedBlockMessage($node, $tag) : 'Dropped empty <' . $tag . '> element',
+                $keepsContent ? 'info' : 'warning',
+                $path,
+            );
+        }
+
+        if ($this->directAstCellFlattens($node)) {
+            $keepsContent = $this->directAstHasSurvivingContent($node);
+            $this->addImportDiagnostic(
+                $diagnostics,
+                $keepsContent ? 'element-unwrapped' : 'element-dropped',
+                $keepsContent ? $this->flattenedBlockMessage($node, $tag) : 'Dropped empty <' . $tag . '> element',
+                $keepsContent ? 'info' : 'warning',
+                $path,
+            );
+        }
+
+        $this->inspectImportChildren($node, $tag, $path, $diagnostics);
+
+        if ($this->directAstCaptionFlattens($node) && $this->hasImportContentToUnwrap($node)) {
+            $this->addImportDiagnostic(
+                $diagnostics,
+                'element-unwrapped',
+                $this->flattenedBlockMessage($node, $tag),
+                'info',
+                $path,
+            );
+        }
+    }
+
+    /**
+     * @param \DOMElement $node
+     * @param string $tag
+     * @param string $path
+     * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
+     */
+    private function inspectImportElementAttributes(DOMElement $node, string $tag, string $path, array &$diagnostics): void
+    {
         $outerConsumedCheckbox = $this->inspectedConsumedCheckbox;
         $outerOrderedTaskCheckbox = $this->inspectedOrderedTaskCheckbox;
         $this->inspectedConsumedCheckbox = $tag === 'input' && isset($this->consumedCheckboxInputs[$path])
@@ -837,14 +919,16 @@ class HtmlToCarve
             $this->inspectedConsumedCheckbox = $outerConsumedCheckbox;
             $this->inspectedOrderedTaskCheckbox = $outerOrderedTaskCheckbox;
         }
+    }
 
-        if ($tag === 'math') {
-            // Check attributes first, then consume math descendants as one unit.
-            $this->inspectMath($node, $path, $diagnostics);
-
-            return;
-        }
-
+    /**
+     * @param \DOMElement $node
+     * @param string $tag
+     * @param string $path
+     * @param list<\MarkupCarve\Carve\Converter\HtmlImportDiagnostic> $diagnostics
+     */
+    private function inspectImportContentLosses(DOMElement $node, string $tag, string $path, array &$diagnostics): bool
+    {
         if ($tag === 'figcaption' && HtmlAstBuilder::isOrphanFigcaption($node) && $this->importContentSurvived($node)) {
             $this->addImportDiagnostic($diagnostics, 'element-unwrapped', 'Unwrapped unsupported <figcaption> element', 'info', $path);
         }
@@ -858,7 +942,7 @@ class HtmlToCarve
                 $path,
             );
 
-            return;
+            return true;
         }
 
         if ($tag === 'table') {
@@ -977,40 +1061,7 @@ class HtmlToCarve
             );
         }
 
-        // Before the children, as the other engines order it.
-        if ($this->directAstInlineFlattens($node)) {
-            $keepsContent = $this->directAstHasSurvivingContent($node);
-            $this->addImportDiagnostic(
-                $diagnostics,
-                $keepsContent ? 'element-unwrapped' : 'element-dropped',
-                $keepsContent ? $this->flattenedBlockMessage($node, $tag) : 'Dropped empty <' . $tag . '> element',
-                $keepsContent ? 'info' : 'warning',
-                $path,
-            );
-        }
-
-        if ($this->directAstCellFlattens($node)) {
-            $keepsContent = $this->directAstHasSurvivingContent($node);
-            $this->addImportDiagnostic(
-                $diagnostics,
-                $keepsContent ? 'element-unwrapped' : 'element-dropped',
-                $keepsContent ? $this->flattenedBlockMessage($node, $tag) : 'Dropped empty <' . $tag . '> element',
-                $keepsContent ? 'info' : 'warning',
-                $path,
-            );
-        }
-
-        $this->inspectImportChildren($node, $tag, $path, $diagnostics);
-
-        if ($this->directAstCaptionFlattens($node) && $this->hasImportContentToUnwrap($node)) {
-            $this->addImportDiagnostic(
-                $diagnostics,
-                'element-unwrapped',
-                $this->flattenedBlockMessage($node, $tag),
-                'info',
-                $path,
-            );
-        }
+        return false;
     }
 
     /**
@@ -2776,17 +2827,8 @@ class HtmlToCarve
     /**
      * Report what a table's structure loses on the way into Carve source.
      *
-     * Carve 0.1 source has no spelling for the `rowGroups` partition the AST
-     * can hold (PART 12 §15): a pipe table is a flat row list whose head is the
-     * leading run of header rows. So a table foot, a second body group, or a
-     * head the leading-run rule will not reproduce all flatten on import, and
-     * until now they flattened in silence. They stay flattened - inventing a
-     * spelling is a language change, not an importer change - but the report
-     * now says which of them happened.
-     *
-     * Row-head columns are NOT in this list, and deliberately: `|= R | 1 |`
-     * spells a header cell beside data cells exactly, so that one is a mapping
-     * rather than a loss.
+     * Retained pipe-table partitions have positional source attributes.
+     * Tables lowered to ListTable still report boundaries lost by that path.
      *
      * @param \DOMElement $node
      * @param string $path
@@ -2829,7 +2871,7 @@ class HtmlToCarve
                 $path,
             );
         }
-        if ($footRows > 0 && !isset($this->astImportSession?->retainedTablePartitions[$path])) {
+        if ($footRows > 0 && !(isset($this->astImportSession?->retainedTablePartitions[$path]) || isset($this->sourceTablePartitions[$path]))) {
             $this->addImportDiagnostic(
                 $diagnostics,
                 'table-degraded',
@@ -2838,7 +2880,7 @@ class HtmlToCarve
                 $path,
             );
         }
-        if ($bodyGroups > 1 && !isset($this->astImportSession?->retainedTablePartitions[$path])) {
+        if ($bodyGroups > 1 && !(isset($this->astImportSession?->retainedTablePartitions[$path]) || isset($this->sourceTablePartitions[$path]))) {
             $this->addImportDiagnostic(
                 $diagnostics,
                 'table-degraded',
@@ -2886,7 +2928,7 @@ class HtmlToCarve
             $derived++;
         }
 
-        if ($declared === $derived || isset($this->astImportSession?->retainedTablePartitions[$path])) {
+        if ($declared === $derived || (isset($this->astImportSession?->retainedTablePartitions[$path]) || isset($this->sourceTablePartitions[$path]))) {
             return;
         }
 
@@ -3517,6 +3559,8 @@ class HtmlToCarve
      */
     public function convert(string $html): string
     {
+        $this->sourceTablePartitions = [];
+        $this->sourcePartitionDiagnostics = [];
         $this->displacedImportFigureAttributes = [];
         $this->usedStoredRoundTripSource = false;
         $this->builtImportDocument = null;
@@ -3551,7 +3595,19 @@ class HtmlToCarve
         }
         $document = (new AstCodec())->decodeImporterTree($tree);
 
-        return (new CarveRenderer())->render($document);
+        $renderer = new CarveRenderer();
+        if ($this->captureImportIdentity) {
+            $renderer->beginConversionDiagnosticCollection();
+        }
+        $source = $renderer->render($document);
+        if ($this->captureImportIdentity) {
+            $this->sourcePartitionDiagnostics = array_values(array_filter(
+                $renderer->finishConversionDiagnosticCollection()['diagnostics'],
+                static fn (array $diagnostic): bool => ($diagnostic['field'] ?? null) === 'rowGroups',
+            ));
+        }
+
+        return $source;
     }
 
     private function singleStoredRoundTripSource(string $html): ?string
@@ -4420,7 +4476,14 @@ class HtmlToCarve
         }
         for ($table = $cell->parentNode; $table instanceof DOMElement; $table = $table->parentNode) {
             if (strtolower(HtmlDomLoader::elementName($table)) === 'table') {
-                return $this->tableHasBlockContentCell($table);
+                if ($this->listTableInspection === null) {
+                    return $this->tableHasBlockContentCell($table);
+                }
+                if (!isset($this->listTableInspection[$table])) {
+                    $this->listTableInspection[$table] = $this->tableHasBlockContentCell($table);
+                }
+
+                return $this->listTableInspection[$table];
             }
         }
 
@@ -4520,35 +4583,7 @@ class HtmlToCarve
      */
     protected function resolveMathTex(DOMElement $node): array
     {
-        foreach ($node->childNodes as $semantics) {
-            if (!$semantics instanceof DOMElement || strtolower(HtmlDomLoader::elementName($semantics)) !== 'semantics') {
-                continue;
-            }
-            foreach ($semantics->childNodes as $annotation) {
-                if (!$annotation instanceof DOMElement || strtolower(HtmlDomLoader::elementName($annotation)) !== 'annotation') {
-                    continue;
-                }
-                $encoding = strtolower(trim($annotation->getAttribute('encoding')));
-                if (!in_array($encoding, self::MATH_TEX_ENCODINGS, true)) {
-                    continue;
-                }
-                $content = trim($annotation->textContent);
-                if ($content !== '') {
-                    return ['tier' => 1, 'content' => $content];
-                }
-            }
-        }
-
-        $alttext = trim($node->getAttribute('alttext'));
-        if ($alttext !== '') {
-            return ['tier' => 2, 'content' => $alttext];
-        }
-        $alt = HtmlAstBuilder::hiddenFormulaImageAlt($node);
-        if ($alt !== '') {
-            return ['tier' => 3, 'content' => $alt];
-        }
-
-        return ['tier' => 4, 'content' => ''];
+        return HtmlMathTex::resolve($node, self::MATH_TEX_ENCODINGS);
     }
 
     /**
@@ -4686,6 +4721,16 @@ class HtmlToCarve
 
     private ?HtmlImportSession $astImportSession = null;
 
+    /**
+     * @var array<string, true>
+     */
+    private array $sourceTablePartitions = [];
+
+    /**
+     * @var list<array<string, mixed>>
+     */
+    private array $sourcePartitionDiagnostics = [];
+
     private ?HtmlAstBuildResult $inspectedAst = null;
 
     private ?string $inspectedAstHtml = null;
@@ -4713,6 +4758,16 @@ class HtmlToCarve
      * @var \SplObjectStorage<\DOMElement, string|null>|null
      */
     private ?SplObjectStorage $summaryImportTitles = null;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, bool>|null
+     */
+    private ?SplObjectStorage $listTableInspection = null;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, bool>|null
+     */
+    private ?SplObjectStorage $tableCommentShapes = null;
 
     private bool $captureImportIdentity = false;
 
@@ -4781,6 +4836,32 @@ class HtmlToCarve
         }
 
         return $parent instanceof DOMElement && strtolower(HtmlDomLoader::elementName($parent)) === 'dl' ? $parent : null;
+    }
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, \SplObjectStorage<\DOMElement, null>>|null
+     */
+    private ?SplObjectStorage $termlessImportDescriptions = null;
+
+    /**
+     * @return \SplObjectStorage<\DOMElement, null>
+     */
+    private function leadingImportDescriptions(DOMElement $list): SplObjectStorage
+    {
+        if ($this->termlessImportDescriptions !== null && isset($this->termlessImportDescriptions[$list])) {
+            return $this->termlessImportDescriptions[$list];
+        }
+
+        /** @var \SplObjectStorage<\DOMElement, null> $leading */
+        $leading = new SplObjectStorage();
+        foreach (HtmlAstBuilder::leadingTermlessDescriptions($list) as $description) {
+            $leading[$description] = null;
+        }
+        if ($this->termlessImportDescriptions !== null) {
+            $this->termlessImportDescriptions[$list] = $leading;
+        }
+
+        return $leading;
     }
 
     /**

@@ -1,0 +1,47 @@
+<?php
+
+declare(strict_types=1);
+
+namespace MarkupCarve\Carve\Converter;
+
+final class DjotEmphasisSpan
+{
+    /**
+     * @var list<self>
+     */
+    public array $children = [];
+
+    /**
+     * @var array<string, true>
+     */
+    public array $kinds;
+
+    public function __construct(
+        /**
+         * @readonly
+         */
+        public int $start,
+        /**
+         * @readonly
+         */
+        public int $openEnd,
+        /**
+         * @readonly
+         */
+        public int $close,
+        /**
+         * @readonly
+         */
+        public int $end,
+        /**
+         * @readonly
+         */
+        public string $kind,
+        /**
+         * @readonly
+         */
+        public bool $forced,
+    ) {
+        $this->kinds = [$kind => true];
+    }
+}

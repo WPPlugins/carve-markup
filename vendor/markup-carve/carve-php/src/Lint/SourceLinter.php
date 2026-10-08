@@ -24,9 +24,12 @@ class SourceLinter
     private const BLOCK = '/^(?:#{1,6} +\S|>(?: |$)|`{3,}|~{3,}|::(?: |$)|:{3,}(?: |$)|!\[|\[[^\]]+\]: +\S|(?:-{3,}|\*{3,}|_{3,})[ \t]*$|\{[^{}]+\}[ \t]*$|\|.*\|[ \t]*$)/';
 
     /**
+     * @param string $source
+     * @param callable(): void|null $onRecoveredContainerMetadata
+     *
      * @return list<\MarkupCarve\Carve\Lint\LintWarning>
      */
-    public function lint(string $source): array
+    public function lint(string $source, ?callable $onRecoveredContainerMetadata = null): array
     {
         $converter = new CarveConverter();
         $converter->getParser()->enablePositionTracking();
@@ -34,15 +37,25 @@ class SourceLinter
         $rows = preg_split('/\r\n|\r|\n/', $source, flags: PREG_SPLIT_OFFSET_CAPTURE) ?: [];
         $rowCount = count($rows);
         $map = SourceOffsets::map($source);
+        $validUtf8 = mb_check_encoding($source, 'UTF-8');
+        $prefixCounts = [];
+        if (!$validUtf8) {
+            foreach ($rows as $index => [$text]) {
+                $prefixCounts[$index] = SourceOffsets::asciiPrefixCounts($text);
+            }
+        }
         $length = strlen($source);
         $warnings = [];
-        $emit = static function (int $line, int $at, int $size, string $rule, string $message) use (&$warnings, $rows, $length): void {
+        $emit = static function (int $line, int $at, int $size, string $rule, string $message) use (&$warnings, $rows, $length, $map, $validUtf8, $prefixCounts): void {
             if (!isset($rows[$line - 1])) {
                 return;
             }
             [$text, $start] = $rows[$line - 1];
             $at = min($at, strlen($text));
-            $warnings[] = new LintWarning($line, mb_strlen(substr($text, 0, $at), 'UTF-8') + 1, $rule, $message, $start + $at, min($start + $at + $size, $length));
+            $column = $validUtf8 ? SourceOffsets::toCodepoint($start + $at, $map) - SourceOffsets::toCodepoint($start, $map) + 1
+                : (isset($prefixCounts[$line - 1][$at])
+                    ? $prefixCounts[$line - 1][$at] + 1 : SourceOffsets::toColumn($text, $at));
+            $warnings[] = new LintWarning($line, $column, $rule, $message, $start + $at, min($start + $at + $size, $length));
         };
         foreach ($converter->getParser()->getUnattachedBlockAttributes() as $span) {
             $warnings[] = new LintWarning(
@@ -59,6 +72,7 @@ class SourceLinter
         $ambiguousFenceEnds = [];
         $paragraphs = [];
         $headings = [];
+        $blockRuns = [];
         $starts = [];
         $items = [];
         $fences = [];
@@ -98,13 +112,22 @@ class SourceLinter
                         $starts[] = [$first->getPos(), $first->getContent()];
                     }
                 }
+                if (in_array($type, ['block_quote', 'table'], true)) {
+                    $opening = $rows[$pos->startLine - 1][0] ?? '';
+                    $at = strlen(mb_substr($opening, 0, $pos->startColumn - 1, 'UTF-8'));
+                    $column = self::visual(substr($opening, 0, $at));
+                    $kind = $type === 'table' ? '|' : '>';
+                    for ($ln = $pos->startLine; $ln <= $pos->endLine; $ln++) {
+                        $blockRuns[$kind][$ln][] = [$pos->startLine, $column];
+                    }
+                }
                 if ($type === 'heading') {
                     $headings[$pos->endLine] = true;
                 }
                 if (in_array($type, ['div', 'admonition', 'figure_group', 'line_block', 'directive'], true) || ($node instanceof BlockQuote && $node->isFenced())) {
                     for ($ln = $pos->startLine; $ln <= min($pos->endLine, $rowCount); $ln++) {
                         $text = $rows[$ln - 1][0];
-                        $view = ltrim(self::containerView($text), " \t");
+                        $view = ltrim(self::containerView($ln === 1 ? preg_replace('/^\x{FEFF}/u', '', $text) ?? $text : $text), " \t");
                         if (preg_match('/^(:{3,})(?:[ \t]|$)/', $view, $match)) {
                             $fences[] = ['first' => $ln, 'last' => $pos->endLine, 'column' => strlen($text) - strlen($view), 'width' => strlen($match[1]), 'bare' => trim($view) === $match[1]];
                             if ($depth > 1 && preg_match('/^:{3,} +footnotes[ \t]*$/', $view)) {
@@ -196,6 +219,7 @@ class SourceLinter
         $nextItem = 0;
         $ended = null;
         $openFence = null;
+        $previousRun = null;
         foreach ($rows as $index => [$text, $start]) {
             $ln = $index + 1;
             while (isset($items[$nextItem]) && $items[$nextItem]['first'] < $ln) {
@@ -215,6 +239,15 @@ class SourceLinter
             $owner = $containing ?? $ended;
             [$view, $at] = self::quotedView($text, $owner['quotes'] ?? 0);
             $column = self::visual(substr($text, 0, $at));
+            $run = isset($view[0]) && str_contains('|>', $view[0]) && preg_match(self::BLOCK, $view)
+                ? [$view[0], $owner['first'] ?? null] : null;
+            $blockStarts = $run !== null
+                ? array_filter($blockRuns[$run[0]][$ln] ?? [], static fn (array $block): bool => $block[1] >= ($owner['content'] ?? 0)) : [];
+            $blockRun = $blockStarts !== [] ? min(array_column($blockStarts, 0)) : null;
+            $continuingRun = $run !== null && $run[0] === '|'
+                && $column > ($owner['content'] ?? 0) && $run === $previousRun
+                || $blockRun !== null && $blockRun < $ln;
+            $previousRun = $run !== null && $run[0] === '|' && $column > ($owner['content'] ?? 0) ? $run : null;
             if ($openFence !== null) {
                 if ($containing !== null && $containing['first'] === $openFence[0]) {
                     $run = strspn($view, $openFence[1]);
@@ -234,7 +267,7 @@ class SourceLinter
                 continue;
             }
             $fenceChar = isset($view[0]) && str_contains('`~:', $view[0]) && strspn($view, $view[0]) >= 3 ? $view[0] : null;
-            if (isset($ignored[$ln]) && $fenceChar === null) {
+            if (isset($ignored[$ln]) && $fenceChar === null && !(str_starts_with($view, '>') && $blockRun === $ln)) {
                 $listLines[$ln] = true;
 
                 continue;
@@ -252,13 +285,13 @@ class SourceLinter
             $candidate = $containing ?? $adjacent;
             $rule = null;
             if ($candidate !== null) {
-                if ($column > $candidate['content']) {
+                if ($column > $candidate['content'] && !$continuingRun) {
                     $rule = 'list-item-block-overindented';
                 } elseif ($containing === null && $column > $candidate['base'] && $column < $candidate['content']) {
                     $rule = 'list-item-body-detached';
                 }
             }
-            if ($rule !== null && $candidate !== null) {
+            if ($rule !== null) {
                 preg_match('/^\S+/', $view, $token);
                 $emit($ln, $at, strlen($token[0] ?? $view), $rule, "This block opener does not use the list item's content column " . $candidate['content'] . '. Align it with that column, or escape it to keep literal text.');
                 $listLines[$ln] = true;
@@ -292,7 +325,7 @@ class SourceLinter
                         || $fenceParser->parseRawBlockOpener($view) !== null;
                     if (!$wellFormed) {
                         $emit($ln, $at, strlen($view), 'fence-opener-fallback', 'This fence has an invalid info string and parses as paragraph content. Use a language, optional quoted title, and optional label.');
-                    } elseif ($at > 0 && strspn($text, " \t") > 0 && !isset($listLines[$ln])) {
+                    } elseif ($at > 0 && strspn($text, " \t") > 0 && strspn(self::containerView($text), " \t") > 0 && !isset($listLines[$ln])) {
                         $emit($ln, $at, strlen($run), 'fence-delimiter-indentation', "This fence is indented past its container's content column and does not open a code block.");
                     }
                 }
@@ -359,6 +392,15 @@ class SourceLinter
             }
         }
         foreach ($fences as $index => $fence) {
+            $text = $rows[$fence['first'] - 1][0];
+            $view = ltrim(self::containerView($fence['first'] === 1 ? preg_replace('/^\x{FEFF}/u', '', $text) ?? $text : $text), " \t");
+            $opener = $fenceParser->parseDivFenceOpener($view);
+            if ($opener !== null && $opener['invalidMetadata']) {
+                if ($onRecoveredContainerMetadata !== null) {
+                    $onRecoveredContainerMetadata();
+                }
+                $emit($fence['first'], strlen($text) - strlen($view), strlen($view), 'fence-title-syntax', 'Invalid container metadata was dropped. Use a straight-double-quoted title or a bracketed label; the container and its children are preserved.');
+            }
             if ($fence['bare'] && !isset($closed[$index])) {
                 for ($i = $index - 1; $i >= 0; $i--) {
                     $parent = $fences[$i];
@@ -442,7 +484,11 @@ class SourceLinter
 
     private static function containerView(string $text): string
     {
-        while (preg_match('/^(?:[ \t]*> ?|[ \t]*(?:[-*] |(?:[0-9]+|[ivxlcdm]+|[IVXLCDM]+|[a-zA-Z])[.)] |: ))/', $text, $match)) {
+        while (
+            preg_match('/^[ \t]*> ?/', $text, $match)
+            || preg_match(self::ITEM, $text, $match)
+            || preg_match('/^[ \t]*(?:: |\[\^[^\]\r\n]+\]: +)/', $text, $match)
+        ) {
             $text = substr($text, strlen($match[0]));
         }
 

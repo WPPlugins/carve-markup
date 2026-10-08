@@ -208,6 +208,7 @@ class AstCodec
         'children',
         'attributes',
         'attributeOrder',
+        'attributeSlots',
         'classEntries',
         // Handled explicitly rather than by the reflection walk: PART 12 §4
         // gives `pos` a defined shape, so it converts to and from the value
@@ -225,6 +226,36 @@ class AstCodec
      * @var array<string, class-string<\MarkupCarve\Carve\Node\Node>>|null
      */
     private static ?array $classMap = null;
+
+    /**
+     * @var array<class-string, array<\ReflectionProperty>>
+     */
+    private static array $statePropertyCache = [];
+
+    /**
+     * @var array<class-string, array<string, list<array{\ReflectionProperty, string, array{has: bool, value: mixed}, bool}>>>
+     */
+    private static array $encodingPropertyCache = [];
+
+    /**
+     * @var array<class-string, array<string, list<array{\ReflectionProperty, string, bool}>>>
+     */
+    private static array $decodingPropertyCache = [];
+
+    /**
+     * @var array<class-string<\MarkupCarve\Carve\Node\Node>, \ReflectionClass<\MarkupCarve\Carve\Node\Node>>
+     */
+    private static array $reflectionCache = [];
+
+    /**
+     * @var array<int, array<int, string>>
+     */
+    private array $tableHeaderAlignments = [];
+
+    /**
+     * @var array<int, array<int, int>>
+     */
+    private array $rowCellColumns = [];
 
     /**
      * The class map WITHOUT the application classes `register()` added.
@@ -259,7 +290,7 @@ class AstCodec
      */
     public static function register(string $class): void
     {
-        $reflection = new ReflectionClass($class);
+        $reflection = self::reflectNode($class);
         /** @var \MarkupCarve\Carve\Node\Node $instance */
         $instance = $reflection->newInstanceWithoutConstructor();
 
@@ -307,7 +338,7 @@ class AstCodec
         // are internal, so `ReferenceShape` keeps them off the wire and the
         // encoder never puts them there.
         return self::mapInternalTypes(self::publishAbbreviationDefs(
-            $this->encodeNode($document),
+            $this->encodeDocument($document),
             $document->getAbbreviationSpans(),
         ));
     }
@@ -527,7 +558,9 @@ class AstCodec
         // Ahead of the version envelope too, because a payload that cannot be
         // walked cannot be diagnosed: reporting which spelling it uses means
         // descending into it.
-        if (!PayloadDepth::within($data, self::MAX_JSON_DEPTH)) {
+        // Count the original payload bytes while checking depth, before rewrites.
+        $payloadBytes = PayloadSize::bytesWithinDepth($data, self::MAX_JSON_DEPTH);
+        if ($payloadBytes === null) {
             throw new AstDecodeException(sprintf(
                 'AST payload nests deeper than %d levels. The parser caps nesting at %d AST '
                     . 'levels, whose deepest wire form stays well inside this bound, so a '
@@ -538,14 +571,6 @@ class AstCodec
                 self::MAX_PARSER_NESTING_DEPTH,
             ));
         }
-
-        // What the sender actually had to send, measured HERE and not further
-        // down: everything below rewrites `$data` - `liftAbbreviationDefs`
-        // moves definitions out of the root - so a later measurement would be
-        // asking what this method's own bookkeeping costs rather than what
-        // arrived. Used at the end of this method to bound the expansion
-        // budgets; see there.
-        $payloadBytes = PayloadSize::bytes($data, self::MAX_JSON_DEPTH);
 
         $version = $data['ast'] ?? null;
         if ($version !== null && $version !== self::VERSION) {
@@ -714,12 +739,16 @@ class AstCodec
     }
 
     /**
+     * @param-out bool $changed
+     *
      * @param array<mixed> $data
+     * @param bool|null $changed
      *
      * @return array<mixed>
      */
-    private static function withoutImporterHints(array $data): array
+    private static function withoutImporterHints(array $data, ?bool &$changed = null): array
     {
+        $changed = false;
         foreach ($data as $key => $value) {
             if ($key === 'keyValues' && is_array($value)) {
                 $value = array_filter(
@@ -729,8 +758,10 @@ class AstCodec
                 );
                 if ($value === []) {
                     unset($data[$key]);
-                } else {
+                    $changed = true;
+                } elseif ($value !== $data[$key]) {
                     $data[$key] = $value;
+                    $changed = true;
                 }
 
                 continue;
@@ -742,20 +773,26 @@ class AstCodec
                 ));
                 if ($value === []) {
                     unset($data[$key]);
-                } else {
+                    $changed = true;
+                } elseif ($value !== $data[$key]) {
                     $data[$key] = $value;
+                    $changed = true;
                 }
 
                 continue;
             }
             if (is_array($value)) {
-                $value = self::withoutImporterHints($value);
+                $value = self::withoutImporterHints($value, $childChanged);
                 if ($key === 'attrs' && $value === []) {
                     unset($data[$key]);
+                    $changed = true;
 
                     continue;
                 }
-                $data[$key] = $value;
+                if ($childChanged) {
+                    $data[$key] = $value;
+                    $changed = true;
+                }
             }
         }
 
@@ -864,8 +901,8 @@ class AstCodec
         // The queue GROWS while it is drained: a body may cite a footnote
         // referenced nowhere else, which then takes the next number and has its
         // own body walked in turn.
-        while ($pending !== []) {
-            $body = array_shift($pending);
+        for ($cursor = 0; isset($pending[$cursor]); $cursor++) {
+            $body = $pending[$cursor];
             foreach ($body->getChildren() as $child) {
                 $walk($child);
             }
@@ -934,7 +971,7 @@ class AstCodec
     private function verifyNothingWasLost(array $input, Document $document): void
     {
         $lost = [];
-        $this->compareNode($input, $this->encodeNode($document), '', $lost);
+        $this->compareNode($input, $this->encodeDocument($document), '', $lost);
 
         if ($lost !== []) {
             throw new AstDecodeException(sprintf(
@@ -1026,9 +1063,12 @@ class AstCodec
      * two-pass design exists to prevent. The separator does not have to change
      * once the character cannot arrive.
      *
+     * @param-out bool $changed
+     *
      * @param array<mixed> $data
      * @param bool $preserveImporterHintKeys
      * @param bool $inAttributeOrder
+     * @param bool|null $changed
      *
      * @return array<mixed>
      */
@@ -1036,36 +1076,49 @@ class AstCodec
         array $data,
         bool $preserveImporterHintKeys = false,
         bool $inAttributeOrder = false,
+        ?bool &$changed = null,
     ): array {
-        $normalized = [];
+        $changed = false;
+        $normalized = null;
+
         foreach ($data as $key => $value) {
+            $originalKey = $key;
+            $originalValue = $value;
+            $valueChanged = false;
             if (is_string($key) && (!$preserveImporterHintKeys || !str_starts_with($key, "\0carve-"))) {
                 $key = str_replace("\0", "\u{FFFD}", $key);
             }
             if (is_string($value)) {
-                $normalized[$key] = $preserveImporterHintKeys
+                $value = $preserveImporterHintKeys
                     && $inAttributeOrder
                     && str_starts_with($value, "\0carve-")
                         ? $value
                         : str_replace("\0", "\u{FFFD}", $value);
-
-                continue;
-            }
-
-            if (is_array($value)) {
-                $normalized[$key] = self::replaceNulValues(
+                $valueChanged = $value !== $originalValue;
+            } elseif (is_array($value)) {
+                $value = self::replaceNulValues(
                     $value,
                     $preserveImporterHintKeys,
                     $key === 'order',
+                    $valueChanged,
                 );
-
-                continue;
             }
-
-            $normalized[$key] = $value;
+            if ($normalized === null && ($key !== $originalKey || $valueChanged)) {
+                $changed = true;
+                $normalized = [];
+                foreach ($data as $priorKey => $priorValue) {
+                    if ($priorKey === $originalKey) {
+                        break;
+                    }
+                    $normalized[$priorKey] = $priorValue;
+                }
+            }
+            if ($normalized !== null) {
+                $normalized[$key] = $value;
+            }
         }
 
-        return $normalized;
+        return $normalized ?? $data;
     }
 
     /**
@@ -1257,7 +1310,7 @@ class AstCodec
             return false;
         }
 
-        $reflection = new ReflectionClass($class);
+        $reflection = self::reflectNode($class);
         foreach (self::stateProperties($reflection) as $property) {
             if (ReferenceShape::fieldFor($type, $property->getName()) !== $field) {
                 continue;
@@ -1362,7 +1415,7 @@ class AstCodec
             if (isset(self::NOT_ON_THE_WIRE[$type])) {
                 continue;
             }
-            $reflection = new ReflectionClass($class);
+            $reflection = self::reflectNode($class);
             $fields = [];
             $required = [];
             foreach (self::stateProperties($reflection) as $property) {
@@ -1701,6 +1754,23 @@ class AstCodec
     }
 
     /**
+     * @param \MarkupCarve\Carve\Node\Document $document
+     *
+     * @return array<string, mixed>
+     */
+    private function encodeDocument(Document $document): array
+    {
+        $this->tableHeaderAlignments = [];
+        $this->rowCellColumns = [];
+        try {
+            return $this->encodeNode($document);
+        } finally {
+            $this->tableHeaderAlignments = [];
+            $this->rowCellColumns = [];
+        }
+    }
+
+    /**
      * @return array<string, mixed>
      */
     private function encodeNode(Node $node): array
@@ -1744,10 +1814,8 @@ class AstCodec
             $type = self::NOT_ON_THE_WIRE['raw_text'];
         }
         $encoded = ['type' => $type];
-        $reflection = new ReflectionClass($node);
-        foreach (self::stateProperties($reflection) as $property) {
+        foreach (self::encodingProperties(self::reflectNode($node::class), $type) as [$property, $field, $default, $required]) {
             $value = $property->isInitialized($node) ? $property->getValue($node) : null;
-            $default = self::defaultFor($reflection, $property);
 
             // Omit a field only when it holds the node's own default. Omitting
             // every null/[]/false instead would lose information wherever the
@@ -1760,21 +1828,7 @@ class AstCodec
             // type, while `## H` did. A consumer would have to treat the field
             // as optional and guess 1, which is the implicit rule PART 12 §3
             // exists to remove.
-            // PART 12 §3: publish the reference field name, and never an
-            // internal the reference does not have. Resolved BEFORE the
-            // always-published test, because that list is keyed by the field
-            // name that goes on the wire, not by this engine's property name
-            // (`marker` is published as `bulletChar`).
-            $field = ReferenceShape::fieldFor($type, $property->getName());
-            if ($field === null) {
-                continue;
-            }
-
-            $alwaysPublished = in_array(
-                $type . '.' . $field,
-                self::ALWAYS_PUBLISHED,
-                true,
-            ) || self::publishesAnEmptyTitle($node, $type, $field);
+            $alwaysPublished = $required || self::publishesAnEmptyTitle($node, $type, $field);
             if (!$alwaysPublished && $default['has'] && $value === $default['value']) {
                 continue;
             }
@@ -1783,7 +1837,7 @@ class AstCodec
                 $field === 'align'
                 && $node instanceof TableCell
                 && !$node->isHeader()
-                && self::inheritsColumnAlignment($node)
+                && $this->inheritsColumnAlignment($node)
             ) {
                 continue;
             }
@@ -2367,7 +2421,7 @@ class AstCodec
      * carries its alignment on the cells that state it, which is where the
      * author wrote it.
      */
-    private static function inheritsColumnAlignment(TableCell $cell): bool
+    private function inheritsColumnAlignment(TableCell $cell): bool
     {
         if ($cell->hasExplicitAlignment()) {
             return false;
@@ -2382,35 +2436,40 @@ class AstCodec
             return false;
         }
 
-        $column = 0;
-        foreach ($row->getChildren() as $sibling) {
-            if ($sibling === $cell) {
-                break;
-            }
-            if ($sibling instanceof TableCell) {
-                $column++;
-            }
-        }
-
-        foreach ($table->getChildren() as $candidate) {
-            if (!$candidate instanceof TableRow || !$candidate->isHeader()) {
-                continue;
-            }
-            $index = 0;
-            foreach ($candidate->getChildren() as $headerCell) {
-                if (!$headerCell instanceof TableCell) {
+        $tableId = spl_object_id($table);
+        if (!isset($this->tableHeaderAlignments[$tableId])) {
+            $alignments = [];
+            foreach ($table->getChildren() as $candidate) {
+                if (!$candidate instanceof TableRow || !$candidate->isHeader()) {
                     continue;
                 }
-                if ($index === $column) {
-                    return $headerCell->getAlignment() === $cell->getAlignment();
+                foreach ($candidate->getChildren() as $headerCell) {
+                    if ($headerCell instanceof TableCell) {
+                        $alignments[] = $headerCell->getAlignment();
+                    }
                 }
-                $index++;
-            }
 
+                break;
+            }
+            $this->tableHeaderAlignments[$tableId] = $alignments;
+        }
+        $alignments = $this->tableHeaderAlignments[$tableId];
+        if ($alignments === []) {
             return false;
         }
+        $rowId = spl_object_id($row);
+        if (!isset($this->rowCellColumns[$rowId])) {
+            $columns = [];
+            foreach ($row->getChildren() as $sibling) {
+                if ($sibling instanceof TableCell) {
+                    $columns[spl_object_id($sibling)] = count($columns);
+                }
+            }
+            $this->rowCellColumns[$rowId] = $columns;
+        }
+        $column = $this->rowCellColumns[$rowId][spl_object_id($cell)] ?? null;
 
-        return false;
+        return $column !== null && ($alignments[$column] ?? null) === $cell->getAlignment();
     }
 
     /**
@@ -2450,7 +2509,7 @@ class AstCodec
 
     private static function writeProperty(Node $node, string $property, mixed $value): void
     {
-        $reflection = new ReflectionClass($node);
+        $reflection = self::reflectNode($node::class);
         if ($reflection->hasProperty($property)) {
             $reflection->getProperty($property)->setValue($node, $value);
         }
@@ -2735,12 +2794,11 @@ class AstCodec
             ));
         }
 
-        $reflection = new ReflectionClass($class);
+        $reflection = self::reflectNode($class);
         /** @var \MarkupCarve\Carve\Node\Node $node */
         $node = $reflection->newInstanceWithoutConstructor();
 
-        foreach (self::stateProperties($reflection) as $property) {
-            $name = ReferenceShape::fieldFor($type, $property->getName()) ?? $property->getName();
+        foreach (self::decodingProperties($reflection, $type) as [$property, $name, $expectsNode]) {
             if (!array_key_exists($name, $data)) {
                 // Omission means "the default". The constructor was bypassed, so
                 // a typed property without a declared default would otherwise stay
@@ -2750,7 +2808,7 @@ class AstCodec
 
                 continue;
             }
-            $property->setValue($node, $name === 'rowGroups' && $node instanceof Table ? $data[$name] : $this->decodeValue($data[$name], $property));
+            $property->setValue($node, $name === 'rowGroups' && $node instanceof Table ? $data[$name] : $this->decodeValue($data[$name], $expectsNode));
         }
         if ($node instanceof Ruby) {
             try {
@@ -2892,7 +2950,7 @@ class AstCodec
      */
     private function initializeDefault(Node $node, ReflectionProperty $property, string $nodeType): void
     {
-        $default = self::defaultFor(new ReflectionClass($node), $property);
+        $default = self::defaultFor(self::reflectNode($node::class), $property);
 
         if (!$default['has']) {
             // A field this codec never PUBLISHES cannot be required on input.
@@ -2952,28 +3010,28 @@ class AstCodec
         return $default;
     }
 
-    private function decodeValue(mixed $value, ReflectionProperty $property): mixed
+    private function decodeValue(mixed $value, bool $expectsNode): mixed
     {
         if (!is_array($value)) {
             return $value;
         }
 
-        if (isset($value['type']) && is_string($value['type']) && $this->expectsNode($property)) {
+        if (isset($value['type']) && is_string($value['type']) && $expectsNode) {
             /** @var array<string, mixed> $value */
             return $this->decodeNode($value);
         }
 
-        return array_map(function (mixed $item) use ($property): mixed {
+        return array_map(function (mixed $item) use ($expectsNode): mixed {
             if (is_array($item) && isset($item['type']) && is_string($item['type'])) {
                 /** @var array<string, mixed> $item */
                 return $this->decodeNode($item);
             }
 
-            return $this->decodeValue($item, $property);
+            return $this->decodeValue($item, $expectsNode);
         }, $value);
     }
 
-    private function expectsNode(ReflectionProperty $property): bool
+    private static function expectsNode(ReflectionProperty $property): bool
     {
         $type = $property->getType();
         if (!$type instanceof ReflectionNamedType || $type->isBuiltin()) {
@@ -2981,6 +3039,16 @@ class AstCodec
         }
 
         return is_a($type->getName(), Node::class, true);
+    }
+
+    /**
+     * @param class-string<\MarkupCarve\Carve\Node\Node> $class
+     *
+     * @return \ReflectionClass<\MarkupCarve\Carve\Node\Node>
+     */
+    private static function reflectNode(string $class): ReflectionClass
+    {
+        return self::$reflectionCache[$class] ??= new ReflectionClass($class);
     }
 
     /**
@@ -2992,6 +3060,11 @@ class AstCodec
      */
     private static function stateProperties(ReflectionClass $reflection): array
     {
+        $class = $reflection->getName();
+        if (isset(self::$statePropertyCache[$class])) {
+            return self::$statePropertyCache[$class];
+        }
+
         $properties = [];
         foreach ($reflection->getProperties() as $property) {
             if (PHP_VERSION_ID < 80100) {
@@ -3003,7 +3076,70 @@ class AstCodec
             $properties[] = $property;
         }
 
-        return $properties;
+        return self::$statePropertyCache[$class] = $properties;
+    }
+
+    /**
+     * Cache wire names and property types, retaining every internal state slot.
+     * Defaults and values are still evaluated while decoding each node.
+     *
+     * @param \ReflectionClass<\MarkupCarve\Carve\Node\Node> $reflection
+     * @param string $type
+     *
+     * @return list<array{\ReflectionProperty, string, bool}>
+     */
+    private static function decodingProperties(ReflectionClass $reflection, string $type): array
+    {
+        $class = $reflection->getName();
+        if (isset(self::$decodingPropertyCache[$class][$type])) {
+            return self::$decodingPropertyCache[$class][$type];
+        }
+
+        $properties = [];
+        foreach (self::stateProperties($reflection) as $property) {
+            $properties[] = [
+                $property,
+                ReferenceShape::fieldFor($type, $property->getName()) ?? $property->getName(),
+                self::expectsNode($property),
+            ];
+        }
+
+        return self::$decodingPropertyCache[$class][$type] = $properties;
+    }
+
+    /**
+     * Class defaults and wire field names stay fixed; values and empty titles
+     * still depend on the node being encoded. A class can publish several wire
+     * types, so the cache includes the type as well as the class.
+     *
+     * @param \ReflectionClass<\MarkupCarve\Carve\Node\Node> $reflection
+     * @param string $type
+     *
+     * @return list<array{\ReflectionProperty, string, array{has: bool, value: mixed}, bool}>
+     */
+    private static function encodingProperties(ReflectionClass $reflection, string $type): array
+    {
+        $class = $reflection->getName();
+        if (isset(self::$encodingPropertyCache[$class][$type])) {
+            return self::$encodingPropertyCache[$class][$type];
+        }
+
+        $properties = [];
+        foreach (self::stateProperties($reflection) as $property) {
+            // Required fields use wire names, including renames such as marker -> bulletChar.
+            $field = ReferenceShape::fieldFor($type, $property->getName());
+            if ($field === null) {
+                continue;
+            }
+            $properties[] = [
+                $property,
+                $field,
+                self::defaultFor($reflection, $property),
+                in_array($type . '.' . $field, self::ALWAYS_PUBLISHED, true),
+            ];
+        }
+
+        return self::$encodingPropertyCache[$class][$type] = $properties;
     }
 
     /**

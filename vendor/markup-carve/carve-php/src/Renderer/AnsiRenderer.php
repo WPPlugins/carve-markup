@@ -80,12 +80,17 @@ use MarkupCarve\Carve\Util\StringUtil;
  * Produces colored, styled text suitable for display in terminals
  * that support ANSI escape codes.
  */
-class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterface, ConversionDiagnosticCollector
+class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterface, ConversionDiagnosticCollector, RenderTargetInterface, SmartTypographyRendererInterface
 {
     use ConversionDiagnosticCollectorTrait;
     use RenderLossCollectorTrait;
     use AbbreviationBudgetTrait;
     use DerivedLabelTrait;
+
+    public function getRenderTarget(): string
+    {
+        return RenderTarget::ANSI;
+    }
 
     /**
      * Presentation renderers emit the resolved glyph; the Carve renderer emits
@@ -714,8 +719,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected function renderHeadingRef(HeadingRef $node): string
     {
         $target = $node->getTargetId();
-        // Exact match first, then a case-insensitive fallback (matches HtmlRenderer).
-        $id = $this->headingIdTracker->findIdCaseInsensitive($target);
+        $id = $this->headingIdTracker->findId($target);
         if ($id === null) {
             return '</#' . $this->stripControls($target) . '>';
         }
@@ -1242,6 +1246,10 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderLink(Link $node): string
     {
+        // This target cannot probe the destination before the label: `$showTarget`
+        // below compares the two. So the row's document position is read first,
+        // because the label is inside the link (`CARVE-P2-024`).
+        $at = $this->renderLossIndex();
         $text = $this->renderChildren($node);
         $url = $node->getDestination();
 
@@ -1262,7 +1270,12 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             && !$node->isAutolink()
             && !str_starts_with($url, '#');
         if ($showTarget) {
-            $shown = HtmlRenderer::blankDangerousScheme($this->stripControls($url));
+            $shown = $this->blankDeniedDestination(
+                $this->stripControls($url),
+                self::DESTINATION_SINK_LINK,
+                $node,
+                $at,
+            );
             $styled .= $this->style(' (' . $shown . ')', self::DIM);
         }
 

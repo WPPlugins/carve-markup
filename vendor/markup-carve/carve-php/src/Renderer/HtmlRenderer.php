@@ -76,18 +76,25 @@ use MarkupCarve\Carve\Parser\Utility\ContainerLabelParser;
 use MarkupCarve\Carve\Renderer\Utility\AbbreviationBudgetTrait;
 use MarkupCarve\Carve\Renderer\Utility\DocumentSentinels;
 use MarkupCarve\Carve\Renderer\Utility\EventDispatcherTrait;
+use MarkupCarve\Carve\Renderer\Utility\QuotedSlotEscaper;
 use MarkupCarve\Carve\SafeMode;
 use MarkupCarve\Carve\Transform\BlockImagePromotion;
 use MarkupCarve\Carve\Util\StringUtil;
+use MarkupCarve\Carve\Util\TableWidth;
 
 /**
  * Renders AST to HTML
  */
-class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterface
+class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterface, RenderTargetInterface, SmartTypographyRendererInterface, SymbolRendererInterface, SafeModeRendererInterface, RenderModeRendererInterface, StaticRenderersInterface, StaticRenderExtensionsInterface, RenderEventsInterface, HeadingIdRendererInterface
 {
     use RenderLossCollectorTrait;
     use AbbreviationBudgetTrait;
     use EventDispatcherTrait;
+
+    public function getRenderTarget(): string
+    {
+        return RenderTarget::HTML;
+    }
 
     /**
      * Attributes that record where a block was WRITTEN rather than describing
@@ -546,6 +553,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // Carve footnote labels cannot contain ']', so including it here ensures uniqueness.
         $label = '_inline_]' . $number;
         $context->footnoteNumbers[$label] = $number;
+        $context->pendingFootnoteLabels[] = $label;
         $context->footnoteRefCounts[$label] = 1;
 
         // Store deferred content renderer
@@ -698,6 +706,19 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     public function guardGeneratedNewlines(string $html): string
     {
         return $this->guardVerbatimNewlines($html);
+    }
+
+    /**
+     * Preserve a generated wrapper's interior while its tags follow block indentation.
+     */
+    public function guardGeneratedWrapperInterior(string $html): string
+    {
+        $close = strrpos($html, "\n</div>\n");
+        if ($close === false) {
+            return $html;
+        }
+
+        return $this->guardGeneratedNewlines(substr($html, 0, $close)) . substr($html, $close);
     }
 
     protected function restoreSoftBreakGuards(string $html): string
@@ -1052,58 +1073,239 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
         $this->renderDepth++;
         try {
-            // Static mode: offer each static-render extension the node first,
-            // before the ordinary interactive listeners. The first extension
-            // to claim it (setHtml) wins; otherwise we fall through to the
-            // normal listeners and the core renderer (which carries the
-            // caption floor for unconsumed labels). See RenderMode / §2.5.
-            if ($this->renderMode === RenderMode::STATIC && $this->staticRenderExtensions !== []) {
-                $event = new RenderEvent($node);
-                $event->setChildrenRenderer(fn (): string => $this->renderChildren($node));
+            $override = $this->renderOverride($node);
+            if ($override !== null) {
+                return $override;
+            }
 
-                foreach ($this->staticRenderExtensions as $extension) {
-                    if ($extension->renderStaticHtml($event, $this)) {
-                        return $event->getHtml() ?? '';
+            if (
+                $this::class === self::class
+                && $this->canPlanContainer($node)
+            ) {
+                if ($node instanceof BlockQuote) {
+                    $children = $node->getChildren();
+                    if (
+                        !$this->hasListenersFor('render.block_quote')
+                        && ($this->renderMode !== RenderMode::STATIC || $this->staticRenderExtensions === [])
+                        && count($children) === 1 && $children[0]::class === BlockQuote::class
+                    ) {
+                        return $this->renderBlockQuote($node);
                     }
                 }
+
+                return $this->renderContainerLayout($node);
             }
 
-            // Only dispatch events if listeners are registered (avoid object allocation)
-            $eventName = 'render.' . $node->getType();
-            if ($this->hasListenersFor($eventName)) {
-                $event = new RenderEvent($node);
-
-                // Provide lazy children renderer for extensions that need to wrap children
-                $event->setChildrenRenderer(fn (): string => $this->renderChildren($node));
-
-                // Call specific listeners
-                $this->dispatchEvent($eventName, $event);
-
-                // Call wildcard listeners
-                $this->dispatchEvent('render.*', $event);
-
-                // If listener provided custom HTML, use it
-                if ($event->isDefaultPrevented()) {
-                    return $event->getHtml() ?? '';
-                }
-            }
-
-            // Use dispatch table for O(1) lookup instead of instanceof chain
-            $class = $node::class;
-            if (isset($this->nodeRenderers[$class])) {
-                $method = $this->nodeRenderers[$class];
-                if ($method === '') {
-                    return ''; // Comment nodes
-                }
-
-                /** @var string */
-                return $this->$method($node);
-            }
-
-            return $this->renderChildren($node);
+            return $this->renderCoreNode($node);
         } finally {
             $this->renderDepth--;
         }
+    }
+
+    private function renderCoreNode(Node $node): string
+    {
+        // Use dispatch table for O(1) lookup instead of instanceof chain
+        $class = $node::class;
+        if (isset($this->nodeRenderers[$class])) {
+            $method = $this->nodeRenderers[$class];
+            if ($method === '') {
+                return ''; // Comment nodes
+            }
+
+            /** @var string */
+            return $this->$method($node);
+        }
+
+        return $this->renderChildren($node);
+    }
+
+    private function renderOverride(Node $node): ?string
+    {
+        // Static mode: offer each static-render extension the node first,
+        // before the ordinary interactive listeners. The first extension
+        // to claim it (setHtml) wins; otherwise we fall through to the
+        // normal listeners and the core renderer (which carries the
+        // caption floor for unconsumed labels). See RenderMode / §2.5.
+        if ($this->renderMode === RenderMode::STATIC && $this->staticRenderExtensions !== []) {
+            $event = new RenderEvent($node);
+            $event->setChildrenRenderer(fn (): string => $this->renderChildren($node));
+
+            foreach ($this->staticRenderExtensions as $extension) {
+                if ($extension->renderStaticHtml($event, $this)) {
+                    return $event->getHtml() ?? '';
+                }
+            }
+        }
+
+        // Only dispatch events if listeners are registered (avoid object allocation)
+        $eventName = 'render.' . $node->getType();
+        if ($this->hasListenersFor($eventName)) {
+            $event = new RenderEvent($node);
+
+            // Provide lazy children renderer for extensions that need to wrap children
+            $event->setChildrenRenderer(fn (): string => $this->renderChildren($node));
+
+            // Call specific listeners
+            $this->dispatchEvent($eventName, $event);
+
+            // Call wildcard listeners
+            $this->dispatchEvent('render.*', $event);
+
+            // If listener provided custom HTML, use it
+            if ($event->isDefaultPrevented()) {
+                return $event->getHtml() ?? '';
+            }
+        }
+
+        return null;
+    }
+
+    private function planObservedContainer(Node $node): ContainerLayout|string
+    {
+        if ($this->renderDepth >= self::MAX_RENDER_DEPTH) {
+            throw new RenderDepthExceededException(self::MAX_RENDER_DEPTH, 'HTML');
+        }
+        $this->renderDepth++;
+        try {
+            $override = $this->renderOverride($node);
+            if ($override !== null) {
+                return $override;
+            }
+
+            return $this->canPlanContainer($node) ? $this->planContainer($node) : $this->renderCoreNode($node);
+        } finally {
+            $this->renderDepth--;
+        }
+    }
+
+    private function canPlanContainer(Node $node): bool
+    {
+        return in_array($node::class, [Div::class, Section::class, BlockQuote::class, ListBlock::class, Figure::class, FigureGroup::class], true)
+            && !($node instanceof ListBlock && $this->canRenderListChain($node))
+            && !($node instanceof Div && $node->hasClass('footnotes'));
+    }
+
+    private function renderContainerLayout(Node $node): string
+    {
+        $plan = $this->planContainer($node);
+        $writer = new HtmlLayoutWriter();
+        $this->writeContainerLayout($plan, false, $writer);
+
+        return $writer->finish();
+    }
+
+    /**
+     * @return \MarkupCarve\Carve\Renderer\ContainerLayout
+     */
+    private function planContainer(Node $node, ?string $leadingClass = null): ContainerLayout
+    {
+        if ($node instanceof Div) {
+            [$open, $prefix, $close] = $this->divLayoutFrame($node);
+        } elseif ($node instanceof Figure) {
+            $open = $this->figureLayoutOpen($node, $leadingClass);
+            $prefix = '';
+            $close = '</figure>';
+        } elseif ($node instanceof FigureGroup) {
+            $open = '<figure' . $this->renderAttributeArray(
+                self::withLeadingClass($this->getRenderableAttributes($node), 'carve-figure-group', $node->getClassList()),
+            ) . '>';
+            $prefix = '';
+            $close = '</figure>';
+        } elseif ($node instanceof ListBlock) {
+            [$open, $prefix, $close] = $this->listLayoutFrame($node);
+        } elseif ($node instanceof Section) {
+            $open = '<section' . $this->renderAttributeArray($this->getRenderableAttributes($node), 'section') . '>';
+            $prefix = '';
+            $close = '</section>';
+        } else {
+            $open = '<blockquote' . $this->renderAttributes($node) . '>';
+            $prefix = '';
+            $close = '</blockquote>';
+        }
+        $children = [];
+        $visible = [];
+        $sourceChildren = $node instanceof Figure ? $node->getTargets() : $node->getChildren();
+        foreach ($sourceChildren as $child) {
+            if ($node instanceof FigureGroup && $child instanceof Figure) {
+                $rendered = $child::class === Figure::class
+                    ? $this->planContainer($child, 'carve-figure-panel')
+                    : $this->renderFigure($child, 'carve-figure-panel');
+            } elseif ($node instanceof FigureGroup && $child instanceof Table) {
+                $rendered = new ContainerLayout('<figure class="carve-figure-panel">', '', '</figure>', false, [rtrim($this->renderTable($child), "\n")]);
+            } elseif ($node instanceof Figure && $child instanceof Image) {
+                $rendered = $this->renderImage($child) . "\n";
+            } elseif ($node instanceof ListBlock && $child instanceof ListItem) {
+                $rendered = $this->planListItem($child, $node->isTight());
+            } elseif ($this->canPlanContainer($child)) {
+                $rendered = $this->planObservedContainer($child);
+            } else {
+                $rendered = $this->renderNode($child);
+            }
+            if (($node instanceof ListBlock || $node instanceof Figure || $node instanceof FigureGroup) && is_string($rendered)) {
+                $rendered = rtrim($rendered, "\n") . "\n";
+            }
+            if ($rendered !== '') {
+                $children[] = $rendered;
+                $visible[] = $child;
+            }
+        }
+        $captions = $node instanceof Figure ? $node->getCaptions()
+            : ($node instanceof FigureGroup && $node->getCaption() !== null ? [$node->getCaption()] : []);
+        foreach ($captions as $caption) {
+            $children[] = '<figcaption>' . $this->renderChildren($caption) . "</figcaption>\n";
+        }
+        $compact = $node instanceof BlockQuote && count($visible) === 1
+            && $visible[0] instanceof Paragraph && !$this->isBlockImageParagraph($visible[0]);
+
+        return new ContainerLayout($open, $prefix, $close, $compact, $children, !$node instanceof ListBlock);
+    }
+
+    private function renderLayoutFallback(ContainerLayout $plan): string
+    {
+        $body = '';
+        foreach ($plan->children as $child) {
+            $body .= is_string($child) ? $child : $this->renderLayoutFallback($child);
+        }
+        $body = rtrim($body, "\n");
+        if ($plan->compact) {
+            return $plan->open . $body . $plan->close . "\n";
+        }
+        $body = rtrim($plan->prefix . $this->indentBlock($body, 2), "\n");
+
+        return !$plan->trimBody && $body === ''
+            ? $plan->open . "\n" . $plan->close . "\n"
+            : $this->frameBlockContainer($plan->open, $body, $plan->close);
+    }
+
+    private function writeContainerLayout(ContainerLayout $plan, bool $trim, HtmlLayoutWriter $writer): void
+    {
+        $writer->write($plan->open);
+        if (!$plan->compact) {
+            $writer->write("\n");
+            $writer->write($plan->children === [] ? rtrim($plan->prefix, "\n") : $plan->prefix);
+            if ($plan->trimBody) {
+                $writer->pushIndent(2);
+            }
+        }
+        $last = count($plan->children) - 1;
+        foreach ($plan->children as $index => $child) {
+            if (!$plan->trimBody) {
+                $writer->pushIndent(2);
+            }
+            if ($child instanceof ContainerLayout) {
+                $this->writeContainerLayout($child, $plan->trimBody && $index === $last, $writer);
+            } else {
+                $writer->write($plan->trimBody && $index === $last ? rtrim($child, "\n") : $child);
+            }
+            if (!$plan->trimBody) {
+                $writer->popIndent();
+            }
+        }
+        if (!$plan->compact && $plan->trimBody) {
+            $writer->popIndent();
+            $writer->write("\n");
+        }
+        $writer->write($plan->close . ($trim ? '' : "\n"));
     }
 
     protected function renderChildren(Node $node): string
@@ -1348,13 +1550,23 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             return $value;
         }
 
-        return '"' . str_replace(['\\', '"'], ['\\\\', '\\"'], $value) . '"';
+        return '"' . QuotedSlotEscaper::escape($value) . '"';
     }
 
     protected function renderBlockQuote(BlockQuote $node): string
     {
         $attrs = $this->renderAttributes($node);
         $children = $node->getChildren();
+
+        if (
+            $this::class === self::class
+            && !$this->hasListenersFor('render.block_quote')
+            && ($this->renderMode !== RenderMode::STATIC || $this->staticRenderExtensions === [])
+            && count($children) === 1
+            && $children[0]::class === BlockQuote::class
+        ) {
+            return $this->renderBlockQuoteChain($attrs, $children[0]);
+        }
 
         // Rendered ONCE, and the pieces serve both the framing decision below
         // and the output. Rendering a child again to test whether it is empty
@@ -1385,6 +1597,63 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     }
 
     /**
+     * Apply cumulative indentation without copying the subtree at every quote.
+     *
+     * @throws \MarkupCarve\Carve\Exception\RenderDepthExceededException
+     */
+    private function renderBlockQuoteChain(string $attrs, BlockQuote $inner): string
+    {
+        $openers = [$attrs];
+        while (true) {
+            $next = $inner->getChildren();
+            if (count($next) !== 1 || $next[0]::class !== BlockQuote::class) {
+                break;
+            }
+            if ($this->renderDepth + count($openers) >= self::MAX_RENDER_DEPTH) {
+                throw new RenderDepthExceededException(self::MAX_RENDER_DEPTH, 'HTML');
+            }
+            $openers[] = $this->renderAttributes($inner);
+            $inner = $next[0];
+        }
+        $savedDepth = $this->renderDepth;
+        $this->renderDepth += count($openers) - 1;
+        try {
+            $body = $this->renderNode($inner);
+        } finally {
+            $this->renderDepth = $savedDepth;
+        }
+        // A raw preformatted region can keep closing quotes at column zero.
+        // Preserve the recursive wrapping without rendering children again.
+        if (str_contains($body, '<pre')) {
+            $writer = new HtmlLayoutWriter();
+            foreach ($openers as $opener) {
+                $writer->write('<blockquote' . $opener . ">\n");
+                $writer->pushIndent(2);
+            }
+            $writer->write(rtrim($body, "\n"));
+            for ($depth = count($openers) - 1; $depth >= 0; $depth--) {
+                $writer->popIndent();
+                $writer->write("\n</blockquote>" . ($depth === 0 ? "\n" : ''));
+            }
+
+            return $writer->finish();
+        }
+        $parts = [];
+        foreach ($openers as $depth => $opener) {
+            $opening = '<blockquote' . $opener . ">\n";
+            $parts[] = str_contains($opener, "\n")
+                ? $this->indentBlock($opening, $depth * 2)
+                : str_repeat(' ', $depth * 2) . $opening;
+        }
+        $parts[] = $this->indentBlock(rtrim($body, "\n"), count($openers) * 2) . "\n";
+        for ($depth = count($openers) - 1; $depth >= 0; $depth--) {
+            $parts[] = str_repeat(' ', $depth * 2) . "</blockquote>\n";
+        }
+
+        return implode('', $parts);
+    }
+
+    /**
      * Prefix every non-empty line of $html with $spaces spaces, but
      * never touch lines inside a <pre> region — their text is raw
      * (code / raw HTML) and must be preserved verbatim. The opening
@@ -1394,7 +1663,105 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected function indentBlock(string $html, int $spaces): string
     {
         $pad = str_repeat(' ', $spaces);
-        $lines = explode("\n", $html);
+        if ($pad === '') {
+            return $html;
+        }
+        // Nested containers re-indent their whole subtree once per level, so
+        // this runs over the same bytes depth times. Runs of lines that open
+        // no <pre> and end inside no tag are padded in one pass; the per-line
+        // walk only takes the lines from such an event until the state is
+        // clean again.
+        $length = strlen($html);
+        $out = '';
+        $at = 0;
+        $nextPre = -1;
+        $nextOpenTag = -1;
+        while ($at < $length) {
+            if ($nextPre !== false && $nextPre < $at) {
+                $nextPre = strpos($html, '<pre', $at);
+            }
+            if ($nextOpenTag !== false && $nextOpenTag < $at) {
+                $nextOpenTag = self::nextLineEndingInsideTag($html, $at);
+            }
+            $special = min($nextPre === false ? $length : $nextPre, $nextOpenTag === false ? $length : $nextOpenTag);
+            if ($special >= $length) {
+                return $out . self::padLines($at === 0 ? $html : substr($html, $at), $pad);
+            }
+            $lineBreak = $special > $at ? strrpos(substr($html, $at, $special - $at), "\n") : false;
+            $lineStart = $lineBreak === false ? $at : $at + $lineBreak + 1;
+            if ($lineStart > $at) {
+                $out .= self::padLines(substr($html, $at, $lineStart - $at), $pad);
+            }
+            $lineEnd = strpos($html, "\n", $lineStart);
+            if ($special === $nextPre && $nextOpenTag !== $lineStart && $lineEnd !== false) {
+                // The <pre> line itself ends outside a tag, so the walk would
+                // pad it and copy the lines through the </pre> line untouched.
+                $preLine = substr($html, $lineStart, $lineEnd - $lineStart);
+                if (!str_contains($preLine, '</pre>')) {
+                    $close = strpos($html, '</pre>', $lineEnd + 1);
+                    $closeEnd = $close === false ? false : strpos($html, "\n", $close);
+                    $at = $closeEnd === false ? $length : $closeEnd + 1;
+                    $out .= $pad . substr($html, $lineStart, $at - $lineStart);
+
+                    continue;
+                }
+            }
+            [$lines, $at] = $this->indentLinesUntilClean($html, $lineStart, $pad);
+            $out .= $lines;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Prefix every non-empty line with $pad.
+     */
+    private static function padLines(string $html, string $pad): string
+    {
+        if ($html !== '' && $html[0] !== "\n" && !str_contains($html, "\n\n")) {
+            $padded = $pad . str_replace("\n", "\n" . $pad, $html);
+
+            return str_ends_with($html, "\n") ? substr($padded, 0, -strlen($pad)) : $padded;
+        }
+
+        return preg_replace('/(*LF)^(?=[^\n])/m', $pad, $html)
+            ?? implode("\n", array_map(static fn (string $line): string => $line === '' ? '' : $pad . $line, explode("\n", $html)));
+    }
+
+    /**
+     * The start of the first line from $from on that, read from outside a
+     * tag, ends inside one.
+     *
+     * A line whose last byte is `>` cannot: the first `>` closes an open tag.
+     * So only the other non-empty lines are scanned.
+     * @return int|false
+     */
+    private static function nextLineEndingInsideTag(string $html, int $from): int|bool
+    {
+        while (true) {
+            $found = preg_match('/(?<![>\n])\n/', $html, $match, PREG_OFFSET_CAPTURE, $from);
+            if ($found !== 1) {
+                return $found === 0 ? false : $from;
+            }
+            $end = $match[0][1];
+            $lineBreak = $end > $from ? strrpos(substr($html, $from, $end - $from), "\n") : false;
+            $lineStart = $lineBreak === false ? $from : $from + $lineBreak + 1;
+            if (self::endsInsideTag(substr($html, $lineStart, $end - $lineStart), false)) {
+                return $lineStart;
+            }
+            $from = $end + 1;
+        }
+    }
+
+    /**
+     * The per-line indentBlock() walk, from a line start until a line ends
+     * outside both a <pre> region and a tag.
+     *
+     * @return array{string, int} The indented lines and the offset after them.
+     */
+    private function indentLinesUntilClean(string $html, int $at, string $pad): array
+    {
+        $out = '';
         $inPre = false;
         // AN UNFINISHED TAG IS NOT A LINE TO INDENT. A newline inside an
         // ATTRIBUTE VALUE is content, and padding the line after it wrote the
@@ -1407,10 +1774,13 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // unclosed `<`: every angle bracket outside a tag is escaped, so the
         // first `>` inside one really is its closer.
         $inTag = false;
-        foreach ($lines as $i => $line) {
+        $length = strlen($html);
+        while ($at < $length) {
+            $end = strpos($html, "\n", $at);
+            $line = $end === false ? substr($html, $at) : substr($html, $at, $end - $at);
             if (!$inPre) {
                 if ($line !== '' && !$inTag) {
-                    $lines[$i] = $pad . $line;
+                    $out .= $pad;
                 }
                 $inTag = self::endsInsideTag($line, $inTag);
                 if (str_contains($line, '<pre') && !str_contains($line, '</pre>')) {
@@ -1419,9 +1789,17 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             } elseif (str_contains($line, '</pre>')) {
                 $inPre = false;
             }
+            if ($end === false) {
+                return [$out . $line, $length];
+            }
+            $out .= $line . "\n";
+            $at = $end + 1;
+            if (!$inPre && !$inTag) {
+                break;
+            }
         }
 
-        return implode("\n", $lines);
+        return [$out, $at];
     }
 
     /**
@@ -1440,24 +1818,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      */
     private static function endsInsideTag(string $line, bool $inTag): bool
     {
-        $offset = 0;
-        while (true) {
-            if ($inTag) {
-                $close = strpos($line, '>', $offset);
-                if ($close === false) {
-                    return true;
-                }
-                $inTag = false;
-                $offset = $close + 1;
-            }
-            $open = strpos($line, '<', $offset);
-            if ($open === false) {
-                return false;
-            }
-            $next = $line[$open + 1] ?? '';
-            $inTag = $next === '/' || ($next >= 'A' && $next <= 'Z') || ($next >= 'a' && $next <= 'z');
-            $offset = $open + 1;
-        }
+        return HtmlLineState::endsInsideTag($line, $inTag);
     }
 
     /**
@@ -1479,7 +1840,11 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderList(ListBlock $node): string
     {
-        $attrs = $this->getRenderableAttributes($node);
+        if ($this->canRenderListChain($node)) {
+            return $this->renderListChain($node);
+        }
+
+        [$open, , $close] = $this->listLayoutFrame($node);
         $tight = $node->isTight();
 
         $items = '';
@@ -1491,6 +1856,97 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             }
         }
 
+        return $open . "\n" . $items . $close . "\n";
+    }
+
+    private function canRenderListChain(ListBlock $node): bool
+    {
+        return $this::class === self::class
+            && !$this->hasListenersFor('render.list')
+            && !$this->hasListenersFor('render.list_item')
+            && ($this->renderMode !== RenderMode::STATIC || $this->staticRenderExtensions === [])
+            && $this->listChainChild($node) !== null;
+    }
+
+    private function listChainChild(ListBlock $node): ?ListBlock
+    {
+        $items = $node->getChildren();
+        if (count($items) !== 1 || $items[0]::class !== ListItem::class) {
+            return null;
+        }
+        $item = $items[0];
+        if ($item->isTask() || $item->getAuthoredTaskState() !== null) {
+            return null;
+        }
+        $blocks = $item->getChildren();
+
+        return count($blocks) === 1 && $blocks[0]::class === ListBlock::class ? $blocks[0] : null;
+    }
+
+    /**
+     * Apply cumulative indentation to a chain of block-first, single-item lists.
+     *
+     * @throws \MarkupCarve\Carve\Exception\RenderDepthExceededException
+     */
+    private function renderListChain(ListBlock $node): string
+    {
+        $frames = [];
+        while (($child = $this->listChainChild($node)) !== null) {
+            if ($this->renderDepth + count($frames) >= self::MAX_RENDER_DEPTH) {
+                throw new RenderDepthExceededException(self::MAX_RENDER_DEPTH, 'HTML');
+            }
+            $item = $node->getChildren()[0];
+            $frames[] = [
+                $this->listLayoutFrame($node)[0] . "\n",
+                $this->renderAttributes($item),
+                $node->getListType() === ListBlock::TYPE_ORDERED ? 'ol' : 'ul',
+            ];
+            $node = $child;
+        }
+        $savedDepth = $this->renderDepth;
+        $this->renderDepth += count($frames) - 1;
+        try {
+            $body = $this->renderNode($node);
+        } finally {
+            $this->renderDepth = $savedDepth;
+        }
+        if (str_contains($body, '<pre')) {
+            $writer = new HtmlLayoutWriter();
+            foreach ($frames as [$opening, $attrs]) {
+                $writer->write($opening);
+                $writer->pushIndent(2);
+                $writer->write('<li' . $attrs . ">\n");
+                $writer->pushIndent(2);
+            }
+            $writer->write(rtrim($body, "\n"));
+            for ($depth = count($frames) - 1; $depth >= 0; $depth--) {
+                $writer->popIndent();
+                $writer->write("\n</li>");
+                $writer->popIndent();
+                $writer->write("\n</" . $frames[$depth][2] . '>' . ($depth === 0 ? "\n" : ''));
+            }
+
+            return $writer->finish();
+        }
+        $parts = [];
+        foreach ($frames as $depth => [$opening, $attrs]) {
+            $parts[] = $this->indentBlock($opening . '  <li' . $attrs . ">\n", $depth * 4);
+        }
+        $parts[] = $this->indentBlock(rtrim($body, "\n"), count($frames) * 4) . "\n";
+        for ($depth = count($frames) - 1; $depth >= 0; $depth--) {
+            $pad = str_repeat(' ', $depth * 4);
+            $parts[] = $pad . "  </li>\n" . $pad . '</' . $frames[$depth][2] . ">\n";
+        }
+
+        return implode('', $parts);
+    }
+
+    /**
+     * @return array{string, string, string}
+     */
+    private function listLayoutFrame(ListBlock $node): array
+    {
+        $attrs = $this->getRenderableAttributes($node);
         if ($node->getListType() === ListBlock::TYPE_ORDERED) {
             $olAttrs = '';
             $start = $node->getStart();
@@ -1508,7 +1964,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 $olAttrs .= ' data-marker="' . htmlspecialchars($marker, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
             }
 
-            return '<ol' . $olAttrs . $this->renderAttributeArray($attrs) . ">\n" . $items . "</ol>\n";
+            return ['<ol' . $olAttrs . $this->renderAttributeArray($attrs) . '>', '', '</ol>'];
         }
 
         $marker = $node->getMarker();
@@ -1517,78 +1973,59 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $markerAttr = ' data-marker="' . htmlspecialchars($marker, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
         }
 
-        return '<ul' . $markerAttr . $this->renderAttributeArray($attrs) . ">\n" . $items . "</ul>\n";
+        return ['<ul' . $markerAttr . $this->renderAttributeArray($attrs) . '>', '', '</ul>'];
     }
 
-    protected function renderListItem(ListItem $node, bool $tight = true): string
+    private function planListItem(ListItem $node, bool $tight, bool $planChildren = true): ContainerLayout
     {
         $attrs = $this->renderAttributes($node);
-        // PART 10 section 11. Structural, so it leads the authored attributes.
         $state = $node->getAuthoredTaskState();
         if ($state !== null) {
             $attrs = ' data-task-state="' . $this->escapeAttribute($state) . '"' . $attrs;
         }
-
-        // Render the item's direct children individually so paragraph
-        // tightness can be applied per child. In a TIGHT item every top-level
-        // plain paragraph renders bare (no <p> wrapper) -- not only the lead,
-        // but also any paragraph that follows a closed block (a fenced code
-        // block, a `:::` div, or an admonition). carve-js and the executable
-        // spec oracle render that trailing text as part of the item's inline
-        // content, matching the item's tightness (corpus 162). A LOOSE item
-        // keeps every <p>; an attributed paragraph or a bare block image keeps
-        // its own rendering in either mode.
         $lead = '';
         $haveLead = false;
         $restParts = [];
 
         foreach ($node->getChildren() as $child) {
+            if ($planChildren && $this->canPlanContainer($child)) {
+                $rendered = $this->planObservedContainer($child);
+                if (is_string($rendered)) {
+                    $rendered = rtrim($rendered, "\n");
+                    if ($rendered !== '') {
+                        $restParts[] = $rendered . "\n";
+                    }
+                } else {
+                    $restParts[] = $rendered;
+                }
+
+                continue;
+            }
             $rendered = rtrim($this->renderNode($child), "\n");
             if ($rendered === '') {
                 continue;
             }
 
             $isParagraph = $child instanceof Paragraph && !$this->isBlockImageParagraph($child);
-            // A "plain" paragraph carries no attributes beyond an optional
-            // data-source-line stamp (which must never change structure), so
-            // its <p> wrapper may be dropped in a tight item.
-            $isPlain = $isParagraph
+            $renderBare = $tight && $isParagraph
                 && preg_match('/^<p( data-source-line="\d+")?>(.*)<\/p>$/s', $rendered, $pm) === 1;
-
-            // The first child, when it is a paragraph, is the lead that sits
-            // inline on the `<li>` line. A block-first item leaves the lead
-            // empty and places the block on its own indented line.
             $isLead = !$haveLead && $restParts === [] && $isParagraph;
 
             if ($isLead) {
-                // Tight lead drops the <p>; loose keeps it. A data-source-line
-                // wrapper is stripped in tight items too (the source-line
-                // option keeps its anchor on the <li>, not the paragraph).
-                $lead = $tight && $isPlain ? $pm[2] : $rendered;
+                $lead = $renderBare ? $pm[2] : $rendered;
                 $haveLead = true;
 
                 continue;
             }
 
-            if ($tight && $isPlain) {
-                // A tight paragraph after a closed block renders bare, with its
-                // inline soft breaks guarded so the list's block indentation
-                // leaves the continuation lines flush.
-                $restParts[] = str_replace("\n", $this->inlineBreakGuard(), $pm[2]);
+            if ($renderBare) {
+                $restParts[] = str_replace("\n", $this->inlineBreakGuard(), $pm[2]) . "\n";
 
                 continue;
             }
 
-            $restParts[] = $rendered;
+            $restParts[] = $rendered . "\n";
         }
-
-        $rest = implode("\n", $restParts);
-
-        // The lead sits inline on the `<li>` line; its inline soft breaks must
-        // stay flush (not picked up by the list's block indentation), matching
-        // carve-js/carve-rs/djot. Guard them so indentBlock() leaves them alone;
-        // render() restores the newlines. Nested blocks ($rest) keep real
-        // newlines and are indented normally.
         $lead = str_replace("\n", $this->inlineBreakGuard(), $lead);
 
         if ($node->isTask()) {
@@ -1602,13 +2039,16 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $lead = '<input type="checkbox"' . $checked . ' disabled' . $name . $close . ' ' . $lead;
         }
 
-        if ($rest === '') {
-            return '<li' . $attrs . '>' . $lead . '</li>';
-        }
+        $open = '<li' . $attrs . '>' . $lead;
 
-        return '<li' . $attrs . '>' . $lead . "\n"
-            . $this->indentBlock($rest, 2) . "\n"
-            . '</li>';
+        return new ContainerLayout($open, '', '</li>', $restParts === [], $restParts);
+    }
+
+    protected function renderListItem(ListItem $node, bool $tight = true): string
+    {
+        $plan = $this->planListItem($node, $tight, false);
+
+        return rtrim($this->renderLayoutFallback($plan), "\n");
     }
 
     protected function renderThematicBreak(ThematicBreak $node): string
@@ -1751,18 +2191,6 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderDiv(Div $node): string
     {
-        $classes = array_values(array_filter(
-            $node->getClassList(),
-            static fn (string $class): bool => self::sanitizeAttributeValue('class', $class) !== '',
-        ));
-        // The canonical admonition kinds live on Div::ADMONITION_TYPES (grammar
-        // PART 9 §12, Tier 1) so this render decision and
-        // Profile::canonicalTypeOf() read the same list instead of two copies
-        // kept in sync by hand. Full class-list intersection (not
-        // Div::admonitionKind(), which reports only the first match) is kept
-        // here because more than one Tier-1 class can be present at once (e.g.
-        // an attribute line adding `.warning` above a `::: note` opener), and
-        // all of them are rendered onto the `class` attribute below.
         // `::: footnotes` placement directive: emit a sentinel that render()
         // replaces with the endnotes section, relocating it from the document
         // end. A document without this block is byte-identical to before. Not
@@ -1788,6 +2216,29 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 return ($body !== '' ? $body . "\n" : '') . $this->footnotesPlacementSentinel();
             }
         }
+        $frame = $this->divLayoutFrame($node);
+        $body = rtrim($frame[1] . $this->indentBlock(rtrim($this->renderChildren($node), "\n"), 2), "\n");
+
+        return $this->frameBlockContainer($frame[0], $body, $frame[2]);
+    }
+
+    /**
+     * @return array{string, string, string}
+     */
+    private function divLayoutFrame(Div $node): array
+    {
+        $classes = array_values(array_filter(
+            $node->getClassList(),
+            static fn (string $class): bool => self::sanitizeAttributeValue('class', $class) !== '',
+        ));
+        // The canonical admonition kinds live on Div::ADMONITION_TYPES (grammar
+        // PART 9 §12, Tier 1) so this render decision and
+        // Profile::canonicalTypeOf() read the same list instead of two copies
+        // kept in sync by hand. Full class-list intersection (not
+        // Div::admonitionKind(), which reports only the first match) is kept
+        // here because more than one Tier-1 class can be present at once (e.g.
+        // an attribute line adding `.warning` above a `::: note` opener), and
+        // all of them are rendered onto the `class` attribute below.
         $types = array_values(array_intersect($classes, Div::ADMONITION_TYPES));
 
         // A quoted opener header (PART 9 §12) renders as
@@ -1860,13 +2311,8 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                     $titleLine .= '  <p class="div-label">' . $this->renderContainerLabel($node) . "</p>\n";
                 }
             }
-            $body = rtrim($titleLine . $this->indentBlock(rtrim($this->renderChildren($node), "\n"), 2), "\n");
 
-            return $this->frameBlockContainer(
-                '<aside' . $this->renderAttributeArray($attrs) . '>',
-                $body,
-                '</aside>',
-            );
+            return ['<aside' . $this->renderAttributeArray($attrs) . '>', $titleLine, '</aside>'];
         }
 
         // Tier 2: a custom type renders as a generic <div class="{type}">,
@@ -1877,9 +2323,8 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $attributes['class'] = implode(' ', array_merge([$baseClass], array_unique($classes)));
         }
         $attrs = $this->renderAttributeArray($attributes, 'div');
-        $body = rtrim($titleLine . $this->indentBlock(rtrim($this->renderChildren($node), "\n"), 2), "\n");
 
-        return $this->frameBlockContainer('<div' . $attrs . '>', $body, '</div>');
+        return ['<div' . $attrs . '>', $titleLine, '</div>'];
     }
 
     protected function renderExplicitSection(Section $node): string
@@ -1919,11 +2364,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderFigure(Figure $node, ?string $leadingClass = null): string
     {
-        $attrArray = $this->getRenderableAttributes($node);
-        if ($leadingClass !== null) {
-            $attrArray = self::withLeadingClass($attrArray, $leadingClass, $node->getClassList());
-        }
-        $attrs = $this->renderAttributeArray($attrArray);
+        $open = $this->figureLayoutOpen($node, $leadingClass);
         $body = '';
         foreach ($node->getTargets() as $target) {
             $body .= $target instanceof Image
@@ -1934,7 +2375,18 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $body .= '<figcaption>' . $this->renderChildren($caption) . "</figcaption>\n";
         }
 
-        return '<figure' . $attrs . ">\n" . $this->indentBlock(rtrim($body, "\n"), 2) . "\n</figure>\n";
+        return $open . "\n" . $this->indentBlock(rtrim($body, "\n"), 2) . "\n</figure>\n";
+    }
+
+    private function figureLayoutOpen(Figure $node, ?string $leadingClass): string
+    {
+        $attrArray = $this->getRenderableAttributes($node);
+        if ($leadingClass !== null) {
+            $attrArray = self::withLeadingClass($attrArray, $leadingClass, $node->getClassList());
+        }
+        $attrs = $this->renderAttributeArray($attrArray);
+
+        return '<figure' . $attrs . '>';
     }
 
     protected function renderCaption(Caption $node): string
@@ -2028,7 +2480,14 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected function renderTable(Table $node): string
     {
         $tableAttrs = $this->getRenderableAttributes($node);
-        unset($tableAttrs['aligns'], $tableAttrs['valigns'], $tableAttrs['widths'], $tableAttrs['header-rows'], $tableAttrs['footer-rows']);
+        unset($tableAttrs['aligns'], $tableAttrs['valigns'], $tableAttrs['widths']);
+        $hasBodyMetadata = isset($tableAttrs['body-rows']) || isset($tableAttrs['body-header-rows']) || isset($tableAttrs['body-header-cols']);
+        if (!$hasBodyMetadata || $node->statedRowGroups() !== null) {
+            unset($tableAttrs['header-rows'], $tableAttrs['footer-rows']);
+        }
+        if ($node->statedRowGroups() !== null) {
+            unset($tableAttrs['body-rows'], $tableAttrs['body-header-rows'], $tableAttrs['body-header-cols']);
+        }
         $attrs = $this->renderAttributeArray($tableAttrs);
 
         // Add round-trip separator widths attribute if available and in round-trip mode
@@ -2048,7 +2507,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         if (array_filter($columns, static fn (array $column): bool => isset($column['width'])) !== []) {
             $cols = [];
             foreach ($columns as $column) {
-                $style = isset($column['width']) ? ' style="width: ' . ($column['width'] * 100) . '%;"' : '';
+                $style = isset($column['width']) ? ' style="width: ' . TableWidth::percentage($column['width']) . '%;"' : '';
                 $cols[] = '    <col' . $style . '>';
             }
             $lines[] = "  <colgroup>\n" . implode("\n", $cols) . "\n  </colgroup>";
@@ -2062,21 +2521,26 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $spanTable = $node;
         $partition = $node->getRowGroups();
         if ($partition !== null && (isset($partition['headAttrs']) || isset($partition['footAttrs']) || array_filter($partition['bodies'], static fn (array $body): bool => isset($body['attrs'])) !== [])) {
-            $spanTable = clone $node;
             $end = $partition['headRows'];
-            $boundaries = [$end];
+            $boundaries = [$end => true];
             foreach ($partition['bodies'] as $body) {
                 $end += $body['headRows'] + $body['bodyRows'];
-                $boundaries[] = $end;
+                $boundaries[$end] = true;
             }
-            foreach ($spanTable->getChildren() as $index => $row) {
-                if (!$row instanceof TableRow || !in_array($index, $boundaries, true)) {
+            foreach ($node->getChildren() as $index => $row) {
+                if (!$row instanceof TableRow || !isset($boundaries[$index])) {
                     continue;
                 }
-                foreach ($row->getChildren() as $cell) {
-                    if ($cell instanceof TableCell && $cell->getSpanMarker() === 'rowspan') {
-                        $cell->setSpanMarker(null);
-                        $cell->setChildren([]);
+                foreach ($row->getChildren() as $cellIndex => $cell) {
+                    if ($cell instanceof TableCell && $cell->getSpanMarker() === '^') {
+                        if ($spanTable === $node) {
+                            $spanTable = clone $node;
+                        }
+                        $copy = $spanTable->getChildren()[$index]->getChildren()[$cellIndex];
+                        if ($copy instanceof TableCell) {
+                            $copy->setSpanMarker(null);
+                            $copy->setChildren([]);
+                        }
                     }
                 }
             }
@@ -2136,14 +2600,14 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             return $this->renderAttributes($host);
         };
 
-        $renderRow = function (TableRow $row, array $gridRow, bool $inHeaderRun = false, bool $promoteToHeader = false) use ($columns): string {
+        $renderRow = function (TableRow $row, array $gridRow, bool $inHeaderRun = false, bool $promoteToHeader = false, int $rowHeadColumns = 0) use ($columns): string {
             $cells = '';
             foreach ($gridRow as $column => $entry) {
                 if ($entry['skip']) {
                     continue;
                 }
                 $cells .= rtrim(
-                    $this->renderResolvedTableCell($entry['cell'], $entry['rowspan'], $entry['colspan'], $inHeaderRun, $columns[$column] ?? [], $promoteToHeader),
+                    $this->renderResolvedTableCell($entry['cell'], $entry['rowspan'], $entry['colspan'], $inHeaderRun, $columns[$column] ?? [], $promoteToHeader || $column < $rowHeadColumns),
                     "\n",
                 );
             }
@@ -2151,21 +2615,34 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             return '<tr' . $this->renderAttributes($row) . '>' . $cells . '</tr>';
         };
 
+        $rowContexts = [];
+        $contextStart = $headerRowCount;
+        foreach ($groups['bodies'] ?? [] as $body) {
+            $end = $contextStart + $body['headRows'] + $body['bodyRows'];
+            for ($row = $contextStart; $row < $end; $row++) {
+                $rowContexts[$row] = ['header' => $row < $contextStart + $body['headRows'], 'columns' => $body['rowHeadColumns'] ?? 0];
+            }
+            $contextStart = $end;
+        }
         $tableRowCount = count($tableRows);
         $footerStart = $tableRowCount - $footerRowCount;
-        $sectionEnds = [$headerRowCount, $footerStart];
+        $sectionEnds = [$headerRowCount => true, $footerStart => true];
         $sectionEnd = $headerRowCount;
         foreach ($groups['bodies'] ?? [] as $body) {
             $sectionEnd += $body['headRows'] + $body['bodyRows'];
-            $sectionEnds[] = $sectionEnd;
+            $sectionEnds[$sectionEnd] = true;
         }
         $crossesSection = false;
-        foreach ($grid as $rowIndex => $gridRow) {
-            foreach ($gridRow as $entry) {
+        $nextBoundary = PHP_INT_MAX;
+        for ($rowIndex = count($grid) - 1; $rowIndex >= 0; $rowIndex--) {
+            if (isset($sectionEnds[$rowIndex + 1])) {
+                $nextBoundary = $rowIndex + 1;
+            }
+            foreach ($grid[$rowIndex] as $entry) {
                 $end = $rowIndex + $entry['rowspan'];
                 if (
                     !$entry['skip'] && $entry['rowspan'] > 1
-                    && array_filter($sectionEnds, static fn (int $boundary): bool => $rowIndex < $boundary && $end > $boundary) !== []
+                    && $end > $nextBoundary
                 ) {
                     $crossesSection = true;
 
@@ -2176,8 +2653,8 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         if ($crossesSection) {
             $tbody = '';
             foreach ($tableRows as $rowIndex => $row) {
-                $inHeaderRun = $rowIndex < $headerRowCount;
-                $tbody .= '    ' . $renderRow($row, $grid[$rowIndex], $inHeaderRun, $inHeaderRun) . "\n";
+                $inHeaderRun = $rowContexts[$rowIndex]['header'] ?? ($rowIndex < $headerRowCount);
+                $tbody .= '    ' . $renderRow($row, $grid[$rowIndex], $inHeaderRun, $inHeaderRun, $rowContexts[$rowIndex]['columns'] ?? 0) . "\n";
             }
             $lines[] = "  <tbody>\n" . ($tbody === '' ? '' : rtrim($tbody, "\n") . "\n") . '  </tbody>';
 
@@ -2201,20 +2678,10 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $bodyStart = $headerRowCount;
         foreach ($bodies as $body) {
             $bodyEnd = $bodyStart + $body['headRows'] + $body['bodyRows'];
-            // A BODY GROUP THAT CONSUMES NO ROWS AND CARRIES NO ATTRIBUTES
-            // RENDERS NOTHING. The derived fallback beside this loop already
-            // omitted the group in that case, so once `{header-rows=2}` over
-            // two rows began stating its partition here, the same structure
-            // rendered an empty `<tbody>` through this branch and none through
-            // the fallback. An empty section that carries attributes still
-            // renders: the attributes are the thing it is there to hold.
-            if ($bodyEnd === $bodyStart && !isset($body['attrs'])) {
-                continue;
-            }
             $tbody = '';
             for ($i = $bodyStart; $i < $bodyEnd; $i++) {
                 $header = $i < $bodyStart + $body['headRows'];
-                $tbody .= '    ' . $renderRow($tableRows[$i], $grid[$i], $header, $header) . "\n";
+                $tbody .= '    ' . $renderRow($tableRows[$i], $grid[$i], $header, $header, $body['rowHeadColumns'] ?? 0) . "\n";
             }
             $lines[] = '  <tbody' . $sectionAttrs($body['attrs'] ?? null) . ">\n" . ($tbody === '' ? '' : rtrim($tbody, "\n") . "\n") . '  </tbody>';
             $bodyStart = $bodyEnd;
@@ -2397,7 +2864,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // Always-on baseline: blank dangerous URL schemes (independent of safe
         // mode). Safe mode may then apply stricter (allowlist) URL policy.
         if ($href !== null) {
-            $href = $this->sanitizeUrlBaseline($href);
+            $href = $this->sanitizeUrlBaseline($href, self::DESTINATION_SINK_LINK, $node);
             if ($this->safeMode !== null) {
                 $href = $this->safeMode->sanitizeUrl($href);
             }
@@ -2465,7 +2932,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $attrs = $this->renderAttributesExcluding($node, $title === null ? ['src'] : ['src', 'title']);
 
         // Always-on baseline; safe mode may add stricter URL policy.
-        $src = $this->sanitizeUrlBaseline($src);
+        $src = $this->sanitizeUrlBaseline($src, self::DESTINATION_SINK_IMAGE, $node);
         if ($this->safeMode !== null) {
             $src = $this->safeMode->sanitizeUrl($src);
         }
@@ -2733,10 +3200,9 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $target = $node->getTargetId();
         $tracker = $this->getRenderContext()->headingIdTracker;
 
-        // Exact match first, then a case-insensitive (case-folded) fallback so
-        // a lowercase `</#getting-started>` resolves to a case-preserved
-        // `Getting-Started` id. The emitted href uses the ACTUAL id.
-        $id = $tracker->findIdCaseInsensitive($target);
+        // Exact match only (CARVE-P9R-010): `</#getting-started>` does not
+        // reach a `Getting-Started` id.
+        $id = $tracker->findId($target);
         if ($id === null) {
             // An unresolved </#id> renders as its literal source text,
             // not a dangling self-link (matches the spec and carve-js).
@@ -2810,7 +3276,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
 
         // Always-on baseline; safe mode may add stricter URL policy.
-        $href = $this->sanitizeUrlBaseline($href);
+        $href = $this->sanitizeUrlBaseline($href, self::DESTINATION_SINK_LINK, $node);
         if ($this->safeMode !== null) {
             $href = $this->safeMode->sanitizeUrl($href);
         }
@@ -3325,9 +3791,12 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      * whitespace / separator (NBSP, line/paragraph separators, etc.) to defeat
      * `java\tscript:` and `\u{00A0}javascript:` evasion.
      */
-    private function sanitizeUrlBaseline(string $url): string
-    {
-        return self::blankDangerousScheme($url);
+    private function sanitizeUrlBaseline(
+        string $url,
+        string $sink = self::DESTINATION_SINK_LINK,
+        ?Node $node = null,
+    ): string {
+        return $this->blankDeniedDestination($url, $sink, $node);
     }
 
     /**
@@ -3814,10 +4283,9 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $context = $this->getRenderContext();
 
         // Pre-render all footnote contents to discover any nested footnote references
-        // Keep iterating until no new footnotes are discovered
+        // References appended while rendering a body join the same queue.
         $renderedContents = [];
         $endsInParagraph = [];
-        $processedNumbers = [];
 
         // Suppress `::: footnotes` placement while rendering footnote bodies, so
         // a nested marker never emits a sentinel into the endnotes section. Use
@@ -3828,34 +4296,39 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $this->renderingFootnoteSection = true;
 
         try {
-            do {
-                $newFootnotes = false;
-                foreach ($context->footnoteNumbers as $label => $number) {
-                    if (isset($processedNumbers[$number])) {
-                        continue;
-                    }
-                    $processedNumbers[$number] = true;
+            $context->pendingFootnoteLabels = array_keys($context->footnoteNumbers);
+            $processedNumbers = [];
+            for ($cursor = 0; isset($context->pendingFootnoteLabels[$cursor]); $cursor++) {
+                $label = $context->pendingFootnoteLabels[$cursor];
+                $number = $context->footnoteNumbers[$label];
+                if (isset($processedNumbers[$number])) {
+                    continue;
+                }
+                $processedNumbers[$number] = true;
 
-                    if (isset($context->inlineFootnoteRenderers[$number])) {
-                        // Inline footnote - invoke deferred renderer
-                        $renderedContents[$number] = trim(($context->inlineFootnoteRenderers[$number])());
-                        $endsInParagraph[$number] = true;
-                    } elseif (isset($context->collectedFootnotes[$label])) {
-                        // Regular footnote - rendering may discover new footnote references
-                        $body = $this->renderFootnoteBody($context->collectedFootnotes[$label]);
-                        $renderedContents[$number] = $body['content'];
-                        $endsInParagraph[$number] = $body['endsInParagraph'];
-                    } else {
-                        $renderedContents[$number] = '';
-                        $endsInParagraph[$number] = false;
-                    }
+                if (isset($context->inlineFootnoteRenderers[$number])) {
+                    // Inline footnote - invoke deferred renderer
+                    $renderedContents[$number] = trim(($context->inlineFootnoteRenderers[$number])());
+                    $endsInParagraph[$number] = true;
+                } elseif (isset($context->collectedFootnotes[$label])) {
+                    // Regular footnote - rendering may discover new footnote references
+                    $body = $this->renderFootnoteBody($context->collectedFootnotes[$label]);
+                    $renderedContents[$number] = $body['content'];
+                    $endsInParagraph[$number] = $body['endsInParagraph'];
+                } else {
+                    $renderedContents[$number] = '';
+                    $endsInParagraph[$number] = false;
+                }
 
-                    // Check if new footnotes were discovered during rendering
-                    if (count($context->footnoteNumbers) > count($processedNumbers)) {
-                        $newFootnotes = true;
+                if (count($context->footnoteNumbers) !== count($context->pendingFootnoteLabels)) {
+                    $queued = array_fill_keys($context->pendingFootnoteLabels, true);
+                    foreach ($context->footnoteNumbers as $newLabel => $_number) {
+                        if (!isset($queued[$newLabel])) {
+                            $context->pendingFootnoteLabels[] = $newLabel;
+                        }
                     }
                 }
-            } while ($newFootnotes);
+            }
         } finally {
             $this->renderingFootnoteSection = $wasRenderingFootnoteSection;
         }
@@ -4016,6 +4489,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         if (!isset($context->footnoteNumbers[$label])) {
             $context->footnoteCounter++;
             $context->footnoteNumbers[$label] = $context->footnoteCounter;
+            $context->pendingFootnoteLabels[] = $label;
         }
         $number = $context->footnoteNumbers[$label];
 

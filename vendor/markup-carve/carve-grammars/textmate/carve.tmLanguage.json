@@ -272,6 +272,31 @@
       "contentName": "entity.name.section.carve",
       "patterns": [
         {
+          "comment": "A HEADING'S TITLE IS AN INLINE RUN, so a `%%` between backticks is code content and a trailing `%%` is a comment - `# a `x %% b` c` renders `<h1>a <code>x %% b</code> c</h1>` and `# a %% hidden` renders `<h1>a</h1>` (carve-grammars#601, markup-carve/carve#2682). The title carried one flat `entity.name.section` capture, so no inline rule ran inside it and the stripped bytes were painted as title. `#escape` leads: a backslashed backtick is a literal and opens no span, so a rule that read it as one turned `a \\`x\\` z` into a code span. The sigil forms come next, as they do in `#inline`: a `$` or `!` prefix owns the backtick run after it, so `#code_inline` alone would take the run and leave the sigil painted as title text. The verbatim rules sit BEFORE `#trailing_comment`: the earliest match wins, so a backtick run opening first claims the `%%` inside it, and a `%%` that opens first claims the backticks after it - the reading the engines give both ways.",
+          "include": "#escape"
+        },
+        {
+          "include": "#math_inline"
+        },
+        {
+          "include": "#literal_inline_multi"
+        },
+        {
+          "include": "#literal_inline"
+        },
+        {
+          "include": "#code_inline_multi"
+        },
+        {
+          "include": "#code_inline"
+        },
+        {
+          "include": "#code_inline_unpartnered_line"
+        },
+        {
+          "include": "#trailing_comment"
+        },
+        {
           "include": "#heading_tag"
         }
       ],
@@ -302,7 +327,7 @@
       "name": "comment.line.percent.carve"
     },
     "admonition": {
-      "begin": "^(?:\\A\\x{FEFF})?[ \\t]*(:{3,})(?: +(\\||\\\\|>)| +([a-zA-Z_][\\w-]*)(?: +(\"[^\"\\n]*\"))?(?: +(\\[[^\\]\\n]*\\]))?| *(\\[[^\\]\\n]*\\]))?[ \\t]*$",
+      "begin": "^(?:\\A\\x{FEFF})?[ \\t]*(:{3,})(?: +(\\||\\\\|>)| +([a-zA-Z0-9_][\\w-]*)(?: +(\"[^\"\\n]*\"))?(?: +(\\[[^\\]\\n]*\\]))?| *(\\[[^\\]\\n]*\\])| +([a-zA-Z0-9_][\\w-]*)(?=$|[\\s\\x{0085}\\x{FEFF}\"{\\[“”])([^\\r\\n]*))?[ \\t]*$",
       "beginCaptures": {
         "1": {
           "name": "punctuation.definition.admonition.carve"
@@ -321,6 +346,12 @@
         },
         "6": {
           "name": "constant.other.label.admonition.carve"
+        },
+        "7": {
+          "name": "entity.name.tag.admonition.carve"
+        },
+        "8": {
+          "name": "invalid.illegal.container-metadata.carve"
         }
       },
       "end": "^[ \\t]*\\1[ \\t]*$",
@@ -395,7 +426,7 @@
       "comment": "Leading whitespace is ALLOWED, deliberately (carve-grammars#71). The strict column-0 rule makes an indented opener literal text at the top level, but the same opener indented INSIDE a list item is valid and common - verified against carve-rs: at the top level every one of these renders as a paragraph, and at a list item's content column every one opens its real block. List items now provide the block context needed for that distinction: their begin/end rules keep container-only block patterns reachable at the item's content column and close them before a below-content-column line falls back to document text. Restructured from a flat `match` into `begin`/`end` (carve-grammars#125): a div/admonition's opener and closer are on their own lines, so a per-line `match` left the body wide open to the full top-level pattern set - which incorrectly let `#abbreviation` fire inside a div (PART 9: abbreviation definitions are recognized at document level only; the sibling list-item and blockquote cases already read correctly, but only because their own line mechanics happen to block it, not because either detects the container). The closer backreferences the opener's captured colon run (`\\1`), so it closes on an EXACT length match, matching PART 9's colon-fence depth rule (a longer or shorter run does not close it, which is what lets equal-length fences nest and `::::` hold `:::`) - mirrors the `fenced_code` begin/end precedent in this same file. `patterns` is the top-level pattern list minus `#frontmatter` (document-start only) and minus `#abbreviation` (the one construct this fix targets); everything else - headings (corpus 170), nested admonitions/divs via the `#admonition` self-include, lists, blockquotes, tables - keeps working inside a div exactly as before."
     },
     "admonition_in_group": {
-      "begin": "^(?:\\A\\x{FEFF})?[ \\t]*(:{3,})(?: +(\\||\\\\|>)| +([a-zA-Z_][\\w-]*)(?: +(\"[^\"\\n]*\"))?(?: +(\\[[^\\]\\n]*\\]))?| *(\\[[^\\]\\n]*\\]))?[ \\t]*$",
+      "begin": "^(?:\\A\\x{FEFF})?[ \\t]*(:{3,})(?: +(\\||\\\\|>)| +([a-zA-Z0-9_][\\w-]*)(?: +(\"[^\"\\n]*\"))?(?: +(\\[[^\\]\\n]*\\]))?| *(\\[[^\\]\\n]*\\])| +([a-zA-Z0-9_][\\w-]*)(?=$|[\\s\\x{0085}\\x{FEFF}\"{\\[“”])([^\\r\\n]*))?[ \\t]*$",
       "beginCaptures": {
         "1": {
           "name": "punctuation.definition.admonition.carve"
@@ -414,6 +445,12 @@
         },
         "6": {
           "name": "constant.other.label.admonition.carve"
+        },
+        "7": {
+          "name": "entity.name.tag.admonition.carve"
+        },
+        "8": {
+          "name": "invalid.illegal.container-metadata.carve"
         }
       },
       "end": "^[ \\t]*\\1[ \\t]*$",
@@ -569,7 +606,12 @@
           "name": "punctuation.definition.quote.carve"
         },
         "2": {
-          "name": "markup.quote.carve"
+          "name": "markup.quote.carve",
+          "patterns": [
+            {
+              "include": "#quoted_line_inline"
+            }
+          ]
         }
       },
       "name": "markup.quote.carve",
@@ -582,23 +624,54 @@
           "name": "punctuation.definition.quote.carve"
         },
         "2": {
-          "name": "markup.quote.carve"
+          "name": "markup.quote.carve",
+          "patterns": [
+            {
+              "include": "#quoted_line_inline"
+            }
+          ]
         }
       },
       "name": "markup.quote.carve",
       "comment": "The in-container blockquote: leading whitespace is the container's own indent, so it is allowed here and only here. `#container_blocks` reaches this, and only after the container's `end` has established that the line sits at or beyond the item's content column - which is the block context a line-based grammar cannot derive on its own (carve-grammars#71, #137)."
     },
     "caption": {
-      "match": "^(?:\\A\\x{FEFF})?[ \\t]*(\\^) +(?![ \\t]*$)(.*)$",
-      "captures": {
+      "begin": "^(?:\\A\\x{FEFF})?[ \\t]*(\\^) +(?![ \\t]*$)",
+      "beginCaptures": {
         "1": {
           "name": "punctuation.definition.caption.carve"
-        },
-        "2": {
-          "name": "markup.caption.carve"
         }
       },
+      "end": "$",
       "name": "meta.caption.carve",
+      "contentName": "markup.caption.carve",
+      "patterns": [
+        {
+          "comment": "A CAPTION'S CONTENT IS AN INLINE RUN, the same reading and the same repair as `#heading` (carve-grammars#601, markup-carve/carve#2682). This rule was one `match` whose capture 2 took the whole content, and a capture cannot nest patterns - so a real trailing `%%` stayed caption text although the engines strip it (`^ cap %% hidden` renders `<figcaption>cap</figcaption>`) and a code span went unscoped. It is a begin/end rule now, with `contentName` carrying what capture 2 used to.",
+          "include": "#escape"
+        },
+        {
+          "include": "#math_inline"
+        },
+        {
+          "include": "#literal_inline_multi"
+        },
+        {
+          "include": "#literal_inline"
+        },
+        {
+          "include": "#code_inline_multi"
+        },
+        {
+          "include": "#code_inline"
+        },
+        {
+          "include": "#code_inline_unpartnered_line"
+        },
+        {
+          "include": "#trailing_comment"
+        }
+      ],
       "comment": "Leading whitespace is ALLOWED, deliberately (carve-grammars#71). The strict column-0 rule makes an indented opener literal text at the top level, but the same opener indented INSIDE a list item is valid and common - verified against carve-rs: at the top level every one of these renders as a paragraph, and at a list item's content column every one opens its real block. A line-based grammar cannot tell those two apart; that needs block context, which only tree-sitter-carve has (its #38). So the choice is over-coloring the rare invalid case or under-coloring the common valid one, and every block rule here picks the same side - the asymmetry this used to have was an accident of anchoring, not a decision."
     },
     "abbreviation": {
@@ -808,7 +881,7 @@
       "comment": "Leading whitespace is ALLOWED, deliberately (carve-grammars#71). The strict column-0 rule makes an indented opener literal text at the top level, but the same opener indented INSIDE a list item is valid and common - verified against carve-rs: at the top level every one of these renders as a paragraph, and at a list item's content column every one opens its real block. A line-based grammar cannot tell those two apart; that needs block context, which only tree-sitter-carve has (its #38). So the choice is over-coloring the rare invalid case or under-coloring the common valid one, and every block rule here picks the same side - the asymmetry this used to have was an accident of anchoring, not a decision."
     },
     "task_item": {
-      "comment": "A task item is a bullet whose content happens to start with a checkbox, and ITS CONTENT COLUMN IS TWO PAST THE INDENT WHATEVER THE SEPARATOR IS - the checkbox absorbs the rest. That is measured, not assumed: carve-php and carve-js agree that a body line two columns in belongs to the item for every separator width from one space to five, where the same widths under a plain bullet carry the column with them (`-   a` puts its body at column 4, `-   [x] a` keeps it at column 2). A definition two columns under `- [ ] a` is collected exactly as it is under `- a`, which is why the checkbox counts as CONTENT rather than as part of the marker, and why `end` asks for a fixed two columns here while `#list_item` reconstructs the separator width from the marker line. The rule is a container in its own right for the same reason: a one-line match would leave the following lines to the document level, where a definition must be flush-left, and `- [ ] a` would lose the indented definition that `- a` keeps.",
+      "comment": "A task item is a bullet whose content happens to start with a checkbox, and ITS CONTENT COLUMN IS TWO PAST THE INDENT WHATEVER THE SEPARATOR IS - the checkbox absorbs the rest. That is measured, not assumed: carve-php and carve-js agree that a body line two columns in belongs to the item for every separator width from one space to five, where the same widths under a plain bullet carry the column with them (`-   a` puts its body at column 4, `-   [x] a` keeps it at column 2). A definition two columns under `- [ ] a` is collected exactly as it is under `- a`, which is why the checkbox counts as CONTENT rather than as part of the marker, and why `while` asks for a fixed two columns here while `#list_item` reconstructs the separator width from the marker line. The rule is a container in its own right for the same reason: a one-line match would leave the following lines to the document level, where a definition must be flush-left, and `- [ ] a` would lose the indented definition that `- a` keeps.",
       "begin": "^(?:\\A\\x{FEFF})?([ \\t]*)([-*]) +(\\[)([ xX\\-_>?])(\\]) +(?![ \\t]*$)",
       "beginCaptures": {
         "2": {
@@ -824,7 +897,7 @@
           "name": "punctuation.definition.checkbox.carve"
         }
       },
-      "end": "^(?![ \\t]*$)(?!\\1[ \\t]{2})",
+      "while": "^(?=[ \\t]*$|\\1[ \\t]{2})",
       "patterns": [
         {
           "include": "#container_blocks"
@@ -841,7 +914,7 @@
       }
     },
     "list_item": {
-      "comment": "A LIST ITEM IS A CONTAINER, NOT A LINE (carve-grammars#94). It opens on its marker line, stays open across blank lines, and closes on the first nonblank line indented BELOW its content column - which is the marker's actual width, `indent + marker + separator`, not a fixed two columns. That column test is what lets the block rules inside it (`#container_blocks`) fire on an indented line without also firing on a top-level indented line that the language reads as text: `- a` followed by `  [r]: /u` keeps the definition, while `- - a` followed by ` [r]: /u` sits below every open content column and is item text, which is what carve-php does with both. THE TEST IS EXACT FOR A BULLET at any indent and any separator width, because a bullet marker is always one column wide and the separator is captured as whitespace, so `\\1[ \\t]\\3` reconstructs the column count from the marker line itself rather than assuming one. Its limits: a TAB counts as one column here rather than advancing to the next tab stop, and the continuation line must repeat the marker line's own indent characters - the pre-existing `\\1` convention, unchanged. The ATTRIBUTE-GLUED FORM (`-{#x} item`) is the one bullet shape whose content column this cannot count, since the block's width is not whitespace; it uses the MINIMUM content column (indent plus two) instead, which keeps the container open across a range where an exact test would have closed it - deliberately the over-coloring side, the same side every block rule in this file already takes. A marker line may carry several markers (`- - A` opens nested list structure), so the opener still scopes a run of same-line bullet markers, not only the line-anchored first, and the column test uses the OUTERMOST marker's column so a line at the outer item's column stays in the list. A BULLET MAY ALSO BE GLUED TO AN ATTRIBUTE BLOCK, and then the required space comes after the block, not after the marker - so `-{#x} item` and `*{.c} item` went uncoloured on a line that IS a list item, while the ordered rule beside it already had the branch (#126). The guard is that rule's, unchanged: content is still required past the block (`-{#x}` alone is a paragraph), and the block is spelled out rather than skipped with `\\{[^}]*\\}`, because a quoted value may hold a `}` and may escape its own quote. It is a LOOKAHEAD - consuming the block here would make this rule own those characters, so the attribute rule could no longer scope them. THE PAYLOAD MUST BE VALID, not merely brace-delimited: an invalid one means the `{` is literal content and the line is prose. `-{+a+} text` (corpus 90-list-item-attributes-6) and `1.{2=v} text` are paragraphs, while `-{} item` and `-{not attrs} item` are list items. A guard that accepted any brace run coloured the first two as lists. Identifiers are STRICT (PART 9 S14) and admit no colon, which is what carve-js does - Prism and highlight.js still admit one in their own attribute rules, a separate pre-existing divergence.",
+      "comment": "A LIST ITEM IS A CONTAINER, NOT A LINE (carve-grammars#94). It opens on its marker line, stays open across blank lines, and closes on the first nonblank line indented BELOW its content column - which is the marker's actual width, `indent + marker + separator`, not a fixed two columns. That column test is what lets the block rules inside it (`#container_blocks`) fire on an indented line without also firing on a top-level indented line that the language reads as text: `- a` followed by `  [r]: /u` keeps the definition, while `- - a` followed by ` [r]: /u` sits below every open content column and is item text, which is what carve-php does with both. THE TEST IS EXACT FOR A BULLET at any indent and any separator width, because a bullet marker is always one column wide and the separator is captured as whitespace, so `\\1[ \\t]\\3` reconstructs the column count from the marker line itself rather than assuming one. Its limits: a TAB counts as one column here rather than advancing to the next tab stop, and the continuation line must repeat the marker line's own indent characters - the pre-existing `\\1` convention, unchanged. The ATTRIBUTE-GLUED FORM (`-{#x} item`) is the one bullet shape whose content column this cannot count, since the block's width is not whitespace; it uses the MINIMUM content column (indent plus two) instead, which keeps the container open across a range where an exact test would have closed it - deliberately the over-coloring side, the same side every block rule in this file already takes. A marker line may carry several markers (`- - A` opens nested list structure), so the opener still scopes a run of same-line bullet markers, not only the line-anchored first, and the column test uses the OUTERMOST marker's column so a line at the outer item's column stays in the list. A BULLET MAY ALSO BE GLUED TO AN ATTRIBUTE BLOCK, and then the required space comes after the block, not after the marker - so `-{#x} item` and `*{.c} item` went uncoloured on a line that IS a list item, while the ordered rule beside it already had the branch (#126). The guard is that rule's, unchanged: content is still required past the block (`-{#x}` alone is a paragraph), and the block is spelled out rather than skipped with `\\{[^}]*\\}`, because a quoted value may hold a `}` and may escape its own quote. It is a LOOKAHEAD - consuming the block here would make this rule own those characters, so the attribute rule could no longer scope them. THE PAYLOAD MUST BE VALID, not merely brace-delimited: an invalid one means the `{` is literal content and the line is prose. `-{+a+} text` (corpus 90-list-item-attributes-6) and `1.{2=v} text` are paragraphs, while `-{} item` and `-{not attrs} item` are list items. A guard that accepted any brace run coloured the first two as lists. Identifiers are STRICT (PART 9 S14) and admit no colon, which is what carve-js does - Prism and highlight.js still admit one in their own attribute rules, a separate pre-existing divergence. A zero-width while condition checks the content column before child rules run, so an unclosed container cannot retain scopes over a sibling item.",
       "patterns": [
         {
           "begin": "^(?:\\A\\x{FEFF})?([ \\t]*)([-*])( +)(?![ \\t]*$)((?:[-*] +)*)",
@@ -853,7 +926,7 @@
               "name": "punctuation.definition.list.unnumbered.carve"
             }
           },
-          "end": "^(?![ \\t]*$)(?!\\1[ \\t]\\3)",
+          "while": "^(?=[ \\t]*$|\\1[ \\t]\\3)",
           "patterns": [
             {
               "include": "#container_blocks"
@@ -861,13 +934,13 @@
           ]
         },
         {
-          "begin": "^(?:\\A\\x{FEFF})?([ \\t]*)([-*])(?=\\{\\s*(?:(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:\\s+(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?))*\\s*)?\\}[ \\t]+[^ \\t\\n])",
+          "begin": "^(?:\\A\\x{FEFF})?([ \\t]*)([-*])(?=\\{\\s*(?:(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z0-9_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:\\s+(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z0-9_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?))*\\s*)?\\}[ \\t]+[^ \\t\\n])",
           "beginCaptures": {
             "2": {
               "name": "punctuation.definition.list.unnumbered.carve"
             }
           },
-          "end": "^(?![ \\t]*$)(?!\\1[ \\t]{2,})",
+          "while": "^(?=[ \\t]*$|\\1[ \\t]{2,})",
           "patterns": [
             {
               "include": "#container_blocks"
@@ -877,7 +950,7 @@
       ]
     },
     "numbered_item": {
-      "comment": "AN ORDERED ITEM IS A CONTAINER, NOT A LINE (carve-grammars#94), on the same content-column rule as `#list_item`: it closes on the first nonblank line indented below `indent + marker + separator`. An ordered marker is not one column wide though, and Oniguruma cannot count the width of a captured run - vscode-textmate splices a begin capture into the `end` pattern as literal TEXT, so a backreference reproduces the marker's characters, never its length. The width is therefore spelled out: one variant per marker width, each consuming exactly that many characters and asking its `end` for exactly that many columns. EXACT for marker widths 1 to 5 - `.`, `1.`, `10.`, `iii.`, `1000.` - which covers every ordered marker in the corpus; the width-5 variant also accepts anything WIDER (`10000.`, `civil.`) and under-counts those by the extra characters, keeping the container open a column or two too long rather than closing it too early. APPROXIMATE for the attribute-glued form (`1.{#x} item`), whose block width is not whitespace either: it uses the minimum content column, indent plus two. Both approximations err toward over-coloring, the same side every block rule in this file already takes. Every ordered marker the language accepts is still here, not only `1.`: decimal, single-letter and roman, with `.` or `)`, plus the BARE DOT (carve#472) - `.` alone continues the ordered sequence, and is the only marker allowed to drop its value. The bare form is also recognised glued to an attribute block (`.{#x}`), which is how corpus 174-bare-dot-ordered-markers-3 writes it. MARKER REQUIRES CONTENT, AND SO DOES THE ATTRIBUTE FORM: `1.{#x}` with nothing after the block is a paragraph, so the glued-block branch spells the block out in full rather than skipping it - a quoted run may contain `}` (`{title=\"a}b\"} x` is a valid item) and may escape its own quote, so a `\\{[^}]*\\}` run stops in the wrong place. Anything less was tried and each attempt traded one broken shape for another (#85). A ROMAN RUN IS CASE-CONSISTENT: two classes, not one `[ivxlcdmIVXLCDM]`, which matched any mixture and coloured `Vim. text` and `Mix. text` as lists where carve-js renders paragraphs (#118). `mix.`, `civil.` and `did.` DO open lists, so the fix is the case split rather than rejecting multi-letter words. THE PAYLOAD MUST BE VALID, not merely brace-delimited: an invalid one means the `{` is literal content and the line is prose. `-{+a+} text` (corpus 90-list-item-attributes-6) and `1.{2=v} text` are paragraphs, while `-{} item` and `-{not attrs} item` are list items. A guard that accepted any brace run coloured the first two as lists. Identifiers are STRICT (PART 9 S14) and admit no colon, which is what carve-js does - Prism and highlight.js still admit one in their own attribute rules, a separate pre-existing divergence.",
+      "comment": "AN ORDERED ITEM IS A CONTAINER, NOT A LINE (carve-grammars#94), on the same content-column rule as `#list_item`: it closes on the first nonblank line indented below `indent + marker + separator`. An ordered marker is not one column wide though, and Oniguruma cannot count the width of a captured run - vscode-textmate splices a begin capture into the `while` pattern as literal TEXT, so a backreference reproduces the marker's characters, never its length. The width is therefore spelled out: one variant per marker width, each consuming exactly that many characters and asking its `while` for exactly that many columns. EXACT for marker widths 1 to 5 - `.`, `1.`, `10.`, `iii.`, `1000.` - which covers every ordered marker in the corpus; the width-5 variant also accepts anything WIDER (`10000.`, `civil.`) and under-counts those by the extra characters, keeping the container open a column or two too long rather than closing it too early. APPROXIMATE for the attribute-glued form (`1.{#x} item`), whose block width is not whitespace either: it uses the minimum content column, indent plus two. Both approximations err toward over-coloring, the same side every block rule in this file already takes. Every ordered marker the language accepts is still here, not only `1.`: decimal, single-letter and roman, with `.` or `)`, plus the BARE DOT (carve#472) - `.` alone continues the ordered sequence, and is the only marker allowed to drop its value. The bare form is also recognised glued to an attribute block (`.{#x}`), which is how corpus 174-bare-dot-ordered-markers-3 writes it. MARKER REQUIRES CONTENT, AND SO DOES THE ATTRIBUTE FORM: `1.{#x}` with nothing after the block is a paragraph, so the glued-block branch spells the block out in full rather than skipping it - a quoted run may contain `}` (`{title=\"a}b\"} x` is a valid item) and may escape its own quote, so a `\\{[^}]*\\}` run stops in the wrong place. Anything less was tried and each attempt traded one broken shape for another (#85). A ROMAN RUN IS CASE-CONSISTENT: two classes, not one `[ivxlcdmIVXLCDM]`, which matched any mixture and coloured `Vim. text` and `Mix. text` as lists where carve-js renders paragraphs (#118). `mix.`, `civil.` and `did.` DO open lists, so the fix is the case split rather than rejecting multi-letter words. THE PAYLOAD MUST BE VALID, not merely brace-delimited: an invalid one means the `{` is literal content and the line is prose. `-{+a+} text` (corpus 90-list-item-attributes-6) and `1.{2=v} text` are paragraphs, while `-{} item` and `-{not attrs} item` are list items. A guard that accepted any brace run coloured the first two as lists. Identifiers are STRICT (PART 9 S14) and admit no colon, which is what carve-js does - Prism and highlight.js still admit one in their own attribute rules, a separate pre-existing divergence. A zero-width while condition checks the content column before child rules run, so an unclosed container cannot retain scopes over a sibling item.",
       "patterns": [
         {
           "begin": "^(?:\\A\\x{FEFF})?([ \\t]*)(\\.)( +)(?![ \\t]*$)",
@@ -886,7 +959,7 @@
               "name": "punctuation.definition.list.numbered.carve"
             }
           },
-          "end": "^(?![ \\t]*$)(?!\\1[ \\t]\\3)",
+          "while": "^(?=[ \\t]*$|\\1[ \\t]\\3)",
           "patterns": [
             {
               "include": "#container_blocks"
@@ -900,7 +973,7 @@
               "name": "punctuation.definition.list.numbered.carve"
             }
           },
-          "end": "^(?![ \\t]*$)(?!\\1[ \\t][ \\t]\\3)",
+          "while": "^(?=[ \\t]*$|\\1[ \\t][ \\t]\\3)",
           "patterns": [
             {
               "include": "#container_blocks"
@@ -914,7 +987,7 @@
               "name": "punctuation.definition.list.numbered.carve"
             }
           },
-          "end": "^(?![ \\t]*$)(?!\\1[ \\t][ \\t][ \\t]\\3)",
+          "while": "^(?=[ \\t]*$|\\1[ \\t][ \\t][ \\t]\\3)",
           "patterns": [
             {
               "include": "#container_blocks"
@@ -928,7 +1001,7 @@
               "name": "punctuation.definition.list.numbered.carve"
             }
           },
-          "end": "^(?![ \\t]*$)(?!\\1[ \\t][ \\t][ \\t][ \\t]\\3)",
+          "while": "^(?=[ \\t]*$|\\1[ \\t][ \\t][ \\t][ \\t]\\3)",
           "patterns": [
             {
               "include": "#container_blocks"
@@ -942,7 +1015,7 @@
               "name": "punctuation.definition.list.numbered.carve"
             }
           },
-          "end": "^(?![ \\t]*$)(?!\\1[ \\t][ \\t][ \\t][ \\t][ \\t]\\3)",
+          "while": "^(?=[ \\t]*$|\\1[ \\t][ \\t][ \\t][ \\t][ \\t]\\3)",
           "patterns": [
             {
               "include": "#container_blocks"
@@ -950,13 +1023,13 @@
           ]
         },
         {
-          "begin": "^(?:\\A\\x{FEFF})?([ \\t]*)((?:\\d+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?=\\{\\s*(?:(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:\\s+(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?))*\\s*)?\\}[ \\t]+[^ \\t\\n])",
+          "begin": "^(?:\\A\\x{FEFF})?([ \\t]*)((?:\\d+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?=\\{\\s*(?:(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z0-9_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:\\s+(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z0-9_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?))*\\s*)?\\}[ \\t]+[^ \\t\\n])",
           "beginCaptures": {
             "2": {
               "name": "punctuation.definition.list.numbered.carve"
             }
           },
-          "end": "^(?![ \\t]*$)(?!\\1[ \\t]{2,})",
+          "while": "^(?=[ \\t]*$|\\1[ \\t]{2,})",
           "patterns": [
             {
               "include": "#container_blocks"
@@ -1109,8 +1182,8 @@
       "name": "constant.character.escape.carve"
     },
     "code_inline_multi": {
-      "comment": "Two or more backticks: inline code that may itself contain single backticks; closed by the same run length (\\1).",
-      "match": "(`{2,})(.+?)(\\1)",
+      "comment": "Two or more backticks: inline code that may itself contain single backticks; closed by a WHOLE run of the same length. The guards are what makes the closer a whole run: without them `x ``` z` inside a two-backtick span closed the span on the first two characters of the three-run, the leftover backtick opened another span, and a trailing comment after it was scoped as code (carve-grammars#601). A LONGER RUN IS CONTENT, which is the reading Prism was given in carve-grammars#312.",
+      "match": "(?<!`)(`{2,})(?!`)(.+?)(?<!`)(\\1)(?!`)",
       "captures": {
         "1": {
           "name": "punctuation.definition.raw.carve"
@@ -1120,6 +1193,19 @@
         },
         "3": {
           "name": "punctuation.definition.raw.carve"
+        }
+      },
+      "name": "markup.raw.inline.carve"
+    },
+    "code_inline_unpartnered_line": {
+      "comment": "AN UNPARTNERED RUN ON A ONE-LINE BLOCK'S LINE IS A CODE SPAN TO THE END OF THAT LINE. `#code_inline` and `#code_inline_multi` both need a closer, so on `# a `x %% hidden` neither claimed the run and `#trailing_comment` scoped the payload as a comment - where the engine keeps it as span content. `#code_inline_unpartnered` answers the same question at document level, but it is a begin/end rule that runs to the next blank line, and a begin/end rule reached from a heading pushes state a one-line block should never own (markup-carve/intellij-carve#222). This is MATCH-ONLY and ends at the line, which is where the block ends too, so it cannot outlive its host. Used by `#heading`, `#heading_in_container` and `#caption`, never at document level.",
+      "match": "(`+)([^\\n]*)$",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.raw.carve"
+        },
+        "2": {
+          "name": "markup.raw.inline.carve"
         }
       },
       "name": "markup.raw.inline.carve"
@@ -1137,7 +1223,8 @@
       "contentName": "markup.raw.inline.carve"
     },
     "code_inline": {
-      "match": "(`)([^`\\n]+)(`)",
+      "comment": "A DELIMITER RUN IS ENTERED AT ITS OWN START and closed by a WHOLE run of the same width (carve-grammars#601, the reading Prism was given in carve-grammars#312). Without the guards a single backtick could be one character into a wider run, which is content.",
+      "match": "(?<!`)(`)([^`\\n]+)(`)(?!`)",
       "captures": {
         "1": {
           "name": "punctuation.definition.raw.carve"
@@ -1803,7 +1890,7 @@
       }
     },
     "attributes_multiline": {
-      "begin": "^(\\{)(?=[ \\t]*(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:[ \\t]|$))",
+      "begin": "^(\\{)(?=[ \\t]*(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z0-9_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:[ \\t]|$))",
       "beginCaptures": {
         "1": { "name": "punctuation.definition.attributes.carve" }
       },
@@ -1815,7 +1902,7 @@
       "comment": "A standalone attribute line may span physical lines. Anchoring the opener at column zero keeps an inline trailing attribute block line-local."
     },
     "attributes": {
-      "match": "(?<![\\w\"'])(?<![^-+*.)\\]}:\\s][ \\t])(?:(?<=[^\\s])|(?=\\{(?:\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])*'|[^{}\"'\\n])*\\}(?:[ \\t]*\\{(?:\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])*'|[^{}\"'\\n])*\\})*[ \\t]*$))(\\{)(?!__\\})(\\s*(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:\\s+(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?))*\\s*)(\\})",
+      "match": "(?<![\\w\"'])(?<![^-+*.)\\]}:\\s][ \\t])(?:(?<=[^\\s])|(?=\\{(?:\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])*'|[^{}\"'\\n])*\\}(?:[ \\t]*\\{(?:\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])*'|[^{}\"'\\n])*\\})*[ \\t]*$))(\\{)(?!__\\})(\\s*(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z0-9_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:\\s+(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z0-9_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?))*\\s*)(\\})",
       "captures": {
         "1": {
           "name": "punctuation.definition.attributes.carve"
@@ -1832,7 +1919,7 @@
     },
     "span": {
       "comment": "Balanced bracketed span text followed by a valid attribute block. Kept ahead of links so its text receives a stable span scope rather than only the trailing attributes being visible.",
-      "match": "(\\[)((?!\\])(?:(?:[^\\[\\]\\\\]|\\\\[\\s\\S])|\\[(?:(?:[^\\[\\]\\\\]|\\\\[\\s\\S])|\\[(?:(?:[^\\[\\]\\\\]|\\\\[\\s\\S])|\\[(?:[^\\[\\]\\\\]|\\\\[\\s\\S])*\\])*\\])*\\])*)(\\])(\\{)(\\s*(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:\\s+(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?))*\\s*)(\\})",
+      "match": "(\\[)((?!\\])(?:(?:[^\\[\\]\\\\]|\\\\[\\s\\S])|\\[(?:(?:[^\\[\\]\\\\]|\\\\[\\s\\S])|\\[(?:(?:[^\\[\\]\\\\]|\\\\[\\s\\S])|\\[(?:[^\\[\\]\\\\]|\\\\[\\s\\S])*\\])*\\])*\\])*)(\\])(\\{)(\\s*(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z0-9_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?)(?:\\s+(?::(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?|[.#][A-Za-z0-9_][\\w-]*|[A-Za-z_][\\w-]*(?:=(?:\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|[^\\s\"'{}]+))?))*\\s*)(\\})",
       "captures": {
         "1": { "name": "punctuation.definition.span.carve" },
         "2": { "name": "string.other.link.title.carve" },
@@ -2384,7 +2471,7 @@
     },
     "include_directive": {
       "comment": "Reserved processor syntax `{{ path #section @key:value }}` (PART 9 section 19, grammar.ebnf `include_directive`). The core leaves it literal and a processor expands it only when a host supplies a resolver, but a grammar that does not know the shape does not leave it alone: its own selector is spelled with other constructs, so `#section` was claimed by `#tag` and an option slot by `#mention`. Scoped BY PART rather than as one run - the enclosing match is what keeps the tag and mention rules out, so there is nothing to gain by painting the whole thing one colour, and a reader wants the path to look like a path. The padding is a RUN of whitespace (one character required on each side), and a part that is neither a section nor an option is left unscoped rather than refused, matching the processor, which leaves a malformed directive as text. An option value is an `attribute_value`, so it may be QUOTED (either quote, backslash escapes inside) and then carries spaces; an unterminated quote falls back to the unquoted run and stops at the space (carve-grammars#409). A PART ADMITS A `}` INSIDE A QUOTED RUN, because `quoted_value` does (`character - '\"' - '\\' - newline`): a part run spelled `[^\\s}]+` stopped at the brace and killed the WHOLE match, so `{{ ch.crv @label:\"a}b\" }}` carried no scope anywhere on the line (carve-grammars#412). THE QUOTE DECIDES THE BRANCH - a quote's two alternatives carry lookaheads that negate each other, so exactly one is ever viable and the engine has no second path to re-enter, and the ordinary class excludes both quote characters so nothing else can claim one. That is what keeps the scan linear; it is spelled the same way in the Prism grammar rather than as Oniguruma's `(?>...)`, so the two surfaces stay comparable. A quoted run MAY hold the `}}` pair, and the directive's closer is the first pair OUTSIDE one (markup-carve/carve#2013, superseding the `\\}(?!\\})` bound of carve-grammars#413). It is the QUOTE'S TERMINATION that decides where the directive ends, not the pair: `{{ ch.crv @label:\"a }} more\" }} end` closes at the SECOND pair because the run is terminated, while an unterminated quote opens no run, takes the negative branch, and leaves the closer at the first pair - which is what still leaves a malformed directive as text.",
-      "match": "(\\{\\{)[ \\t]+((?:\"(?:\\\\.|[^\"\\\\])*\"|[^#@}\\s\"][^#@}\\s]*))((?:#[A-Za-z_][A-Za-z0-9_-]*)?(?:[ \\t]+(?:\"(?=(?:\\\\[^\\n]|[^\"\\\\\\n])*\")(?:\\\\[^\\n]|[^\"\\\\\\n])*\"|\"(?!(?:\\\\[^\\n]|[^\"\\\\\\n])*\")|'(?=(?:\\\\[^\\n]|[^'\\\\\\n])*')(?:\\\\[^\\n]|[^'\\\\\\n])*'|'(?!(?:\\\\[^\\n]|[^'\\\\\\n])*')|[^\\s}\"'])+)*)[ \\t]+(\\}\\})",
+      "match": "(\\{\\{)[ \\t]+((?:\"(?:\\\\.|[^\"\\\\])*\"|[^#@}\\s\"][^#@}\\s]*))((?:#[A-Za-z0-9_][A-Za-z0-9_-]*)?(?:[ \\t]+(?:\"(?=(?:\\\\[^\\n]|[^\"\\\\\\n])*\")(?:\\\\[^\\n]|[^\"\\\\\\n])*\"|\"(?!(?:\\\\[^\\n]|[^\"\\\\\\n])*\")|'(?=(?:\\\\[^\\n]|[^'\\\\\\n])*')(?:\\\\[^\\n]|[^'\\\\\\n])*'|'(?!(?:\\\\[^\\n]|[^'\\\\\\n])*')|[^\\s}\"'])+)*)[ \\t]+(\\}\\})",
       "name": "meta.directive.include.carve",
       "captures": {
         "1": {
@@ -2396,7 +2483,7 @@
         "3": {
           "patterns": [
             {
-              "match": "#[A-Za-z_][A-Za-z0-9_-]*",
+              "match": "#[A-Za-z0-9_][A-Za-z0-9_-]*",
               "name": "entity.name.section.include.carve"
             },
             {
@@ -2503,7 +2590,7 @@
       "name": "constant.other.smart_typography.carve"
     },
     "math_inline": {
-      "match": "(\\$\\$?)(`)([^`\\n]*)(`)",
+      "match": "(\\$\\$?)(`)(?!`)([^`\\n]*)(`)(?!`)",
       "captures": {
         "1": {
           "name": "punctuation.definition.math.carve"
@@ -2520,8 +2607,8 @@
       }
     },
     "literal_inline_multi": {
-      "comment": "A `!` prefix on two or more backticks: an inline literal that may itself contain single backticks; closed by the same run length (\\2).",
-      "match": "(!)(`{2,})(.+?)(\\2)",
+      "comment": "A WHOLE RUN CLOSES IT, the guard #code_inline_multi carries and for the same reason (carve-grammars#601): without it a two-backtick literal closed on the first two characters of a three-backtick run, the leftover backtick opened an unpartnered span, and the trailing comment after it scoped as code. A `!` prefix on two or more backticks: an inline literal that may itself contain single backticks; closed by the same run length (\\2).",
+      "match": "(!)(`{2,})(?!`)(.+?)(?<!`)(\\2)(?!`)",
       "captures": {
         "1": {
           "name": "punctuation.definition.literal.carve"
@@ -2538,7 +2625,7 @@
       }
     },
     "literal_inline": {
-      "match": "(!)(`)([^`\\n]*)(`)",
+      "match": "(!)(`)(?!`)([^`\\n]*)(`)(?!`)",
       "captures": {
         "1": {
           "name": "punctuation.definition.literal.carve"
@@ -2753,8 +2840,455 @@
       "end": "^[ \\t]+\\1(?!%)[^\\n]*$|^(?=[^ \\t\\n])",
       "name": "comment.block.carve"
     },
+    "figure_group_on_marker_line": {
+      "begin": "\\G(?<=[ \\t])(:{3,}) +(figure)[ \\t]*$",
+      "beginCaptures": {
+        "1": {
+          "name": "punctuation.definition.figure-group.carve"
+        },
+        "2": {
+          "name": "entity.name.tag.figure-group.carve"
+        }
+      },
+      "end": "^[ \\t]*\\1[ \\t]*$|^(?=[^ \\t\\n])",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.figure-group.carve"
+        }
+      },
+      "name": "meta.figure-group.carve",
+      "patterns": [
+        {
+          "include": "#fenced_code"
+        },
+        {
+          "include": "#heading_in_container"
+        },
+        {
+          "include": "#hr"
+        },
+        {
+          "include": "#block_comment"
+        },
+        {
+          "include": "#line_comment"
+        },
+        {
+          "include": "#admonition_in_group_in_list"
+        },
+        {
+          "include": "#block_comment_on_quote_marker_line"
+        },
+        {
+          "include": "#blockquote"
+        },
+        {
+          "include": "#link_ref_def_in_container"
+        },
+        {
+          "include": "#caption"
+        },
+        {
+          "include": "#definition_list"
+        },
+        {
+          "include": "#table_row"
+        },
+        {
+          "include": "#list_continuation"
+        },
+        {
+          "include": "#multiline_cell"
+        },
+        {
+          "include": "#callout_annotation"
+        },
+        {
+          "include": "#task_item"
+        },
+        {
+          "include": "#list_item"
+        },
+        {
+          "include": "#numbered_item"
+        },
+        {
+          "include": "#inline"
+        }
+      ],
+      "comment": "Recognize the container at the scan position after a list marker. A flush-left line ends an unclosed container with its list item."
+    },
+    "admonition_on_marker_line": {
+      "begin": "\\G(?<=[ \\t])(:{3,})(?: +(\\||\\\\|>)| +([a-zA-Z0-9_][\\w-]*)(?: +(\"[^\"\\n]*\"))?(?: +(\\[[^\\]\\n]*\\]))?| *(\\[[^\\]\\n]*\\])| +([a-zA-Z0-9_][\\w-]*)(?=$|[\\s\\x{0085}\\x{FEFF}\"{\\[“”])([^\\r\\n]*))?[ \\t]*$",
+      "beginCaptures": {
+        "1": {
+          "name": "punctuation.definition.admonition.carve"
+        },
+        "2": {
+          "name": "entity.name.tag.admonition.carve"
+        },
+        "3": {
+          "name": "entity.name.tag.admonition.carve"
+        },
+        "4": {
+          "name": "string.quoted.double.admonition.title.carve"
+        },
+        "5": {
+          "name": "constant.other.label.admonition.carve"
+        },
+        "6": {
+          "name": "constant.other.label.admonition.carve"
+        },
+        "7": {
+          "name": "entity.name.tag.admonition.carve"
+        },
+        "8": {
+          "name": "invalid.illegal.container-metadata.carve"
+        }
+      },
+      "end": "^[ \\t]*\\1[ \\t]*$|^(?=[^ \\t\\n])",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.admonition.carve"
+        }
+      },
+      "name": "meta.admonition.carve",
+      "patterns": [
+        {
+          "include": "#fenced_code"
+        },
+        {
+          "include": "#heading_in_container"
+        },
+        {
+          "include": "#hr"
+        },
+        {
+          "include": "#block_comment"
+        },
+        {
+          "include": "#line_comment"
+        },
+        {
+          "include": "#figure_group_in_list"
+        },
+        {
+          "include": "#admonition_in_list"
+        },
+        {
+          "include": "#block_comment_on_quote_marker_line"
+        },
+        {
+          "include": "#blockquote"
+        },
+        {
+          "include": "#link_ref_def_in_container"
+        },
+        {
+          "include": "#caption"
+        },
+        {
+          "include": "#definition_list"
+        },
+        {
+          "include": "#table_row"
+        },
+        {
+          "include": "#list_continuation"
+        },
+        {
+          "include": "#multiline_cell"
+        },
+        {
+          "include": "#callout_annotation"
+        },
+        {
+          "include": "#task_item"
+        },
+        {
+          "include": "#list_item"
+        },
+        {
+          "include": "#numbered_item"
+        },
+        {
+          "include": "#inline"
+        }
+      ],
+      "comment": "Recognize the container at the scan position after a list marker. A flush-left line ends an unclosed container with its list item."
+    },
+    "admonition_in_list": {
+      "begin": "^(?:\\A\\x{FEFF})?[ \\t]*(:{3,})(?: +(\\||\\\\|>)| +([a-zA-Z0-9_][\\w-]*)(?: +(\"[^\"\\n]*\"))?(?: +(\\[[^\\]\\n]*\\]))?| *(\\[[^\\]\\n]*\\])| +([a-zA-Z0-9_][\\w-]*)(?=$|[\\s\\x{0085}\\x{FEFF}\"{\\[“”])([^\\r\\n]*))?[ \\t]*$",
+      "beginCaptures": {
+        "1": {
+          "name": "punctuation.definition.admonition.carve"
+        },
+        "2": {
+          "name": "entity.name.tag.admonition.carve"
+        },
+        "3": {
+          "name": "entity.name.tag.admonition.carve"
+        },
+        "4": {
+          "name": "string.quoted.double.admonition.title.carve"
+        },
+        "5": {
+          "name": "constant.other.label.admonition.carve"
+        },
+        "6": {
+          "name": "constant.other.label.admonition.carve"
+        },
+        "7": {
+          "name": "entity.name.tag.admonition.carve"
+        },
+        "8": {
+          "name": "invalid.illegal.container-metadata.carve"
+        }
+      },
+      "end": "^[ \\t]*\\1[ \\t]*$",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.admonition.carve"
+        }
+      },
+      "name": "meta.admonition.carve",
+      "patterns": [
+        {
+          "include": "#fenced_code"
+        },
+        {
+          "include": "#heading_in_container"
+        },
+        {
+          "include": "#hr"
+        },
+        {
+          "include": "#block_comment"
+        },
+        {
+          "include": "#line_comment"
+        },
+        {
+          "include": "#figure_group_in_list"
+        },
+        {
+          "include": "#admonition_in_list"
+        },
+        {
+          "include": "#block_comment_on_quote_marker_line"
+        },
+        {
+          "include": "#blockquote"
+        },
+        {
+          "include": "#link_ref_def_in_container"
+        },
+        {
+          "include": "#caption"
+        },
+        {
+          "include": "#definition_list"
+        },
+        {
+          "include": "#table_row"
+        },
+        {
+          "include": "#list_continuation"
+        },
+        {
+          "include": "#multiline_cell"
+        },
+        {
+          "include": "#callout_annotation"
+        },
+        {
+          "include": "#task_item"
+        },
+        {
+          "include": "#list_item"
+        },
+        {
+          "include": "#numbered_item"
+        },
+        {
+          "include": "#inline"
+        }
+      ]
+    },
+    "admonition_in_group_in_list": {
+      "begin": "^(?:\\A\\x{FEFF})?[ \\t]*(:{3,})(?: +(\\||\\\\|>)| +([a-zA-Z0-9_][\\w-]*)(?: +(\"[^\"\\n]*\"))?(?: +(\\[[^\\]\\n]*\\]))?| *(\\[[^\\]\\n]*\\])| +([a-zA-Z0-9_][\\w-]*)(?=$|[\\s\\x{0085}\\x{FEFF}\"{\\[“”])([^\\r\\n]*))?[ \\t]*$",
+      "beginCaptures": {
+        "1": {
+          "name": "punctuation.definition.admonition.carve"
+        },
+        "2": {
+          "name": "entity.name.tag.admonition.carve"
+        },
+        "3": {
+          "name": "entity.name.tag.admonition.carve"
+        },
+        "4": {
+          "name": "string.quoted.double.admonition.title.carve"
+        },
+        "5": {
+          "name": "constant.other.label.admonition.carve"
+        },
+        "6": {
+          "name": "constant.other.label.admonition.carve"
+        },
+        "7": {
+          "name": "entity.name.tag.admonition.carve"
+        },
+        "8": {
+          "name": "invalid.illegal.container-metadata.carve"
+        }
+      },
+      "end": "^[ \\t]*\\1[ \\t]*$",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.admonition.carve"
+        }
+      },
+      "name": "meta.admonition.carve",
+      "patterns": [
+        {
+          "include": "#fenced_code"
+        },
+        {
+          "include": "#heading_in_container"
+        },
+        {
+          "include": "#hr"
+        },
+        {
+          "include": "#block_comment"
+        },
+        {
+          "include": "#line_comment"
+        },
+        {
+          "include": "#admonition_in_group_in_list"
+        },
+        {
+          "include": "#block_comment_on_quote_marker_line"
+        },
+        {
+          "include": "#blockquote"
+        },
+        {
+          "include": "#link_ref_def_in_container"
+        },
+        {
+          "include": "#caption"
+        },
+        {
+          "include": "#definition_list"
+        },
+        {
+          "include": "#table_row"
+        },
+        {
+          "include": "#list_continuation"
+        },
+        {
+          "include": "#multiline_cell"
+        },
+        {
+          "include": "#callout_annotation"
+        },
+        {
+          "include": "#task_item"
+        },
+        {
+          "include": "#list_item"
+        },
+        {
+          "include": "#numbered_item"
+        },
+        {
+          "include": "#inline"
+        }
+      ]
+    },
+    "figure_group_in_list": {
+      "begin": "^(?:\\A\\x{FEFF})?[ \\t]*(:{3,}) +(figure)[ \\t]*$",
+      "beginCaptures": {
+        "1": {
+          "name": "punctuation.definition.figure-group.carve"
+        },
+        "2": {
+          "name": "entity.name.tag.figure-group.carve"
+        }
+      },
+      "end": "^[ \\t]*\\1[ \\t]*$",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.figure-group.carve"
+        }
+      },
+      "name": "meta.figure-group.carve",
+      "patterns": [
+        {
+          "include": "#fenced_code"
+        },
+        {
+          "include": "#heading_in_container"
+        },
+        {
+          "include": "#hr"
+        },
+        {
+          "include": "#block_comment"
+        },
+        {
+          "include": "#line_comment"
+        },
+        {
+          "include": "#admonition_in_group_in_list"
+        },
+        {
+          "include": "#block_comment_on_quote_marker_line"
+        },
+        {
+          "include": "#blockquote"
+        },
+        {
+          "include": "#link_ref_def_in_container"
+        },
+        {
+          "include": "#caption"
+        },
+        {
+          "include": "#definition_list"
+        },
+        {
+          "include": "#table_row"
+        },
+        {
+          "include": "#list_continuation"
+        },
+        {
+          "include": "#multiline_cell"
+        },
+        {
+          "include": "#callout_annotation"
+        },
+        {
+          "include": "#task_item"
+        },
+        {
+          "include": "#list_item"
+        },
+        {
+          "include": "#numbered_item"
+        },
+        {
+          "include": "#inline"
+        }
+      ]
+    },
     "container_blocks": {
-      "comment": "The block pattern set a container's body reaches, shared by every list-item rule so the three of them cannot drift apart. It is the top-level list minus `#frontmatter`, which is document-start only. `#link_ref_def_in_container` stands in for `#link_ref_def`: a definition is flush-left at document level and indented here, and the container's `end` has already established that an indented line inside it sits at or beyond the item's content column. `#block_comment_on_marker_line` leads, and is reachable ONLY from here: it is the one rule that has to fire mid-line, on the container's own opening line.",
+      "comment": "Block patterns shared by list-item bodies. Frontmatter remains document-start only. The list item's zero-width while condition checks its content column before child rules run. Marker-line variants recognize comment fences, quotes, generic containers, and composite figures at the scan position after a list marker. Indented link-reference definitions use the container variant.",
       "patterns": [
         {
           "include": "#block_comment_on_marker_line"
@@ -2764,6 +3298,12 @@
         },
         {
           "include": "#blockquote_on_marker_line"
+        },
+        {
+          "include": "#figure_group_on_marker_line"
+        },
+        {
+          "include": "#admonition_on_marker_line"
         },
         {
           "include": "#fenced_code_in_container"
@@ -2781,10 +3321,16 @@
           "include": "#line_comment"
         },
         {
-          "include": "#figure_group"
+          "include": "#figure_group_on_marker_line"
         },
         {
-          "include": "#admonition"
+          "include": "#admonition_on_marker_line"
+        },
+        {
+          "include": "#figure_group_in_list"
+        },
+        {
+          "include": "#admonition_in_list"
         },
         {
           "include": "#block_comment_on_quote_marker_line_in_container"
@@ -2869,10 +3415,50 @@
       "contentName": "entity.name.section.carve",
       "patterns": [
         {
+          "comment": "A HEADING'S TITLE IS AN INLINE RUN, so a `%%` between backticks is code content and a trailing `%%` is a comment - `# a `x %% b` c` renders `<h1>a <code>x %% b</code> c</h1>` and `# a %% hidden` renders `<h1>a</h1>` (carve-grammars#601, markup-carve/carve#2682). The title carried one flat `entity.name.section` capture, so no inline rule ran inside it and the stripped bytes were painted as title. `#escape` leads: a backslashed backtick is a literal and opens no span, so a rule that read it as one turned `a \\`x\\` z` into a code span. The sigil forms come next, as they do in `#inline`: a `$` or `!` prefix owns the backtick run after it, so `#code_inline` alone would take the run and leave the sigil painted as title text. The verbatim rules sit BEFORE `#trailing_comment`: the earliest match wins, so a backtick run opening first claims the `%%` inside it, and a `%%` that opens first claims the backticks after it - the reading the engines give both ways.",
+          "include": "#escape"
+        },
+        {
+          "include": "#math_inline"
+        },
+        {
+          "include": "#literal_inline_multi"
+        },
+        {
+          "include": "#literal_inline"
+        },
+        {
+          "include": "#code_inline_multi"
+        },
+        {
+          "include": "#code_inline"
+        },
+        {
+          "include": "#code_inline_unpartnered_line"
+        },
+        {
+          "include": "#trailing_comment"
+        },
+        {
           "include": "#heading_tag"
         }
       ],
       "comment": "The in-container heading: leading whitespace is the container's own indent, so it is allowed here and only here. `#container_blocks` reaches this; the document-level `#heading` stays anchored at column 0 (carve-grammars#138)."
+    },
+    "quoted_line_inline": {
+      "patterns": [
+        {
+          "include": "#escape"
+        },
+        {
+          "begin": "(?:\\$\\$?|!)?(`+)(?!`)",
+          "end": "(?<!`)\\1(?!`)|(?=$)",
+          "name": "markup.raw.inline.carve"
+        },
+        {
+          "include": "#trailing_comment"
+        }
+      ]
     }
   }
 }
