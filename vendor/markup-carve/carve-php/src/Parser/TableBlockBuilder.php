@@ -9,10 +9,12 @@ use MarkupCarve\Carve\Ast\SourceSpan;
 use MarkupCarve\Carve\Node\Block\Table;
 use MarkupCarve\Carve\Node\Block\TableCell;
 use MarkupCarve\Carve\Node\Block\TableRow;
+use MarkupCarve\Carve\Node\Inline\CellWrap;
 use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\Block\TableCellAccumulator;
 use MarkupCarve\Carve\Parser\Utility\AttributeParser;
+use MarkupCarve\Carve\Renderer\TableSpanGrid;
 use MarkupCarve\Carve\Util\CycleCollection;
 
 /**
@@ -144,13 +146,10 @@ final class TableBlockBuilder
         // Per-column "open" origin cell, carried down across rows so a `^`
         // marker extends it in O(1) instead of rescanning all prior rows.
         $columnOrigin = [];
-        // Columns the most recently parsed row consumed via a `<` (keyed by
-        // column, present = consumed). Only ever needed for the ONE row that
-        // might get promoted to a header on the very next line - referenced
-        // there to avoid seeding a column origin for a placeholder that
-        // covers no real cell of its own (a `^` under it must still degrade
-        // to an empty cell, matching the ordinary body-row walk below).
-        $lastRowConsumedColspanColumnSet = [];
+        /** @var array<int, array{cell: \MarkupCarve\Carve\Node\Block\TableCell, cellData: array{content: string, attributes: string, marker: string, colspan: int<1, max>, gridColumn: int, isEmpty: bool, spanMarker: string|null, offset: int|null, cellOffset?: int|null, rawLength: int|null, raw: string|null, verbatim: bool, sourceChunks: list<array{int, int, string}>}, line: int, content: string, wraps: array<int, array{int, int, int}>, rowIndex: int, leadLine?: int}> $cellBuilds */
+        $cellBuilds = [];
+        /** @var array<int, true> $rejoined */
+        $rejoined = [];
 
         while ($i < $count) {
             $currentLine = $lines[$i];
@@ -160,7 +159,7 @@ final class TableBlockBuilder
 
             // Trailing whitespace after the closing pipe is insignificant
             // (parity with carve-js / carve-rs).
-            if ($lineWithoutRowAttrs === '||' || !preg_match('/^\|.*\|[ \t]*$/', $lineWithoutRowAttrs)) {
+            if (!preg_match('/^\|.*\|[ \t]*$/', $lineWithoutRowAttrs)) {
                 break;
             }
 
@@ -198,6 +197,7 @@ final class TableBlockBuilder
                     if ($lastRow instanceof TableRow) {
                         // Recreate as header row with alignments
                         $headerRow = new TableRow(true);
+                        $headerRow->setContinuationLines($lastRow->getContinuationLines());
                         // Preserve row attributes from original row
                         $headerRow->setAttributes($lastRow->getAttributeEntries());
                         // Same source, so the same span; it is a re-typing of
@@ -210,7 +210,12 @@ final class TableBlockBuilder
                         $cellIndex = 0;
                         foreach ($lastRow->getChildren() as $cell) {
                             if ($cell instanceof TableCell) {
-                                $alignment = $alignments[$cellIndex] ?? TableCell::ALIGN_DEFAULT;
+                                if ($cell->hasExplicitAlignment()) {
+                                    $columnAligns[$cellIndex] = $cell->getAlignment();
+                                }
+                                $alignment = $columnAligns[$cellIndex]
+                                    ?? $alignments[$cellIndex]
+                                    ?? $cell->getAlignment();
                                 // The delimiter row is where a GFM table
                                 // DECLARES its column alignment, so a header
                                 // cell promoted here carries alignment of its
@@ -223,7 +228,7 @@ final class TableBlockBuilder
                                     $cell->getRowspan(),
                                     $cell->getColspan(),
                                     $cell->getSpanMarker(),
-                                    isset($alignments[$cellIndex]),
+                                    isset($alignments[$cellIndex]) || $cell->hasExplicitAlignment(),
                                 );
                                 // Preserve cell attributes from original cell
                                 $headerCell->setAttributes($cell->getAttributeEntries());
@@ -238,14 +243,13 @@ final class TableBlockBuilder
                                 // The promoted header cell replaces the original, so
                                 // repoint the rowspan origin to the NEW cell (else a
                                 // later `^` extends the detached old cell and the
-                                // header rowspan is lost). A placeholder this row's
-                                // own `<` consumed is not seeded -- a colspan does
-                                // not claim the columns it merely covers, so a `^`
-                                // under a covered column has no origin and degrades
-                                // to an empty cell (matching the body-row grid walk
-                                // and carve-js / carve-rs).
-                                if (!isset($lastRowConsumedColspanColumnSet[$cellIndex])) {
+                                // header rowspan is lost).
+                                if (($columnOrigin[$cellIndex] ?? null) === $cell) {
                                     $columnOrigin[$cellIndex] = $headerCell;
+                                }
+                                if (isset($cellBuilds[spl_object_id($cell)])) {
+                                    $cellBuilds[spl_object_id($headerCell)] = ['cell' => $headerCell] + $cellBuilds[spl_object_id($cell)];
+                                    unset($cellBuilds[spl_object_id($cell)]);
                                 }
                                 $cellIndex++;
                             }
@@ -279,11 +283,17 @@ final class TableBlockBuilder
             $i++;
 
             $cellAccumulator = null;
+            $continuationLines = 0;
+            $baseChunkCounts = array_map(\Closure::fromCallable('count'), $cellSourceChunks);
+            $baseCells = $mergedCells;
             // Check for continuation rows (lines starting with +)
-            while ($i < $count && ($this->getTableParser)()->isContinuationRow($lines[$i])) {
+            while ($i < $count && str_starts_with($lines[$i], '+') && ($this->getTableParser)()->isContinuationRow($lines[$i])) {
                 $cellAccumulator ??= new TableCellAccumulator(($this->getTableParser)(), $mergedCells);
                 $openRuns = $cellAccumulator->openDelimiters();
                 $continuationCells = ($this->getTableParser)()->parseContinuationCells($lines[$i], $openRuns);
+                // A continuation joins the row above by column. A cell past
+                // that row's width has no column to join and cannot add one.
+                $continuationCells = array_slice($continuationCells, 0, count($baseCells));
                 foreach ($this->continuationCellSourceChunks($i, $lines[$i], $openRuns) as $idx => $chunks) {
                     if ($chunks === []) {
                         continue;
@@ -293,11 +303,41 @@ final class TableBlockBuilder
                     }
                 }
                 $cellAccumulator->append($continuationCells);
+                $continuationLines++;
                 $i++;
             }
 
+            /** @var array<int, array{text: string, chunks: list<array{int, int, string}>, wraps: array<int, int>}> $markerJoins */
+            $markerJoins = [];
+            $cellWraps = $cellAccumulator?->wraps() ?? [];
             if ($cellAccumulator !== null) {
                 $mergedCells = $cellAccumulator->contents();
+                // Continuation text on a span marker belongs to the cell the marker
+                // resolves into, which the span walk names below (T6).
+                foreach ($baseCells as $idx => $rawBase) {
+                    $base = trim($rawBase, ' ');
+                    $merged = $mergedCells[$idx] ?? $base;
+                    if (
+                        $merged === $base
+                        || ($cellAttributes[$idx] ?? '') !== ''
+                        || !(($this->getTableParser)()->isRowspanMarker($base) || ($this->getTableParser)()->isColspanMarker($rawBase))
+                    ) {
+                        continue;
+                    }
+                    // Offsets relative to the joined text; -1 is the join itself.
+                    $joinWraps = [];
+                    foreach ($cellWraps[$idx] ?? [] as $at => $wrapLine) {
+                        $joinWraps[$at - strlen($base) - 1] = $wrapLine;
+                    }
+                    unset($cellWraps[$idx]);
+                    $markerJoins[$idx] = [
+                        'text' => trim(substr($merged, strlen($base)), ' '),
+                        'chunks' => array_slice($cellSourceChunks[$idx] ?? [], $baseChunkCounts[$idx] ?? 0),
+                        'wraps' => $joinWraps,
+                    ];
+                    $mergedCells[$idx] = $base;
+                    $cellSourceChunks[$idx] = array_slice($cellSourceChunks[$idx] ?? [], 0, $baseChunkCounts[$idx] ?? 0);
+                }
             }
 
             // Rebuild cellsWithAttrs with merged content
@@ -337,7 +377,6 @@ final class TableBlockBuilder
             $consumedRowspanColumns = $resolved['consumedRowspanColumns'];
             $consumedColspanColumns = $resolved['consumedColspanColumns'];
             $consumedColumnSet = array_flip(array_merge($consumedRowspanColumns, $consumedColspanColumns));
-            $lastRowConsumedColspanColumnSet = array_flip($consumedColspanColumns);
 
             // Carve header row: every cell is "=" prefixed (|= Header |).
             // No separator row is used. Whether a cell opens with a header
@@ -386,6 +425,8 @@ final class TableBlockBuilder
 
             // Parse regular row
             $row = new TableRow($isHeaderRow);
+            $row->setContinuationLines($continuationLines);
+            $rowIndex = count($table->getChildren());
             $rowStartSpan = $this->tableLineSpan($baseLineForRow);
             $rowEndSpan = $this->wholeLineSpan($i - 1);
             if ($rowStartSpan !== null && $rowEndSpan !== null) {
@@ -424,7 +465,7 @@ final class TableBlockBuilder
                     // The alignment here is the COLUMN's, taken so the empty
                     // cell lines up; the cell carries no marker of its own, so
                     // it is not explicit.
-                    $cell = new TableCell($isHeaderRow, $alignment, 1, $colspan, null, false);
+                    $cell = new TableCell(false, $alignment, 1, $colspan, null, false);
                     $cell->setSpanMarker($cellData['spanMarker']);
                     // The marker character occupies a real slice of this line,
                     // so the cell gets a position the same way an ordinary cell
@@ -440,6 +481,10 @@ final class TableBlockBuilder
                     // its own row slot.
                     if (!isset($consumedColumnSet[$col])) {
                         $rowCellData[] = ['cell' => $cell, 'colPosition' => $col];
+                        // A blocked marker can still take continuation text.
+                        $blockedData = $cellData;
+                        $blockedData['sourceChunks'] = [];
+                        $cellBuilds[spl_object_id($cell)] = ['cell' => $cell, 'cellData' => $blockedData, 'line' => $baseLineForRow, 'content' => '', 'wraps' => [], 'rowIndex' => $rowIndex];
                     }
 
                     continue;
@@ -499,65 +544,113 @@ final class TableBlockBuilder
                     AttributeParser::applyToNode($cell, $cellData['attributes']);
                 }
                 $trimmedContent = trim($marker['content'], ' ');
-                $cellMap = $this->cellSourceMap($baseLineForRow, $cellData, $trimmedContent)
-                    ?? $this->rebuiltCellSourceMap($cellData, $trimmedContent);
-                $cellSpan = $this->cellExtentSpan($baseLineForRow, $cellData);
-                if (count($cellData['sourceChunks']) > 1) {
-                    $cellSpan = null;
-                    $this->state->session->unplaceableNodeIds[spl_object_id($cell)] = true;
-                }
-                // The text's OWN extent inside the cell: the cell span covers
-                // the padding too, so the text is located within the raw slice
-                // the split kept for exactly this.
-                $cellTextSpan = $this->cellContentSpan($baseLineForRow, $cellData, $trimmedContent);
-                if ($trimmedContent !== '' && $this->isPlainTableText($trimmedContent) && $this->appendPlainRebuiltCellText($cell, $cellData, $trimmedContent)) {
-                    $cell->setPos($cellSpan ?? ($cellMap?->spanFor(0, $trimmedContent)));
-                    $row->appendChild($cell);
-                    $rowCellData[] = ['cell' => $cell, 'colPosition' => $col];
-
-                    continue;
-                }
-                if ($trimmedContent !== '' && $this->isPlainText($trimmedContent)) {
-                    $text = new Text($trimmedContent);
-                    $text->setPos($cellMap?->spanFor(0, $trimmedContent) ?? $cellTextSpan);
-                    $cell->appendChild($text);
-                } else {
-                    ($this->getInlineParser)()->parse($cell, $trimmedContent, $baseLineForRow, sourceMap: $cellMap);
-                }
-                // Prefer the measured extent: it covers the cell even when its
-                // text was rewritten (an escaped pipe), where a text lookup
-                // cannot match and rightly declines.
-                $cell->setPos($cellSpan ?? ($cellMap?->spanFor(0, $trimmedContent)));
+                $wraps = $this->contentWraps($cellData['content'], $trimmedContent, $cellWraps[$col] ?? []);
+                $this->fillCellContent($cell, $cellData, $baseLineForRow, $trimmedContent, $wraps);
                 $row->appendChild($cell);
                 $rowCellData[] = ['cell' => $cell, 'colPosition' => $col];
+                $cellBuilds[spl_object_id($cell)] = ['cell' => $cell, 'cellData' => $cellData, 'line' => $baseLineForRow, 'content' => $trimmedContent, 'wraps' => $wraps, 'rowIndex' => $rowIndex];
             }
 
-            // Resolve rowspan markers: each consumed `^` extends the cell open in
-            // its column from a row above. Multiple `^` against one origin extend
-            // it only once per row. The grid pass already flagged which columns
-            // hold a consumed `^` ($consumedRowspanColumns).
-            $extendedCells = [];
+            // A marker's continuation text joins the cell it resolved into, in
+            // row-major order; a blocked marker renders empty and keeps none.
+            if ($markerJoins !== []) {
+                $rowspanSet = array_flip($consumedRowspanColumns);
+                ksort($markerJoins);
+                foreach ($markerJoins as $col => $join) {
+                    $origin = null;
+                    if (isset($consumedColumnSet[$col]) && !isset($rowspanSet[$col])) {
+                        foreach ($rowCellData as $cellInfo) {
+                            if ($cellInfo['colPosition'] <= $col) {
+                                $origin = $cellInfo['cell'];
+                            }
+                        }
+                    } elseif (isset($rowspanSet[$col])) {
+                        for ($k = $col; $k >= 0 && $origin === null && isset($rowspanSet[$k]); $k--) {
+                            $origin = $columnOrigin[$k] ?? null;
+                        }
+                    }
+                    // A blocked marker is a cell of its own, and its continuation
+                    // text is that cell's content (T5, carve#3151).
+                    if ($origin === null && !isset($consumedColumnSet[$col]) && !isset($rowspanSet[$col])) {
+                        foreach ($rowCellData as $cellInfo) {
+                            if ($cellInfo['colPosition'] === $col) {
+                                $origin = $cellInfo['cell'];
+                            }
+                        }
+                    }
+                    if (!$origin instanceof TableCell || $join['text'] === '' || !isset($cellBuilds[spl_object_id($origin)])) {
+                        continue;
+                    }
+                    $build = &$cellBuilds[spl_object_id($origin)];
+                    $joinAt = $build['content'] === '' ? 0 : strlen($build['content']) + 1;
+                    $rowsBelow = $rowIndex - $build['rowIndex'];
+                    // Text a blocked marker keeps from a later `+` line names that line.
+                    if ($joinAt === 0 && $origin->getSpanMarker() !== null && ($join['wraps'][-1] ?? 1) > 1) {
+                        $build['leadLine'] = $join['wraps'][-1];
+                    }
+                    foreach ($join['wraps'] as $at => $wrapLine) {
+                        if ($at >= 0 || $joinAt > 0) {
+                            $build['wraps'][$joinAt + $at] = [$wrapLine, $rowsBelow, $col - $build['cellData']['gridColumn']];
+                        }
+                    }
+                    $build['content'] = $build['content'] === '' ? $join['text'] : $build['content'] . ' ' . $join['text'];
+                    $build['cellData']['sourceChunks'] = array_merge($build['cellData']['sourceChunks'], $join['chunks']);
+                    $build['cellData']['verbatim'] = false;
+                    unset($build);
+                    $rejoined[spl_object_id($origin)] = true;
+                }
+            }
+
+            // Each `^` the walk resolved grows the cell above it by one row; the
+            // rest of its row strip resolved into the same cell.
+            $nextOrigin = [];
             foreach ($consumedRowspanColumns as $col) {
                 $origin = $columnOrigin[$col] ?? null;
                 if ($origin instanceof TableCell) {
-                    $originId = spl_object_id($origin);
-                    if (!isset($extendedCells[$originId])) {
-                        $origin->setRowspan($origin->getRowspan() + 1);
-                        $extendedCells[$originId] = true;
-                    }
+                    $origin->setRowspan($origin->getRowspan() + 1);
+                    $nextOrigin[$col] = $origin;
                 }
             }
 
-            // Carry each emitted cell down as the open origin for its grid column.
-            // Only the cell's own start column is seeded (matching the carve-js
-            // renderer, where a colspan does not claim the columns it merely
-            // covers); a column consumed by a `^` keeps the origin above it.
+            // The next row's `^` resolves against the cell covering its column
+            // whose left edge is that column: a cell this row starts, or one a
+            // `^` just carried down. A column a colspan merely covers has none.
             foreach ($rowCellData as $cellInfo) {
-                $columnOrigin[$cellInfo['colPosition']] = $cellInfo['cell'];
+                $nextOrigin[$cellInfo['colPosition']] = $cellInfo['cell'];
             }
+            $columnOrigin = $nextOrigin;
+            // Only a column origin can still absorb a later row's marker.
+            $live = $rejoined;
+            foreach ($columnOrigin as $origin) {
+                $live[spl_object_id($origin)] = true;
+            }
+            $cellBuilds = array_intersect_key($cellBuilds, $live);
 
             $table->appendChild($row);
             CycleCollection::checkpoint();
+        }
+
+        foreach (array_keys($rejoined) as $id) {
+            $build = $cellBuilds[$id];
+            foreach ($build['cell']->getChildren() as $child) {
+                $build['cell']->removeChild($child);
+            }
+            $this->fillCellContent($build['cell'], $build['cellData'], $build['line'], $build['content'], $build['wraps']);
+            if (isset($build['leadLine']) && $build['cell']->getChildren() !== []) {
+                $build['cell']->prependChild(new CellWrap($build['leadLine']));
+            }
+            $rowEnd = $build['cell']->getParent()?->getPos()?->endOffset;
+            if ($rowEnd !== null) {
+                // Text joined from a later row is reassembled and has no position in this row.
+                $pending = $build['cell']->getChildren();
+                while ($pending !== []) {
+                    $part = array_pop($pending);
+                    if ($part->getPos()?->startOffset >= $rowEnd) {
+                        $part->setPos(null);
+                    }
+                    array_push($pending, ...$part->getChildren());
+                }
+            }
         }
 
         // A separator-only table is valid (creates empty table)
@@ -598,6 +691,118 @@ final class TableBlockBuilder
     }
 
     /**
+     * Move a cell's join offsets from its merged content onto the trimmed
+     * content the inline parser reads.
+     *
+     * @param string $content
+     * @param string $trimmed
+     * @param array<int, int> $wraps
+     *
+     * @return array<int, array{int, int, int}>
+     */
+    private function contentWraps(string $content, string $trimmed, array $wraps): array
+    {
+        if ($wraps === []) {
+            return [];
+        }
+        $delta = strlen(rtrim($content, ' ')) - strlen($trimmed);
+        if ($delta < 0 || substr($content, $delta, strlen($trimmed)) !== $trimmed) {
+            return [];
+        }
+        $mapped = [];
+        foreach ($wraps as $at => $line) {
+            $at -= $delta;
+            if ($at > 0 && ($trimmed[$at] ?? '') === ' ') {
+                $mapped[$at] = [$line, 0, 0];
+            }
+        }
+
+        return $mapped;
+    }
+
+    /**
+     * Fill a cell's inline content and position from its collected source.
+     *
+     * @param \MarkupCarve\Carve\Node\Block\TableCell $cell
+     * @param array{content: string, attributes: string, marker: string, colspan: int<1, max>, gridColumn: int, isEmpty: bool, spanMarker: string|null, offset: int|null, cellOffset?: int|null, rawLength: int|null, raw: string|null, verbatim: bool, sourceChunks: list<array{int, int, string}>} $cellData
+     * @param int $baseLineForRow
+     * @param string $trimmedContent
+     * @param array<int, array{int, int, int}> $wraps
+     */
+    private function fillCellContent(TableCell $cell, array $cellData, int $baseLineForRow, string $trimmedContent, array $wraps = []): void
+    {
+        $cellMap = $this->cellSourceMap($baseLineForRow, $cellData, $trimmedContent)
+            ?? $this->rebuiltCellSourceMap($cellData, $trimmedContent);
+        $cellSpan = $this->cellExtentSpan($baseLineForRow, $cellData);
+        // A cell that took text from a continuation line spans lines its
+        // siblings also cross, so it declines a position, as in carve-js.
+        $baseSourceLine = $this->source->sourceLineFor($baseLineForRow);
+        $joined = false;
+        foreach ($cellData['sourceChunks'] as $chunk) {
+            $joined = $joined || $chunk[0] !== $baseSourceLine;
+        }
+        if ($joined || count($cellData['sourceChunks']) > 1) {
+            $cellSpan = null;
+            $this->state->session->unplaceableNodeIds[spl_object_id($cell)] = true;
+        }
+        // The text's OWN extent inside the cell: the cell span covers
+        // the padding too, so the text is located within the raw slice
+        // the split kept for exactly this.
+        $cellTextSpan = $this->cellContentSpan($baseLineForRow, $cellData, $trimmedContent);
+        if ($wraps !== []) {
+            ($this->getInlineParser)()->parseTableCell($cell, $trimmedContent, $baseLineForRow, $cellMap, $wraps);
+            $this->placeCellWraps($cell, $cellData['sourceChunks']);
+            $cell->setPos($joined ? null : ($cellSpan ?? ($cellMap?->spanFor(0, $trimmedContent))));
+
+            return;
+        }
+        if ($trimmedContent !== '' && $this->isPlainTableText($trimmedContent) && $this->appendPlainRebuiltCellText($cell, $cellData, $trimmedContent)) {
+            $cell->setPos($joined ? null : ($cellSpan ?? ($cellMap?->spanFor(0, $trimmedContent))));
+
+            return;
+        }
+        if ($trimmedContent !== '' && $this->isPlainText($trimmedContent)) {
+            $text = new Text($trimmedContent);
+            $text->setPos($cellMap?->spanFor(0, $trimmedContent) ?? $cellTextSpan);
+            $cell->appendChild($text);
+        } else {
+            ($this->getInlineParser)()->parse($cell, $trimmedContent, $baseLineForRow, sourceMap: $cellMap);
+        }
+        // Prefer the measured extent: it covers the cell even when its
+        // text was rewritten (an escaped pipe), where a text lookup
+        // cannot match and rightly declines.
+        $cell->setPos($joined ? null : ($cellSpan ?? ($cellMap?->spanFor(0, $trimmedContent))));
+    }
+
+    /**
+     * Give each `cell_wrap` the source byte it stands on. The k-th wrap joins
+     * the fragment of the (k+1)-th source chunk; a mismatch leaves them unplaced.
+     *
+     * @param \MarkupCarve\Carve\Node\Block\TableCell $cell
+     * @param list<array{int, int, string}> $chunks
+     */
+    private function placeCellWraps(TableCell $cell, array $chunks): void
+    {
+        $wraps = [];
+        $walk = static function (Node $node) use (&$walk, &$wraps): void {
+            foreach ($node->getChildren() as $child) {
+                if ($child instanceof CellWrap) {
+                    $wraps[] = $child;
+                }
+                $walk($child);
+            }
+        };
+        $walk($cell);
+        if ($wraps === [] || count($wraps) !== count($chunks) - 1) {
+            return;
+        }
+        foreach ($wraps as $k => $wrap) {
+            [$line, $column] = $chunks[$k + 1];
+            $wrap->setPos($this->source->cellWrapSpan($line, $column, $chunks[$k][0] === $line));
+        }
+    }
+
+    /**
      * Resolve a table row's `<`/`^` span markers into output cells using the
      * same single LEFT-TO-RIGHT grid walk the carve-js renderer uses (carve spec
      * section 96).
@@ -610,73 +815,34 @@ final class TableBlockBuilder
      */
     public function resolveRowSpans(array $mergedCellsWithAttrs, array $columnOrigin): array
     {
-        // Parallel per-column state (keyed by grid column = source index). Plain
-        // scalar maps so the colspan++ / skip mutations stay simple for the
-        // static analyzer.
-        $count = count($mergedCellsWithAttrs);
-        /** @var array<int, bool> $skip */
-        $skip = array_fill(0, $count, false);
-        /** @var array<int, bool> $empty */
-        $empty = array_fill(0, $count, false);
-        /** @var array<int, int> $colspan */
-        $colspan = array_fill(0, $count, 1);
-        /** @var array<int, string|null> $spanMarkers */
-        $spanMarkers = array_fill(0, $count, null);
-        $consumedRowspanColumns = [];
-        $consumedColspanColumns = [];
-        $lastAvailable = null;
-
+        // The T5 walk is shared with the renderer and the list-table extension
+        // (TableSpanGrid::walkRow). $columnOrigin names, per column, the cell
+        // covering that column in the previous row whose left edge is it.
+        $markers = [];
         foreach ($mergedCellsWithAttrs as $col => $cellData) {
-            $isColspanMarker = $cellData['attributes'] === ''
-                && ($this->getTableParser)()->isColspanMarker($cellData['content']);
-            $isRowspanMarker = $cellData['attributes'] === ''
-                && ($this->getTableParser)()->isRowspanMarker($cellData['content']);
-
             // A cell carrying attributes is never a bare span marker, so its
             // `<`/`^` content is literal (carve-js / carve-rs parity).
-            if ($isColspanMarker) {
-                // Always its own placeholder cell (carve-js parity, uniform
-                // row width); consumed on top of that when a target exists.
-                $empty[$col] = true;
-                $spanMarkers[$col] = '<';
-
-                if ($col > 0) {
-                    $left = $lastAvailable;
-                    if ($left !== null) {
-                        // Merge into the available cell to the left: its
-                        // reported width grows by one column, and this column
-                        // is consumed (its own reported width stays 1).
-                        $colspan[$left] = ($colspan[$left] ?? 1) + 1;
-                        $skip[$col] = true;
-                        $consumedColspanColumns[] = $col;
-                    }
-                    // Ran off the left edge: stays an unconsumed empty cell (a
-                    // later `<` can still grow it).
-                }
-
-                if (!($skip[$col] ?? false)) {
-                    $lastAvailable = $col;
-                }
-
-                continue;
-            }
-
-            if ($isRowspanMarker) {
-                // Always its own placeholder cell; consumed only when an
-                // origin is actually open above it (resolved in the rowspan
-                // pass). With no cell above it is a degenerate marker.
-                $empty[$col] = true;
-                $spanMarkers[$col] = '^';
-
-                if (isset($columnOrigin[$col])) {
-                    $skip[$col] = true;
-                    $consumedRowspanColumns[] = $col;
+            $marker = null;
+            if ($cellData['attributes'] === '') {
+                if (($this->getTableParser)()->isColspanMarker($cellData['content'])) {
+                    $marker = '<';
+                } elseif (($this->getTableParser)()->isRowspanMarker($cellData['content'])) {
+                    $marker = '^';
                 }
             }
-            if (!($skip[$col] ?? false)) {
-                $lastAvailable = $col;
-            }
+            $markers[$col] = $marker;
         }
+        $above = [];
+        foreach ($columnOrigin as $col => $origin) {
+            $above[$col] = $origin->getColspan();
+        }
+        $walk = TableSpanGrid::walkRow($markers, $above);
+        $skip = $walk['skip'];
+        $colspan = $walk['colspan'];
+        $spanMarkers = $markers;
+        $empty = array_map(static fn (?string $marker): bool => $marker !== null, $markers);
+        $consumedRowspanColumns = $walk['rowspanSkips'];
+        $consumedColspanColumns = $walk['colspanSkips'];
 
         // Every column emits a cell now - a consumed column's own width is 1;
         // the width it contributed lives on the cell it merged into.

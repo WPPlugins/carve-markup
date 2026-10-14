@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Renderer;
 
 use Closure;
+use MarkupCarve\Carve\Converter\HtmlCarrierNames;
 use MarkupCarve\Carve\Event\RenderEvent;
 use MarkupCarve\Carve\Exception\RenderDepthExceededException;
 use MarkupCarve\Carve\Extension\StaticRenderExtensionInterface;
@@ -34,6 +35,7 @@ use MarkupCarve\Carve\Node\Block\ThematicBreak;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Node\Inline\Abbreviation;
 use MarkupCarve\Carve\Node\Inline\CaptionNumber;
+use MarkupCarve\Carve\Node\Inline\CellWrap;
 use MarkupCarve\Carve\Node\Inline\CitationGroup;
 use MarkupCarve\Carve\Node\Inline\Code;
 use MarkupCarve\Carve\Node\Inline\CriticComment;
@@ -76,11 +78,13 @@ use MarkupCarve\Carve\Parser\Utility\ContainerLabelParser;
 use MarkupCarve\Carve\Renderer\Utility\AbbreviationBudgetTrait;
 use MarkupCarve\Carve\Renderer\Utility\DocumentSentinels;
 use MarkupCarve\Carve\Renderer\Utility\EventDispatcherTrait;
+use MarkupCarve\Carve\Renderer\Utility\HeadingRawCodeTracker;
 use MarkupCarve\Carve\Renderer\Utility\QuotedSlotEscaper;
 use MarkupCarve\Carve\SafeMode;
 use MarkupCarve\Carve\Transform\BlockImagePromotion;
 use MarkupCarve\Carve\Util\StringUtil;
 use MarkupCarve\Carve\Util\TableWidth;
+use ReflectionMethod;
 
 /**
  * Renders AST to HTML
@@ -182,6 +186,21 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      * @var array<string, string>
      */
     protected array $labels = [];
+
+    /**
+     * Reserved by PART 10 section 13a without a row: read on import, never written.
+     *
+     * @var string
+     */
+    public const RETIRED_SOURCE_CARRIER = 'data-carve-src';
+
+    /**
+     * The PART 10 section 13a rows of a heading and its `<section>` wrapper. An
+     * importer consumes each of them on either element, whichever was written.
+     *
+     * @var list<string>
+     */
+    private const HEADING_CARRIERS = ['data-carve-explicit-id', 'data-carve-id-slot', 'data-carve-generated-id'];
 
     /**
      * The English defaults, and the whole key set.
@@ -294,6 +313,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             CaptionNumber::class => 'renderCaptionNumber',
             NonBreakingSpace::class => 'renderNonBreakingSpace',
             SoftBreak::class => 'renderSoftBreak',
+            CellWrap::class => 'renderCellWrap',
             HardBreak::class => 'renderHardBreak',
             Span::class => 'renderSpan',
             Ruby::class => 'renderRuby',
@@ -646,7 +666,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     }
 
     /**
-     * Choose guards this document does not contain.
+     * Choose guards absent from the document and configured replacement text.
      *
      * Called at every TOP-LEVEL render entry and nowhere else: a fragment
      * rendered mid-render must keep the outer render's guards, or the outer
@@ -656,8 +676,8 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      */
     protected function pickBreakGuards(object|array $root): void
     {
-        $this->breakGuards = DocumentSentinels::pick(
-            DocumentSentinels::collectStrings($root),
+        $this->breakGuards = DocumentSentinels::pickRenderMarkers(
+            DocumentSentinels::collectStrings([$root, $this->symbols, $this->labels]),
             4,
             self::BREAK_GUARD_FIRST,
         );
@@ -758,6 +778,16 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // re-decided here against this document's reference table.
         BlockImagePromotion::promoteWhereAbsent($document);
         $this->pickBreakGuards($document);
+        if ($this->roundTripMode) {
+            $pending = [$document];
+            while ($pending !== []) {
+                $current = array_pop($pending);
+                $this->getRenderableAttributes($current);
+                foreach (array_reverse($current->getChildren()) as $child) {
+                    $pending[] = $child;
+                }
+            }
+        }
 
         return $this->restoreSoftBreakGuards($this->withRenderContext(
             $this->sharedRenderContext,
@@ -984,19 +1014,30 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                     $headingHtml = $event->getHtml() ?? '';
                 }
             }
-            $headingHtml ??= $this->renderHeadingContent($node);
+            $context = $this->getRenderContext();
+            $previousHeadingRawCodeTracker = $context->headingRawCodeTracker;
+            $tracker = new HeadingRawCodeTracker();
+            $context->headingRawCodeTracker = $tracker;
+            try {
+                $headingHtml ??= $this->renderHeadingContent($node);
+                $unclosedHeadingCode = $tracker->hasOpenCode();
+            } finally {
+                $context->headingRawCodeTracker = $previousHeadingRawCodeTracker;
+            }
 
             $sectionId = $this->getSectionId($node);
             // In round-trip mode, flag a section whose heading carried an
             // explicit {#id} so HtmlToCarve::processSection can recover
             // the `{#id}` (it only emits one when this marker is present).
-            $explicitIdAttr = '';
-            if ($this->roundTripMode && $node->hasAttribute('id')) {
-                $explicitIdAttr = ' data-djot-explicit-id="1"';
-            }
-            $body = $headingHtml . $this->renderSectionRange($inner, $depth + 1);
-            $html .= '<section id="' . $this->escapeHeadingId($sectionId) . '"' . $explicitIdAttr . '>' . "\n"
-                . $this->indentBlock(rtrim($body, "\n"), 2) . "\n</section>\n";
+            $sectionCarriers = $this->renderAttributeArray($this->sectionCarriers($node));
+            $innerHtml = $this->renderSectionRange($inner, $depth + 1);
+            $body = $headingHtml . $innerHtml;
+            // Without section content, this separator would reconstruct an
+            // extra code element before the wrapper closes. The following
+            // section newline supplies the heading's trailing HTML whitespace.
+            $closingSeparator = $depth === 0 && $innerHtml === '' && $unclosedHeadingCode ? '' : "\n";
+            $html .= '<section id="' . $this->escapeHeadingId($sectionId) . '"' . $sectionCarriers . '>' . "\n"
+                . $this->indentBlock(rtrim($body, "\n"), 2) . $closingSeparator . "</section>\n";
             $i = $j;
         }
 
@@ -1016,7 +1057,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
         $content = implode("\n", $defs);
 
-        return '<template data-djot-abbreviations>' . $this->escape($content) . "</template>\n";
+        return '<template data-carve-abbreviations>' . $this->escape($content) . "</template>\n";
     }
 
     /**
@@ -1034,10 +1075,39 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     {
         $level = $node->getLevel();
 
-        // Don't render id on heading since it's on section
-        $attrs = $this->renderAttributesExcluding($node, ['id'], 'h' . $level);
+        // The id and the carriers ride the <section>, so an authored attribute
+        // of a carrier's name is displaced here although this tag writes none.
+        $attributes = $this->attributesBesideCarriers($node, $this->roundTripMode ? self::HEADING_CARRIERS : [], ['id']);
+        if ($this->roundTripMode && $node->getRenderHint('source-level') !== null) {
+            $attributes['data-carve-source-level'] = $node->getRenderHint('source-level');
+        }
+        $attrs = $this->renderAttributeArray($attributes, 'h' . $level);
 
         return '<h' . $level . $attrs . '>' . $this->renderChildren($node) . '</h' . $level . ">\n";
+    }
+
+    /**
+     * The roundtrip carriers a heading's section wrapper writes (PART 10 section 13a).
+     *
+     * @return array<string, string>
+     */
+    private function sectionCarriers(Heading $node): array
+    {
+        if (!$this->roundTripMode) {
+            return [];
+        }
+        if (!$node->hasAttribute('id')) {
+            return ['data-carve-generated-id' => '1'];
+        }
+        $carriers = ['data-carve-explicit-id' => '1'];
+        $surviving = $this->getRenderableAttributes($node, ['id']);
+        $order = array_values(array_filter($node->getAttributeOrder(), static fn (string $slot): bool => $slot === '#id' || array_key_exists($slot === '.class' ? 'class' : $slot, $surviving)));
+        $idSlot = array_search('#id', $order, true);
+        if ($idSlot !== false && $idSlot > 0) {
+            $carriers['data-carve-id-slot'] = (string)$idSlot;
+        }
+
+        return $carriers;
     }
 
     /**
@@ -1132,6 +1202,8 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
             foreach ($this->staticRenderExtensions as $extension) {
                 if ($extension->renderStaticHtml($event, $this)) {
+                    $this->getRenderContext()->headingRawCodeTracker?->invalidate();
+
                     return $event->getHtml() ?? '';
                 }
             }
@@ -1153,6 +1225,8 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
             // If listener provided custom HTML, use it
             if ($event->isDefaultPrevented()) {
+                $this->getRenderContext()->headingRawCodeTracker?->invalidate();
+
                 return $event->getHtml() ?? '';
             }
         }
@@ -1182,7 +1256,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     {
         return in_array($node::class, [Div::class, Section::class, BlockQuote::class, ListBlock::class, Figure::class, FigureGroup::class], true)
             && !($node instanceof ListBlock && $this->canRenderListChain($node))
-            && !($node instanceof Div && $node->hasClass('footnotes'));
+            && !($node instanceof Div && $node->hasClassEntry('footnotes'));
     }
 
     private function renderContainerLayout(Node $node): string
@@ -1207,7 +1281,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $close = '</figure>';
         } elseif ($node instanceof FigureGroup) {
             $open = '<figure' . $this->renderAttributeArray(
-                self::withLeadingClass($this->getRenderableAttributes($node), 'carve-figure-group', $node->getClassList()),
+                self::withLeadingClass($this->getRenderableAttributes($node), 'carve-figure-group', $node->getClassEntries()),
             ) . '>';
             $prefix = '';
             $close = '</figure>';
@@ -1240,6 +1314,9 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 $rendered = $this->planObservedContainer($child);
             } else {
                 $rendered = $this->renderNode($child);
+            }
+            if ($node instanceof FigureGroup && $rendered === '') {
+                continue;
             }
             if (($node instanceof ListBlock || $node instanceof Figure || $node instanceof FigureGroup) && is_string($rendered)) {
                 $rendered = rtrim($rendered, "\n") . "\n";
@@ -1399,7 +1476,15 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // id="Auto">`. The slot list is what distinguishes them, in this engine
         // and on the wire.
         $authoredId = in_array('#id', $node->getAttributeOrder(), true);
-        $attrs = $this->getRenderableAttributes($node, $authoredId ? [] : ['id']);
+        $carriesExplicitId = $this->roundTripMode;
+        $attrs = $this->attributesBesideCarriers(
+            $node,
+            $carriesExplicitId ? self::HEADING_CARRIERS : [],
+            $authoredId ? [] : ['id'],
+        );
+        if ($this->roundTripMode && $node->getRenderHint('source-level') !== null) {
+            $attrs['data-carve-source-level'] = $node->getRenderHint('source-level');
+        }
         $idAttr = $authoredId
             ? ''
             : ' id="' . $this->escapeHeadingId($this->getSectionId($node)) . '"';
@@ -1424,13 +1509,10 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
         $annotationAttr = $this->renderAttributeArray($annotations);
 
-        $explicitIdAttr = '';
-        if ($this->roundTripMode && $node->hasAttribute('id')) {
-            $explicitIdAttr = ' data-djot-explicit-id="1"';
-        }
+        $explicitIdAttr = $carriesExplicitId ? ($authoredId ? ' data-carve-explicit-id="1"' : ' data-carve-generated-id="1"') : '';
 
-        return '<h' . $level . $this->renderAttributeArray($attrs, 'h' . $level) . $idAttr . $annotationAttr
-            . $explicitIdAttr . '>'
+        return '<h' . $level . $explicitIdAttr . $this->renderAttributeArray($attrs, 'h' . $level)
+            . $idAttr . $annotationAttr . '>'
             . $this->renderChildren($node) . '</h' . $level . ">\n";
     }
 
@@ -1444,30 +1526,36 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderCodeBlock(CodeBlock $node): string
     {
-        $language = $node->getLanguage();
-        $attrs = $this->renderAttributes($node);
+        return $this->renderPreCode($node, $node->getContent(), $node->getLanguage());
+    }
 
-        $code = $this->escape($node->getContent());
+    /**
+     * The `<pre><code>` element shared by code blocks and escaped raw blocks.
+     */
+    protected function renderPreCode(Node $node, string $content, ?string $language): string
+    {
+        $carriers = [];
+        $carrierAttrs = '';
+        if ($this->roundTripMode && $node instanceof CodeBlock && $node->getLabel() !== null) {
+            $carrierAttrs = ' data-carve-label="' . $this->escapeAttribute($node->getLabel()) . '"';
+            $carriers[] = 'data-carve-label';
+        }
+        $attrs = $this->renderAttributesBesideCarriers($node, $carriers);
+
+        $code = $this->escape($content);
 
         // Convert tabs to spaces if configured
         if ($this->codeBlockTabWidth !== null) {
             $code = str_replace("\t", str_repeat(' ', $this->codeBlockTabWidth), $code);
         }
 
-        // Add data-djot-src for round-trip support
-        $djotSrcAttr = '';
-        if ($this->roundTripMode) {
-            $djotSrc = $this->reconstructCodeBlockSource($node);
-            $djotSrcAttr = ' data-djot-src="' . $this->escapeAttribute($djotSrc) . '"';
-        }
-
         if ($language !== null) {
             $langClass = 'class="language-' . $this->escapeAttribute($language) . '"';
 
-            return '<pre' . $attrs . $djotSrcAttr . '><code ' . $langClass . '>' . $code . "</code></pre>\n";
+            return '<pre' . $carrierAttrs . $attrs . '><code ' . $langClass . '>' . $code . "</code></pre>\n";
         }
 
-        return '<pre' . $attrs . $djotSrcAttr . '><code>' . $code . "</code></pre>\n";
+        return '<pre' . $carrierAttrs . $attrs . '><code>' . $code . "</code></pre>\n";
     }
 
     /**
@@ -1518,7 +1606,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
 
         if (!in_array('class', $skipAttrs, true)) {
-            foreach ($node->getClassList() as $class) {
+            foreach ($node->getClassEntries() as $class) {
                 if (!in_array($class, $skipClasses, true)) {
                     $parts[] = preg_match('/^[A-Za-z0-9_][\w-]*$/D', $class) === 1
                         ? '.' . $class
@@ -1946,12 +2034,32 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      */
     private function listLayoutFrame(ListBlock $node): array
     {
-        $attrs = $this->getRenderableAttributes($node);
+        // PART 10 section 13a: an ordered list's marker IS its delimiter, which
+        // section 12's `data-delim` already carries, so `data-marker` rides a
+        // `<ul>` only.
+        $marker = $node->getMarker();
+        $carriesMarker = $this->roundTripMode
+            && $marker !== null
+            && $marker !== '-'
+            && $node->getListType() !== ListBlock::TYPE_ORDERED;
+        $carriesTightness = false;
+        if ($this->roundTripMode && $node->isTight()) {
+            foreach ($node->getChildren() as $item) {
+                foreach ($item->getChildren() as $child) {
+                    if ($child instanceof Paragraph && array_diff_key($this->getRenderableAttributes($child), ['data-source-line' => true]) !== []) {
+                        $carriesTightness = true;
+
+                        break 2;
+                    }
+                }
+            }
+        }
+        $attrs = $this->attributesBesideCarriers($node, array_merge($carriesMarker ? ['data-marker'] : [], $carriesTightness ? ['data-carve-tight'] : []));
+        $tightAttr = $carriesTightness ? ' data-carve-tight="1"' : '';
         if ($node->getListType() === ListBlock::TYPE_ORDERED) {
             $olAttrs = '';
             $start = $node->getStart();
             $style = $node->getStyle();
-            $marker = $node->getMarker();
 
             // Corpus order: type before start (matches carve-js).
             if ($style !== null) {
@@ -1960,26 +2068,85 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             if ($start !== 1) {
                 $olAttrs .= ' start="' . $start . '"';
             }
-            if ($this->roundTripMode && $marker !== null && $marker !== '.') {
-                $olAttrs .= ' data-marker="' . htmlspecialchars($marker, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
+            // PART 10 section 12: the authored delimiter, which HTML has no
+            // attribute of its own for, trailing type and start.
+            if ($marker === ')') {
+                $olAttrs .= ' data-delim="' . htmlspecialchars($marker, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
             }
 
-            return ['<ol' . $olAttrs . $this->renderAttributeArray($attrs) . '>', '', '</ol>'];
+            return ['<ol' . $olAttrs . $tightAttr . $this->renderAttributeArray($attrs) . '>', '', '</ol>'];
         }
 
-        $marker = $node->getMarker();
+        $taskList = $this->isTaskList($node);
+        if ($taskList) {
+            $attrs = self::withTaskListClass($attrs);
+        }
         $markerAttr = '';
-        if ($this->roundTripMode && $marker !== null && $marker !== '-') {
+        if ($carriesMarker) {
             $markerAttr = ' data-marker="' . htmlspecialchars($marker, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
         }
 
-        return ['<ul' . $markerAttr . $this->renderAttributeArray($attrs) . '>', '', '</ul>'];
+        if ($taskList && $markerAttr !== '' && array_key_first($attrs) === 'class') {
+            $classAttr = $this->renderAttributeArray(['class' => $attrs['class']]);
+            unset($attrs['class']);
+
+            return ['<ul' . $classAttr . $markerAttr . $tightAttr . $this->renderAttributeArray($attrs) . '>', '', '</ul>'];
+        }
+
+        return ['<ul' . $markerAttr . $tightAttr . $this->renderAttributeArray($attrs) . '>', '', '</ul>'];
+    }
+
+    private function isTaskList(ListBlock $node): bool
+    {
+        $items = $node->getChildren();
+        if ($items === []) {
+            return false;
+        }
+        foreach ($items as $child) {
+            if (!$child instanceof ListItem || !$child->isTask()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Preserve the authored class slot while prepending the structural class.
+     *
+     * @param array<string, string> $attrs
+     *
+     * @return array<string, string>
+     */
+    private static function withTaskListClass(array $attrs): array
+    {
+        $result = [];
+        $hasClass = false;
+        foreach ($attrs as $name => $value) {
+            if (strtolower($name) === 'class') {
+                $classes = preg_split('/\s+/', trim($value)) ?: [];
+                $result[$name] = implode(' ', array_unique(array_merge(['task-list'], $classes)));
+                $hasClass = true;
+            } else {
+                $result[$name] = $value;
+            }
+        }
+
+        return $hasClass ? $result : ['class' => 'task-list'] + $result;
     }
 
     private function planListItem(ListItem $node, bool $tight, bool $planChildren = true): ContainerLayout
     {
-        $attrs = $this->renderAttributes($node);
-        $state = $node->getAuthoredTaskState();
+        $itemAttrs = $this->getRenderableAttributes($node);
+        $state = $node->getAuthoredTaskState() ?? ($node->isCompleted() ? 'x' : null);
+        if ($state !== null) {
+            foreach (array_keys($itemAttrs) as $name) {
+                if (strtolower($name) === 'data-task-state') {
+                    unset($itemAttrs[$name]);
+                }
+            }
+        }
+        $attrs = $this->renderAttributeArray($itemAttrs);
         if ($state !== null) {
             $attrs = ' data-task-state="' . $this->escapeAttribute($state) . '"' . $attrs;
         }
@@ -2033,7 +2200,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $close = $this->xhtml ? ' />' : '>';
             $first = $node->getChildren()[0] ?? null;
             $taskName = $first instanceof Paragraph
-                ? trim((string)preg_replace('/[ \t\n\r\f\v]+/', ' ', $this->getPlainText($first)))
+                ? trim((string)preg_replace('/[ \t\n\r\f\v]+/', ' ', $this->getRenderContext()->headingIdTracker->getPlainText($first, $this->smartTypography)))
                 : '';
             $name = $taskName === '' ? '' : ' aria-label="' . $this->escapeAttribute($taskName) . '"';
             $lead = '<input type="checkbox"' . $checked . ' disabled' . $name . $close . ' ' . $lead;
@@ -2053,11 +2220,12 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderThematicBreak(ThematicBreak $node): string
     {
-        $attrs = $this->renderAttributes($node);
         // Preserve character for round-trip (only if non-default and round-trip mode enabled)
-        if ($this->roundTripMode && $node->char !== '-') {
-            $attrs .= ' data-char="' . htmlspecialchars($node->char, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
-        }
+        $carries = $this->roundTripMode && $node->char !== '-';
+        $carrier = $carries
+            ? ' data-char="' . htmlspecialchars($node->char, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"'
+            : '';
+        $attrs = $carrier . $this->renderAttributesBesideCarriers($node, $carries ? ['data-char'] : []);
 
         return $this->xhtml ? '<hr' . $attrs . " />\n" : '<hr' . $attrs . ">\n";
     }
@@ -2125,12 +2293,49 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     }
 
     /**
+     * @var bool|null
+     */
+    private ?bool $customNoteScan = null;
+
+    /**
+     * @var int
+     */
+    private const NOTE_SCAN_RECURSION_LIMIT = 32;
+
+    /**
      * Whether the tree holds a note the endnotes section will carry: a resolved
      * `[^label]` reference or an inline `^[...]` note. A definition nobody
      * references renders no section, and neither does an unresolved reference.
+     * Custom overrides retain recursive descendant dispatch for compatibility.
      */
     protected function holdsANote(Node $node): bool
     {
+        $customScan = $this->customNoteScan ??= (new ReflectionMethod($this, __FUNCTION__))
+            ->getDeclaringClass()->getName() !== self::class;
+        if ($customScan) {
+            if ($node instanceof FootnoteRef) {
+                return !$node->isUnresolved();
+            }
+            if ($node instanceof InlineFootnote) {
+                return true;
+            }
+            foreach ($node->getChildren() as $child) {
+                if (!$child instanceof Footnote && $this->holdsANote($child)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return $this->holdsANoteBounded($node, 0);
+    }
+
+    private function holdsANoteBounded(Node $node, int $depth): bool
+    {
+        if ($depth >= self::NOTE_SCAN_RECURSION_LIMIT) {
+            return $this->holdsANoteIteratively($node);
+        }
         if ($node instanceof FootnoteRef) {
             return !$node->isUnresolved();
         }
@@ -2138,18 +2343,44 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             return true;
         }
         foreach ($node->getChildren() as $child) {
-            // A DEFINITION'S OWN BODY DOES NOT COUNT. An unreferenced definition
-            // renders nothing, so a note inside one cannot put a section in the
-            // document; reading it would send the marker down the placement path
-            // for a section that never arrives, and its title and label would go
-            // with the swept sentinel. A note inside a REFERENCED definition is
-            // already covered by the reference that reaches it.
-            if ($child instanceof Footnote) {
-                continue;
-            }
-            if ($this->holdsANote($child)) {
+            if (!$child instanceof Footnote && $this->holdsANoteBounded($child, $depth + 1)) {
                 return true;
             }
+        }
+
+        return false;
+    }
+
+    private function holdsANoteIteratively(Node $node): bool
+    {
+        $stack = [];
+        $current = $node;
+        while ($current !== null) {
+            if ($current instanceof FootnoteRef) {
+                if (!$current->isUnresolved()) {
+                    return true;
+                }
+            } elseif ($current instanceof InlineFootnote) {
+                return true;
+            } else {
+                $children = $current->getChildren();
+                if (count($children) === 1) {
+                    $child = reset($children);
+                    if (!$child instanceof Footnote) {
+                        $current = $child;
+
+                        continue;
+                    }
+                } elseif ($children !== []) {
+                    foreach (array_reverse($children) as $child) {
+                        // A definition only contributes through a reachable reference.
+                        if (!$child instanceof Footnote) {
+                            $stack[] = $child;
+                        }
+                    }
+                }
+            }
+            $current = array_pop($stack);
         }
 
         return false;
@@ -2196,7 +2427,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // end. A document without this block is byte-identical to before. Not
         // emitted while rendering footnote bodies (a nested `::: footnotes`
         // there renders as an ordinary div).
-        if ($node->hasClass('footnotes') && !$this->renderingFootnoteSection) {
+        if ($node->hasClassEntry('footnotes') && !$this->renderingFootnoteSection) {
             $context = $this->getRenderContext();
             // Only a marker in a document that HAS a note, and at the document's
             // own top level (CARVE-P9-073), places the section; any other one
@@ -2228,7 +2459,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     private function divLayoutFrame(Div $node): array
     {
         $classes = array_values(array_filter(
-            $node->getClassList(),
+            $node->getClassEntries(),
             static fn (string $class): bool => self::sanitizeAttributeValue('class', $class) !== '',
         ));
         // The canonical admonition kinds live on Div::ADMONITION_TYPES (grammar
@@ -2323,6 +2554,10 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $attributes['class'] = implode(' ', array_merge([$baseClass], array_unique($classes)));
         }
         $attrs = $this->renderAttributeArray($attributes, 'div');
+        // PART 10 §13a: a `<div>` with no attribute is any foreign div, so a bare one is marked.
+        if ($attrs === '' && $this->roundTripMode) {
+            $attrs = ' data-carve-div';
+        }
 
         return ['<div' . $attrs . '>', $titleLine, '</div>'];
     }
@@ -2338,7 +2573,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected function renderLineBlock(LineBlock $node): string
     {
         $attrs = $this->getRenderableAttributes($node);
-        $entries = isset($attrs['class']) ? $node->getClassList() : [];
+        $entries = isset($attrs['class']) ? $node->getClassEntries() : [];
         $attrs['class'] = $this->sanitizeAttributes(['class' => array_merge($entries, ['line-block'])])['class'];
 
         // Indent only the FIRST line of each child block; lines produced by an
@@ -2354,7 +2589,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
 
         $html = $this->frameBlockContainer(
-            '<div' . $this->renderAttributeArray($attrs, 'div') . '>',
+            '<div' . ($this->roundTripMode ? ' data-carve-line-block' : '') . $this->renderAttributeArray($attrs, 'div') . '>',
             rtrim($inner, "\n"),
             '</div>',
         );
@@ -2382,7 +2617,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     {
         $attrArray = $this->getRenderableAttributes($node);
         if ($leadingClass !== null) {
-            $attrArray = self::withLeadingClass($attrArray, $leadingClass, $node->getClassList());
+            $attrArray = self::withLeadingClass($attrArray, $leadingClass, $node->getClassEntries());
         }
         $attrs = $this->renderAttributeArray($attrArray);
 
@@ -2412,9 +2647,11 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected static function withLeadingClass(array $attrs, string $leadingClass, array $entries): array
     {
         $classes = [$leadingClass];
+        $seen = array_fill_keys($classes, true);
         foreach ($entries as $class) {
-            if (isset($attrs['class']) && self::sanitizeAttributeValue('class', $class) !== '' && !in_array($class, $classes, true)) {
+            if (isset($attrs['class']) && self::sanitizeAttributeValue('class', $class) !== '' && !isset($seen[$class])) {
                 $classes[] = $class;
+                $seen[$class] = true;
             }
         }
         unset($attrs['class']);
@@ -2436,7 +2673,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected function renderFigureGroup(FigureGroup $node): string
     {
         $attrs = $this->renderAttributeArray(
-            self::withLeadingClass($this->getRenderableAttributes($node), 'carve-figure-group', $node->getClassList()),
+            self::withLeadingClass($this->getRenderableAttributes($node), 'carve-figure-group', $node->getClassEntries()),
         );
 
         // FLAT: panels and preserved stray content nest DIRECTLY inside the
@@ -2454,7 +2691,10 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 $body .= "<figure class=\"carve-figure-panel\">\n"
                     . $this->indentBlock($table, 2) . "\n</figure>\n";
             } else {
-                $body .= rtrim($this->renderNode($child), "\n") . "\n";
+                $rendered = $this->renderNode($child);
+                if ($rendered !== '') {
+                    $body .= rtrim($rendered, "\n") . "\n";
+                }
             }
         }
 
@@ -2477,9 +2717,42 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         return $open . "\n" . ($body === '' ? "\n" : $body . "\n") . $close . "\n";
     }
 
+    /**
+     * Whether every width is one `data-carve-col-widths` can state so that a
+     * conforming reader takes it back (PART 10 §13a: a positive run of decimal
+     * digits, 1000 at most).
+     *
+     * @param array<int, int> $widths
+     */
+    private static function carrierStatesEveryWidth(array $widths): bool
+    {
+        // An EMPTY field would spell `data-carve-col-widths=""`, a carrier this
+        // engine's own importer refuses, and `minItems: 1` makes it no field at
+        // all (PART 12 §3).
+        if ($widths === []) {
+            return false;
+        }
+        foreach ($widths as $width) {
+            if ($width < 1 || $width > 1000) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     protected function renderTable(Table $node): string
     {
-        $tableAttrs = $this->getRenderableAttributes($node);
+        // NO CARRIER AT ALL where an entry is outside what a conforming reader
+        // takes (PART 10 §13a). The field itself has no upper bound, but §13a
+        // has the reader refuse the whole carrier above 1000, so writing one
+        // would be a round-trip promise this writer cannot keep. The bound is
+        // folded into `$carriesWidths` rather than checked at the write below,
+        // so a withheld carrier does not claim the attribute slot either and an
+        // author's own `data-carve-col-widths` wins the collision it should.
+        $separatorWidths = $this->roundTripMode ? $node->getSeparatorWidths() : null;
+        $carriesWidths = $separatorWidths !== null && self::carrierStatesEveryWidth($separatorWidths);
+        $tableAttrs = $this->attributesBesideCarriers($node, $carriesWidths ? ['data-carve-col-widths'] : []);
         unset($tableAttrs['aligns'], $tableAttrs['valigns'], $tableAttrs['widths']);
         $hasBodyMetadata = isset($tableAttrs['body-rows']) || isset($tableAttrs['body-header-rows']) || isset($tableAttrs['body-header-cols']);
         if (!$hasBodyMetadata || $node->statedRowGroups() !== null) {
@@ -2488,13 +2761,13 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         if ($node->statedRowGroups() !== null) {
             unset($tableAttrs['body-rows'], $tableAttrs['body-header-rows'], $tableAttrs['body-header-cols']);
         }
-        $attrs = $this->renderAttributeArray($tableAttrs);
-
-        // Add round-trip separator widths attribute if available and in round-trip mode
-        if ($this->roundTripMode && $node->getSeparatorWidths() !== null) {
-            $widths = implode(',', $node->getSeparatorWidths());
-            $attrs .= ' data-djot-col-widths="' . htmlspecialchars($widths, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
+        // A carrier leads the authored attributes (PART 10 section 13a).
+        $attrs = '';
+        if ($carriesWidths) {
+            $widths = implode(',', $separatorWidths);
+            $attrs = ' data-carve-col-widths="' . htmlspecialchars($widths, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
         }
+        $attrs .= $this->renderAttributeArray($tableAttrs);
 
         $lines = [];
 
@@ -2859,7 +3132,18 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
         $href = $node->getDestination();
         $title = $node->getTitle();
-        $attrs = $this->renderAttributesExcluding($node, $title === null ? ['href'] : ['href', 'title']);
+        $carriers = [];
+        if ($this->roundTripMode && $node->getReferenceLabel() !== null) {
+            $carriers[] = 'data-carve-ref';
+        }
+        if ($this->roundTripMode && $node->isAutolink()) {
+            $carriers[] = 'data-carve-autolink';
+        }
+        $attrs = $this->renderAttributeArray($this->attributesBesideCarriers(
+            $node,
+            $carriers,
+            $title === null ? ['href'] : ['href', 'title'],
+        ));
 
         // Always-on baseline: blank dangerous URL schemes (independent of safe
         // mode). Safe mode may then apply stricter (allowlist) URL policy.
@@ -2880,13 +3164,13 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
 
         // In round-trip mode, store reference label for reconstruction
-        if ($this->roundTripMode && $node->getReferenceLabel() !== null) {
-            $html .= ' data-djot-ref="' . $this->escapeAttribute($node->getReferenceLabel()) . '"';
+        if (in_array('data-carve-ref', $carriers, true)) {
+            $html .= ' data-carve-ref="' . $this->escapeAttribute((string)$node->getReferenceLabel()) . '"';
         }
 
         // In round-trip mode, mark autolinks for reconstruction
-        if ($this->roundTripMode && $node->isAutolink()) {
-            $html .= ' data-djot-autolink="1"';
+        if (in_array('data-carve-autolink', $carriers, true)) {
+            $html .= ' data-carve-autolink="1"';
         }
 
         $html .= $attrs . '>' . $this->renderChildren($node) . '</a>';
@@ -2911,6 +3195,9 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         return $parent !== null
             && !$parent instanceof Paragraph
             && !$parent instanceof Heading
+            && !$parent instanceof DefinitionTerm
+            && !$parent instanceof Caption
+            && !($parent instanceof TableCell && !$parent->hasBlockContent())
             && !$parent instanceof Figure
             && !$parent instanceof InlineNode;
     }
@@ -2929,7 +3216,12 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $alt = $this->escapeAttribute($node->getAlt());
         $src = $node->getSource();
         $title = $node->getTitle();
-        $attrs = $this->renderAttributesExcluding($node, $title === null ? ['src'] : ['src', 'title']);
+        $carriesRef = $this->roundTripMode && $node->getReferenceLabel() !== null;
+        $attrs = $this->renderAttributeArray($this->attributesBesideCarriers(
+            $node,
+            $carriesRef ? ['data-carve-ref'] : [],
+            $title === null ? ['src'] : ['src', 'title'],
+        ));
 
         // Always-on baseline; safe mode may add stricter URL policy.
         $src = $this->sanitizeUrlBaseline($src, self::DESTINATION_SINK_IMAGE, $node);
@@ -2943,8 +3235,8 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
 
         // In round-trip mode, store reference label for reconstruction
-        if ($this->roundTripMode && $node->getReferenceLabel() !== null) {
-            $html .= ' data-djot-ref="' . $this->escapeAttribute($node->getReferenceLabel()) . '"';
+        if ($carriesRef) {
+            $html .= ' data-carve-ref="' . $this->escapeAttribute((string)$node->getReferenceLabel()) . '"';
         }
 
         $html .= $attrs;
@@ -2979,6 +3271,11 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected function renderSoftBreak(): string
     {
         return $this->softBreakGuard();
+    }
+
+    protected function renderCellWrap(CellWrap $node): string
+    {
+        return $node->visibleText();
     }
 
     protected function renderHardBreak(): string
@@ -3199,6 +3496,12 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     {
         $target = $node->getTargetId();
         $tracker = $this->getRenderContext()->headingIdTracker;
+        $carrier = $this->roundTripMode ? ' data-carve-xref' : '';
+        $attrs = $this->renderAttributeArray($this->attributesBesideCarriers(
+            $node,
+            $this->roundTripMode ? ['data-carve-xref'] : [],
+            ['href'],
+        ));
 
         // Exact match only (CARVE-P9R-010): `</#getting-started>` does not
         // reach a `Getting-Started` id.
@@ -3211,7 +3514,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
         // Ask the budget before doing the work it would reject (carve-php#2647).
         if (!$this->labelExpansionStillAffordable($id)) {
-            return '<a href="#' . $this->escapeAttribute($id) . '">' . $this->escape($target) . '</a>';
+            return '<a href="#' . $this->escapeAttribute($id) . '"' . $carrier . $attrs . '>' . $this->escape($target) . '</a>';
         }
 
         $label = $tracker->getTextForId($id, $this->smartTypography);
@@ -3240,7 +3543,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $rendered = $this->escape($target);
         }
 
-        return '<a href="#' . $this->escapeAttribute($id) . '">' . $rendered . '</a>';
+        return '<a href="#' . $this->escapeAttribute($id) . '"' . $carrier . $attrs . '>' . $rendered . '</a>';
     }
 
     protected function renderCaptionNumber(CaptionNumber $node): string
@@ -3251,7 +3554,9 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // plain-text and ANSI targets already render it this way.
         $number = $node->getNumber();
 
-        return $number === null ? '#' : (string)$number;
+        return $number === null ? '#' : ($this->roundTripMode
+            ? '<span data-carve-caption-number>' . $number . '</span>'
+            : (string)$number);
     }
 
     protected function renderMention(Mention $node): string
@@ -3361,7 +3666,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      */
     protected function renderSmartPunctuation(SmartPunctuation $node): string
     {
-        if ($this->smartTypography === SmartTypographyMode::Source) {
+        if ($this->smartTypography->usesSource($node->getKind())) {
             return $this->escape($node->getContent());
         }
 
@@ -3410,8 +3715,10 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderSubstitution(Substitution $node): string
     {
-        return '<del>' . $this->renderChildren($node->getOld()) . '</del>'
+        $pair = '<del>' . $this->renderChildren($node->getOld()) . '</del>'
             . '<ins>' . $this->renderChildren($node->getNew()) . '</ins>';
+
+        return $this->roundTripMode ? '<span data-carve-substitution>' . $pair . '</span>' : $pair;
     }
 
     protected function renderAbbreviation(Abbreviation $node): string
@@ -3439,6 +3746,54 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     }
 
     /**
+     * The authored attributes, minus the names a roundtrip carrier displaces.
+     *
+     * PART 10 section 13b: the carrier wins and the authored attribute is
+     * dropped with one `carrier-attribute-dropped` render-loss row naming it. Emitting
+     * both, which is what this renderer used to do, is invalid HTML, and the
+     * precedence used to vary by carrier.
+     *
+     * @param \MarkupCarve\Carve\Node\Node $node
+     * @param list<string> $carriers
+     * @param array<string> $exclude
+     *
+     * @return array<string, string>
+     */
+    public function attributesBesideCarriers(Node $node, array $carriers, array $exclude = []): array
+    {
+        if ($carriers !== []) {
+            $nodeType = $node instanceof InlineNode ? 'inline' : 'block';
+            foreach (array_keys($node->getAttributeEntries()) as $key) {
+                $name = strtolower((string)$key);
+                if (in_array($name, $carriers, true)) {
+                    $this->recordCarrierAttributeDropped($node, $name, $nodeType);
+                }
+            }
+        }
+
+        return $this->getRenderableAttributes($node, array_merge($exclude, $carriers));
+    }
+
+    /**
+     * @param \MarkupCarve\Carve\Node\Node $node
+     * @param list<string> $carriers
+     * @param string|null $tag
+     */
+    public function renderAttributesBesideCarriers(Node $node, array $carriers, ?string $tag = null): string
+    {
+        return $this->renderAttributeArray($this->attributesBesideCarriers($node, $carriers), $tag);
+    }
+
+    private static function isReservedExportAttribute(string $name): bool
+    {
+        $name = strtolower($name);
+        $canonical = HtmlCarrierNames::canonicalName($name);
+
+        return in_array($name, ['data-marker', 'data-char'], true)
+            || ($canonical !== 'data-carve-ext' && HtmlCarrierNames::isReserved($name));
+    }
+
+    /**
      * @param \MarkupCarve\Carve\Node\Node $node
      * @param array<string> $exclude
      *
@@ -3449,6 +3804,15 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $attrs = $node->getAttributeEntries();
         if (!$attrs) {
             return [];
+        }
+
+        if ($this->roundTripMode) {
+            foreach (array_keys($attrs) as $key) {
+                if (self::isReservedExportAttribute((string)$key)) {
+                    $this->recordCarrierAttributeDropped($node, strtolower((string)$key), $node instanceof InlineNode ? 'inline' : 'block');
+                    unset($attrs[$key]);
+                }
+            }
         }
 
         if ($exclude !== []) {
@@ -4047,10 +4411,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      */
     public function escapeAttribute(string $text): string
     {
-        // ENT_QUOTES: Escape both single and double quotes for attribute values
-        $escaped = htmlspecialchars($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-
-        return $escaped;
+        return StringUtil::escapeHtmlAttribute($text);
     }
 
     /**
@@ -4062,23 +4423,22 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      */
     public function escapeHeadingId(string $text): string
     {
-        $escaped = htmlspecialchars($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-
-        return $escaped;
+        return StringUtil::escapeHtmlAttribute($text);
     }
 
     protected function renderRawBlock(RawBlock $node): string
     {
         // Only output if format is HTML
         if ($node->getFormat() !== 'html') {
-            if (!$this->roundTripMode) {
-                $this->recordRawFormatDropped($node, $node->getFormat(), 'block');
-            }
+            // PART 10 section 13: no carrier holds a raw block, and roundtrip
+            // mode used to suppress this diagnostic - which made the
+            // preservation mode the one that lost a block silently.
+            $this->recordRawFormatDropped($node, $node->getFormat(), 'block');
 
             return '';
         }
 
-        $content = $node->getContent();
+        $content = $node->getPassthroughContent();
 
         // Handle raw HTML according to safe mode
         if ($this->safeMode !== null) {
@@ -4086,8 +4446,9 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             if ($mode === SafeMode::RAW_HTML_STRIP) {
                 return '';
             }
+            // An escaped raw block is a code block in its format (PART 10 §6).
             if ($mode === SafeMode::RAW_HTML_ESCAPE) {
-                return $this->rawBlockLines($this->escape($content)) . "\n";
+                return $this->renderPreCode($node, $node->getContent(), $node->getFormat());
             }
         }
 
@@ -4137,13 +4498,12 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
         // Handle non-HTML formats
         if ($format !== 'html') {
-            // In round-trip mode, preserve non-HTML raw content for potential recovery
+            // PART 10 section 13: the carrier rides beside the report, not in place of it.
+            $this->recordRawFormatDropped($node, $format, 'inline');
             if ($this->roundTripMode) {
-                return '<span data-djot-raw="' . $this->escapeAttribute($format) . '">'
+                return '<span data-carve-raw="' . $this->escapeAttribute($format) . '">'
                     . $this->guardVerbatimNewlines($this->escape($content)) . '</span>';
             }
-
-            $this->recordRawFormatDropped($node, $format, 'inline');
 
             return '';
         }
@@ -4159,9 +4519,16 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             }
         }
 
-        // In round-trip mode, wrap HTML content for recovery
+        $context = $this->getRenderContext();
+        $context->headingRawCodeTracker?->observe($content);
+
+        // In round-trip mode, wrap HTML content for recovery. THE SPAN'S
+        // CONTENT IS TEXT and escapes as text content: written raw, a payload
+        // like `<b>` opened a tag the span never closed and swallowed the rest
+        // of the paragraph. The non-HTML branch above already escaped.
         if ($this->roundTripMode) {
-            return '<span data-djot-raw="html">' . $this->guardVerbatimNewlines($content) . '</span>';
+            return '<span data-carve-raw="html">'
+                . $this->guardVerbatimNewlines($this->escape($content)) . '</span>';
         }
 
         return $this->guardVerbatimNewlines($content);
@@ -4171,9 +4538,18 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     {
         $content = $node->getContent();
 
-        // In round-trip mode, wrap escaped text for recovery
+        // In round-trip mode, wrap escaped text for recovery. ONE ESCAPE PER
+        // ELEMENT (PART 10 section 13a): a node holding a run gets one span per
+        // character, because a multi-character span reads back as a run of
+        // backslash escapes, which is not Carve.
         if ($this->roundTripMode) {
-            return '<span data-djot-escaped>' . $this->escape($content) . '</span>';
+            $characters = preg_split('//u', $content, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+            $spans = '';
+            foreach ($characters as $character) {
+                $spans .= '<span data-carve-escaped>' . $this->escape($character) . '</span>';
+            }
+
+            return $spans;
         }
 
         // Without round-trip mode, just output the escaped character
@@ -4353,10 +4729,10 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $label = $footnoteLabelsByNumber[$number] ?? false;
 
             if ($this->roundTripMode && isset($context->inlineFootnoteRenderers[$number])) {
-                $liAttrs = ' data-djot-inline-footnote="1"';
+                $liAttrs = ' data-carve-inline-footnote="1"';
             } elseif ($this->roundTripMode && $label !== false) {
                 // Regular footnote - store label for round-trip
-                $liAttrs = ' data-djot-footnote-label="' . $this->escapeAttribute((string)$label) . '"';
+                $liAttrs = ' data-carve-footnote-label="' . $this->escapeAttribute((string)$label) . '"';
             }
 
             // Source-line anchor on the endnote item itself (carve-js parity):
@@ -4383,7 +4759,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $refCount = $label !== false ? ($context->footnoteRefCounts[$label] ?? 1) : 1;
 
             // Generate backlinks - multiple if footnote referenced multiple times
-            $backlinks = $this->generateBacklinks($number, $refCount);
+            $backlinks = $this->generateBacklinks($number, $refCount, $label !== false ? ($context->footnoteRefIds[$label] ?? []) : []);
 
             // Add backlink - if the body ends IN a paragraph, insert before its
             // close; otherwise add as a separate paragraph.
@@ -4412,8 +4788,9 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      *
      * @param int $number Footnote number
      * @param int $refCount Number of times footnote was referenced
+     * @param array<int, string> $refIds The id each reference rendered with, by occurrence
      */
-    protected function generateBacklinks(int $number, int $refCount): string
+    protected function generateBacklinks(int $number, int $refCount, array $refIds = []): string
     {
         // The accessible name is the label plus WHAT THE LINK VISIBLY SAYS
         // (PART 9 §16, markup-carve/carve#1455): the label alone for a lone
@@ -4425,18 +4802,15 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
         if ($refCount <= 1) {
             // Single reference - simple backlink
-            return '<a href="#fnref' . $number . '" role="doc-backlink" aria-label="'
+            return '<a href="#' . $this->escapeAttribute($refIds[1] ?? 'fnref' . $number) . '" role="doc-backlink" aria-label="'
                 . $this->escapeAttribute($label) . '">↩</a>';
         }
 
         // Multiple references - generate numbered backlinks
         $links = [];
         for ($i = 1; $i <= $refCount; $i++) {
-            $refId = 'fnref' . $number;
-            if ($i > 1) {
-                $refId .= '-' . $i;
-            }
-            $links[] = '<a href="#' . $refId . '" role="doc-backlink" aria-label="'
+            $refId = $refIds[$i] ?? 'fnref' . $number . ($i > 1 ? '-' . $i : '');
+            $links[] = '<a href="#' . $this->escapeAttribute($refId) . '" role="doc-backlink" aria-label="'
                 . $this->escapeAttribute($label . ' ' . $i) . '">↩<sup>' . $i . '</sup></a>';
         }
 
@@ -4500,18 +4874,29 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $context->footnoteRefCounts[$label]++;
         $refCount = $context->footnoteRefCounts[$label];
 
-        // Generate unique ID: fnref1 for first, fnref1-2 for second, etc.
-        $refId = 'fnref' . $number;
-        if ($refCount > 1) {
-            $refId .= '-' . $refCount;
+        // An authored id replaces fnref1 / fnref1-2, and the backlink follows it (PART 9 §16).
+        $refId = $node->getAttribute('id') ?? 'fnref' . $number . ($refCount > 1 ? '-' . $refCount : '');
+        $context->footnoteRefIds[$label][$refCount] = $refId;
+
+        $parent = $node->getParent();
+        while ($parent !== null) {
+            if ($parent instanceof Link && UnresolvedReference::renderedSourceOf($parent) === null) {
+                $carrier = $this->roundTripMode
+                    ? ' data-carve-footnote-label="' . $this->escapeAttribute($label) . '"'
+                    : '';
+
+                return '<sup id="' . $this->escapeAttribute($refId) . '"' . $carrier
+                    . $this->renderAttributesExcluding($node, ['id', 'href', 'role']) . '>' . $number . '</sup>';
+            }
+            $parent = $parent->getParent();
         }
 
         // Format: <a id="fnref1" href="#fn1" role="doc-noteref"><sup>1</sup></a>
-        $html = '<a id="' . $refId . '" href="#fn' . $number . '" role="doc-noteref"';
+        $html = '<a id="' . $this->escapeAttribute($refId) . '" href="#fn' . $number . '" role="doc-noteref"';
 
         // In round-trip mode, store the original label for reconstruction
         if ($this->roundTripMode) {
-            $html .= ' data-djot-footnote-label="' . $this->escapeAttribute($label) . '"';
+            $html .= ' data-carve-footnote-label="' . $this->escapeAttribute($label) . '"';
         }
 
         $html .= $this->renderAttributesExcluding($node, ['id', 'href', 'role']) . '><sup>' . $number . '</sup></a>';
@@ -4522,6 +4907,15 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected function renderInlineFootnote(InlineFootnote $node): string
     {
         $number = $this->registerInlineFootnote(fn (): string => '<p>' . $this->renderChildren($node) . "</p>\n");
+
+        $parent = $node->getParent();
+        while ($parent !== null) {
+            if ($parent instanceof Link && UnresolvedReference::renderedSourceOf($parent) === null) {
+                return '<sup id="fnref' . $number . '"'
+                    . $this->renderAttributesExcluding($node, ['id', 'href', 'role']) . '>' . $number . '</sup>';
+            }
+            $parent = $parent->getParent();
+        }
 
         return '<a id="fnref' . $number . '" href="#fn' . $number . '" role="doc-noteref"'
             . $this->renderAttributesExcluding($node, ['id', 'href', 'role'])
@@ -4559,6 +4953,10 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             ? $this->symbols[$name]
             : ':' . $this->escape($name) . ':';
 
+        if (str_contains($body, '<')) {
+            $this->getRenderContext()->headingRawCodeTracker?->invalidate();
+        }
+
         if ($node->getAttributes() === []) {
             return $body;
         }
@@ -4585,8 +4983,18 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
 
         $context = $this->activeRenderContext ?? new RenderContext();
+        $previousHeadingRawCodeTracker = $context->headingRawCodeTracker;
+        $context->headingRawCodeTracker = null;
+        try {
+            $html = $this->withRenderContext($context, $callback);
+            if (str_contains($html, '<')) {
+                $previousHeadingRawCodeTracker?->invalidate();
+            }
 
-        return $this->withRenderContext($context, $callback);
+            return $html;
+        } finally {
+            $context->headingRawCodeTracker = $previousHeadingRawCodeTracker;
+        }
     }
 
     /**

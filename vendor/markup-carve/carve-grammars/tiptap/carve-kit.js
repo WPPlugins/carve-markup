@@ -1,5 +1,7 @@
-import { Extension } from '@tiptap/core';
-import { Plugin } from '@tiptap/pm/state';
+import { Extension, InputRule, findParentNode, isList, isNodeActive } from '@tiptap/core';
+import { Fragment } from '@tiptap/pm/model';
+import { AllSelection, Plugin, Selection, TextSelection } from '@tiptap/pm/state';
+import { canJoin } from '@tiptap/pm/transform';
 import StarterKit from '@tiptap/starter-kit';
 import Code from '@tiptap/extension-code';
 import CodeBlock from '@tiptap/extension-code-block';
@@ -60,6 +62,7 @@ import { CarveDirective } from './extensions/carve-directive.js';
 import { CarveBlockExtension } from './extensions/carve-block-extension.js';
 import { CarveRuby } from './extensions/carve-ruby.js';
 import { CarveSmallCaps } from './extensions/carve-small-caps.js';
+import { CARVE_RULED_MARKS, carveMarkRules } from './extensions/carve-mark-rules.js';
 
 // Tiptap 3 dropped the default export from @tiptap/extension-table - it now
 // exports Table (plus TableRow/TableCell/TableHeader/TableKit) by name. Tiptap 2
@@ -142,10 +145,270 @@ const CODE_LANGS = [
  * ```
  */
 // Classes that are PRESENTATION HOOKS in rendered task-list HTML, not authored
-// Carve attributes. No Carve engine emits them - they come from GitHub-flavored
-// HTML and from editors - and capturing them as a marker attribute invents
+// Carve attributes: `task-list` is the engines' own list class (carve#2887), the
+// other two come from GitHub-flavored HTML and editors. Capturing them invents
 // source the author never wrote: `-{.task-list-item} [ ] x`.
-const STRUCTURAL_LIST_CLASSES = new Set(['task-list-item', 'contains-task-list']);
+const STRUCTURAL_LIST_CLASSES = new Set(['task-list', 'task-list-item', 'contains-task-list']);
+
+// `data-task-state` values that are `checked`'s job, not an extended state.
+const DONE_TASK_STATES = new Set(['x', 'X']);
+
+// Items here take `block*`, so `wrapInList` succeeds inside a list of another
+// type: stock `toggleList` and the `[ ] ` input rule nest a new list instead of
+// converting. These swap the innermost list in place, keeping nesting; a null
+// `tr` only checks that the swap is possible.
+const LIST_MARKER_ATTRS = ['type', 'carveOlType', 'carveDelim', 'carveBareMarker'];
+
+// The list rebuilt as `listType`, or null when an item's content does not fit.
+function convertedList(list, listType, itemType, listAttrs = {}, itemAttrs = () => ({})) {
+    const items = [];
+    list.forEach((item) => items.push(item));
+    if (!items.every((item) => itemType.validContent(item.content))) {
+        return null;
+    }
+    const carry = (type, attrs) => Object.fromEntries(Object.entries(attrs).filter(([key]) => key in type.attrs));
+    return listType.create(
+        { ...carry(listType, list.attrs), ...listAttrs },
+        items.map((item, index) => itemType.create(
+            { ...carry(itemType, item.attrs), ...itemAttrs(index) }, item.content, item.marks,
+        )),
+        list.marks,
+    );
+}
+
+// Join the two `listType` lists meeting at `pos` when their marker style
+// matches, as stock `toggleList` does.
+function joinListsAt(tr, pos, listType) {
+    const $pos = tr.doc.resolve(pos);
+    const [before, after] = [$pos.nodeBefore, $pos.nodeAfter];
+    if (before?.type === listType && after?.type === listType
+        && LIST_MARKER_ATTRS.every((key) => before.attrs[key] === after.attrs[key]) && canJoin(tr.doc, pos)) {
+        tr.join(pos);
+    }
+}
+
+function swapListType(tr, pos, list, listType, itemType, listAttrs = {}, itemAttrs = () => ({})) {
+    const swapped = convertedList(list, listType, itemType, listAttrs, itemAttrs);
+    if (!swapped) {
+        return false;
+    }
+    if (!tr) {
+        return true;
+    }
+    const selection = tr.selection.toJSON();
+    tr.replaceWith(pos, pos + list.nodeSize, swapped);
+    tr.setSelection(Selection.fromJSON(tr.doc, selection));
+    joinListsAt(tr, pos + swapped.nodeSize, listType);
+    joinListsAt(tr, pos, listType);
+    return true;
+}
+
+// The innermost list around the selection, or the one list a selection covers
+// from outside, flagged `around`. Empty textblocks do not count, so select-all
+// over a list and the invisible trailing paragraph still finds it.
+function selectedList(state, lists) {
+    const { selection } = state;
+    const parent = findParentNode((node) => isList(node.type.name, lists))(selection);
+    if (parent) return parent;
+    const range = selection.$from.blockRange(selection.$to);
+    if (!range) return null;
+    const covered = [];
+    for (let index = range.startIndex, pos = range.start; index < range.endIndex; index++) {
+        const node = range.parent.child(index);
+        if (!(node.isTextblock && node.content.size === 0)) covered.push({ node, pos });
+        pos += node.nodeSize;
+    }
+    const [only] = covered;
+    return covered.length === 1 && isList(only.node.type.name, lists)
+        ? { ...only, depth: range.depth, around: true } : null;
+}
+
+function convertListType(listName, itemName, listAttrs = {}) {
+    return ({ state, tr, dispatch, editor }) => {
+        const { selection, schema } = state;
+        const parent = selectedList(state, editor.extensionManager.extensions);
+        const range = selection.$from.blockRange(selection.$to);
+        const listType = schema.nodes[listName];
+        const itemType = schema.nodes[itemName];
+        // A selection reaching past this list is left to stock `toggleList`.
+        if (!parent || !range || range.depth < parent.depth || range.depth - parent.depth > 1
+            || parent.node.type === listType || !listType || !itemType) {
+            return false;
+        }
+        return swapListType(dispatch ? tr : null, parent.pos, parent.node, listType, itemType, listAttrs);
+    };
+}
+
+// A range mixing lists with other blocks: each list converts in place and each
+// paragraph becomes an item. Every other block (heading, code, quote, ...) stays
+// as it is and splits the list. Where nothing is left to convert, the lists
+// unwrap one level. Empty textblocks at the edges stay out, as in
+// `selectedList`. Null means the range is not this command's to take.
+function toggleMixedRange(listName, itemName, listAttrs = {}) {
+    return ({ state, tr, dispatch, editor }) => {
+        const { selection, schema } = state;
+        const lists = editor.extensionManager.extensions;
+        const listType = schema.nodes[listName];
+        const itemType = schema.nodes[itemName];
+        const range = selection.$from.blockRange(selection.$to);
+        if (!range || !listType || !itemType || isList(range.parent.type.name, lists)) return null;
+        const blocks = [];
+        for (let index = range.startIndex, pos = range.start; index < range.endIndex; index++) {
+            const node = range.parent.child(index);
+            blocks.push({ node, pos, index });
+            pos += node.nodeSize;
+        }
+        const empty = ({ node }) => node.isTextblock && node.content.size === 0;
+        while (blocks.length && empty(blocks[0])) blocks.shift();
+        while (blocks.length && empty(blocks[blocks.length - 1])) blocks.pop();
+        const holdsList = (node) => {
+            let found = isList(node.type.name, lists);
+            node.descendants((child) => {
+                found ||= isList(child.type.name, lists);
+                return !found;
+            });
+            return found;
+        };
+        if (!blocks.some(({ node }) => holdsList(node))) return null;
+        const paragraph = schema.nodes.paragraph;
+        const changes = ({ node }) => (isList(node.type.name, lists) ? node.type !== listType
+            : node.type === paragraph && node.content.size > 0);
+        if (!blocks.some(({ node }) => node.type === listType) && !blocks.some(changes)) return false;
+
+        // Each rebuilt block keeps its content, only shifted: `moved` records
+        // by how much, so a text selection keeps its endpoints.
+        const nodes = [];
+        const moved = [];
+        let at = blocks[0].pos;
+        const keep = (start, size, shift) => moved.push({ start, end: start + size, by: at + shift - start });
+        if (!blocks.some(changes)) {
+            for (const { node, pos } of blocks) {
+                if (node.type !== listType) {
+                    keep(pos, node.nodeSize, 0);
+                    nodes.push(node);
+                    at += node.nodeSize;
+                    continue;
+                }
+                node.forEach((item, offset) => {
+                    const start = pos + 1 + offset + 1;
+                    if (item.childCount) {
+                        keep(start, item.content.size, 0);
+                        item.forEach((child) => nodes.push(child));
+                        at += item.content.size;
+                    } else {
+                        keep(start, 0, 1);
+                        nodes.push(paragraph.create());
+                        at += 2;
+                    }
+                });
+            }
+        } else {
+            for (const { node, pos } of blocks) {
+                const list = isList(node.type.name, lists);
+                const wrapped = !list && node.type === paragraph;
+                let converted = node;
+                if (list && node.type !== listType) {
+                    converted = convertedList(node, listType, itemType, listAttrs);
+                } else if (wrapped) {
+                    converted = itemType.validContent(Fragment.from(node))
+                        && listType.create(listAttrs, itemType.create(null, node));
+                }
+                if (!converted) return null;
+                keep(pos, node.nodeSize, wrapped ? 2 : 0);
+                nodes.push(converted);
+                at += converted.nodeSize;
+            }
+        }
+        const first = blocks[0];
+        const last = blocks[blocks.length - 1];
+        if (!range.parent.canReplace(first.index, last.index + 1, Fragment.from(nodes))) return null;
+        if (!dispatch) return true;
+
+        const from = first.pos;
+        const to = last.pos + last.node.nodeSize;
+        const grown = at - to;
+        const map = (pos) => {
+            if (pos <= from) return pos;
+            if (pos >= to) return pos + grown;
+            const hit = moved.find(({ start, end }) => pos >= start && pos <= end);
+            return hit ? pos + hit.by : null;
+        };
+        tr.replaceWith(from, to, nodes);
+        const boundaries = [];
+        for (let index = 0, pos = from; index < nodes.length; pos += nodes[index].nodeSize, index++) {
+            boundaries.push(pos);
+        }
+        const [anchor, head] = [map(selection.anchor), map(selection.head)];
+        if (selection instanceof AllSelection) {
+            tr.setSelection(new AllSelection(tr.doc));
+        } else if (selection instanceof TextSelection && anchor !== null && head !== null) {
+            tr.setSelection(TextSelection.create(tr.doc, anchor, head));
+        } else {
+            tr.setSelection(TextSelection.between(tr.doc.resolve(from), tr.doc.resolve(at)));
+        }
+        // Back to front, so each join leaves the earlier positions valid.
+        for (const pos of [at, ...boundaries.reverse()]) joinListsAt(tr, pos, listType);
+        return true;
+    };
+}
+
+// The stock command for everything else. A range touching a list that
+// `toggleMixedRange` cannot take is cleared to paragraphs first: under `block*`
+// wrapping it would nest instead.
+function toggleCarveList(listName, itemName, fallback, listAttrs) {
+    return (props) => {
+        if (convertListType(listName, itemName, listAttrs)(props)) return true;
+        const { state, editor, chain } = props;
+        const { selection } = state;
+        const lists = editor.extensionManager.extensions;
+        const parent = selectedList(state, lists);
+        const range = selection.$from.blockRange(selection.$to);
+        const togglingOff = parent && range && parent.node.type.name === listName && range.depth >= parent.depth;
+        let touchesList = false;
+        state.doc.nodesBetween(selection.from, selection.to, (node) => {
+            touchesList ||= isList(node.type.name, lists);
+            return !touchesList;
+        });
+        if (togglingOff && parent.around) {
+            // Stock lifting needs a selection inside the list.
+            return chain().command(({ tr }) => {
+                const inner = TextSelection.between(
+                    tr.doc.resolve(parent.pos + 1), tr.doc.resolve(parent.pos + parent.node.nodeSize - 1),
+                );
+                tr.setSelection(inner);
+                return true;
+            }).liftListItem(itemName).run();
+        }
+        if (togglingOff || !touchesList) return fallback(props);
+        const mixed = toggleMixedRange(listName, itemName, listAttrs)(props);
+        if (mixed !== null) return mixed;
+        return chain().clearNodes().command(fallback).run();
+    };
+}
+
+// `- [ ] ` typed at the start of a bullet item turns that list into a task list.
+function taskMarkerInBulletItem(find, taskItemName) {
+    return new InputRule({
+        find,
+        handler: ({ state, range, match }) => {
+            const $from = state.doc.resolve(range.from);
+            const depth = $from.depth;
+            if (depth < 3 || $from.index(depth - 1) !== 0 || $from.node(depth - 1).type.name !== 'listItem'
+                || $from.node(depth - 2).type.name !== 'bulletList') {
+                return null;
+            }
+            const { tr, schema } = state;
+            const listPos = $from.before(depth - 2);
+            const [taskList, taskItem] = [schema.nodes.taskList, schema.nodes[taskItemName]];
+            if (!swapListType(null, listPos, $from.node(depth - 2), taskList, taskItem)) return null;
+            const checked = match[match.length - 1] === 'x';
+            const index = $from.index(depth - 2);
+            // Delete first: joining a neighbor list shifts the marker's range.
+            tr.delete(range.from, range.to);
+            swapListType(tr, listPos, tr.doc.nodeAt(listPos), taskList, taskItem, {}, (i) => ({ checked: i === index && checked }));
+        },
+    });
+}
 
 function authoredClasses(element) {
     const kept = (element.getAttribute('class') || '')
@@ -229,7 +492,29 @@ export const CarveKit = Extension.create({
                     // carve-php and carve-js write an authored `{align=right}`
                     // out as `style="text-align: right;"`, and reading that
                     // back as a key/value respells the author's run.
-                    attributes: attributeSlots(['style']),
+                    attributes: attributeSlots(['style', 'data-carve-fenced', 'data-carve-marker']),
+                }, {
+                    // A `::: >` quote fence, kept so it is not respelled as `>`.
+                    types: ['blockquote'],
+                    attributes: {
+                        carveFenced: {
+                            default: null,
+                            parseHTML: element => (element.hasAttribute('data-carve-fenced') ? true : null),
+                            renderHTML: attributes => (attributes.carveFenced ? { 'data-carve-fenced': '' } : {}),
+                        },
+                    },
+                }, {
+                    types: ['horizontalRule'],
+                    attributes: {
+                        carveMarker: {
+                            default: null,
+                            parseHTML: (element) => {
+                                const marker = element.getAttribute('data-carve-marker');
+                                return marker === '*' || marker === '_' ? marker : null;
+                            },
+                            renderHTML: attributes => (attributes.carveMarker ? { 'data-carve-marker': attributes.carveMarker } : {}),
+                        },
+                    },
                 }, {
                     types: ['bulletList'],
                     attributes: attributeSlots(['carveTight']),
@@ -240,7 +525,14 @@ export const CarveKit = Extension.create({
                     ]),
                 }, {
                     types: ['taskList'],
-                    attributes: attributeSlots(['carveTight', 'data-type']),
+                    attributes: {
+                        ...attributeSlots(['carveTight', 'data-type']),
+                        class: {
+                            default: null,
+                            parseHTML: authoredClasses,
+                            renderHTML: attributes => (attributes.class ? { class: attributes.class } : {}),
+                        },
+                    },
                 }, {
                     // `` `code`{.cls} `` is an attribute run on INLINE CODE. The
                     // stock Code mark declares no attributes at all, so the run
@@ -268,7 +560,20 @@ export const CarveKit = Extension.create({
         // CodeBlock, Blockquote, BulletList, OrderedList, ListItem, Heading,
         // HardBreak, HorizontalRule, Dropcursor, Gapcursor, History
         if (this.options.starterKit !== false) {
-            extensions.push(StarterKit.configure({
+            // StarterKit's Bold, Italic and Strike type Markdown spellings.
+            const CarveStarterKit = StarterKit.extend({
+                // Tiptap 2's StarterKit has no addOptions, and without one here
+                // its extend() leaves options undefined, so configure() drops them.
+                addOptions() {
+                    return this.parent?.() ?? {};
+                },
+                addExtensions() {
+                    return (this.parent?.() ?? []).map((extension) => (CARVE_RULED_MARKS.includes(extension.name)
+                        ? extension.extend(carveMarkRules(extension.name))
+                        : extension));
+                },
+            });
+            extensions.push(CarveStarterKit.configure({
                 // Disable CodeBlock from StarterKit, we add a custom one below
                 codeBlock: false,
                 // Disable default lists - we add custom ones that handle task-list
@@ -444,6 +749,15 @@ export const CarveKit = Extension.create({
         // Custom BulletList that excludes task-list class
         if (this.options.bulletList !== false) {
             const CustomBulletList = BulletList.extend({
+                addCommands() {
+                    const parent = this.parent?.();
+                    return {
+                        ...parent,
+                        toggleBulletList: () => toggleCarveList(
+                            this.name, this.options.itemTypeName, (props) => parent.toggleBulletList()(props),
+                        ),
+                    };
+                },
                 parseHTML() {
                     return [
                         {
@@ -494,8 +808,8 @@ export const CarveKit = Extension.create({
                         // preserve. Prefer Carve's constant-width automatic
                         // marker without changing the schema default: keeping
                         // that nullable preserves older persisted PM JSON.
-                        toggleOrderedList: () => ({ chain, editor }) => {
-                            const wasActive = editor.isActive(this.name);
+                        toggleOrderedList: () => toggleCarveList(this.name, this.options.itemTypeName, ({ chain, state }) => {
+                            const wasActive = isNodeActive(state, this.name);
                             const command = chain().toggleList(
                                 this.name, this.options.itemTypeName, this.options.keepMarks,
                             );
@@ -503,7 +817,7 @@ export const CarveKit = Extension.create({
                             return command.updateAttributes(this.name, {
                                 carveBareMarker: true, carveDelim: '.',
                             }).run();
-                        },
+                        }, { carveBareMarker: true, carveDelim: '.' }),
                     };
                 },
             });
@@ -545,24 +859,24 @@ export const CarveKit = Extension.create({
             extensions.push(CustomListItem.configure(this.options.listItem ?? {}));
         }
 
-        // Highlight mark (built-in, maps to ==text==)
+        // Highlight mark (built-in, maps to =text=)
         if (this.options.highlight !== false) {
-            extensions.push(Highlight.configure(this.options.highlight ?? {}));
+            extensions.push(Highlight.extend(carveMarkRules('highlight')).configure(this.options.highlight ?? {}));
         }
 
         // Subscript mark (maps to the braced {,text,})
         if (this.options.subscript !== false) {
-            extensions.push(Subscript.configure(this.options.subscript ?? {}));
+            extensions.push(Subscript.extend(carveMarkRules('subscript')).configure(this.options.subscript ?? {}));
         }
 
         // Superscript mark (maps to the braced {^text^})
         if (this.options.superscript !== false) {
-            extensions.push(Superscript.configure(this.options.superscript ?? {}));
+            extensions.push(Superscript.extend(carveMarkRules('superscript')).configure(this.options.superscript ?? {}));
         }
 
         // Underline mark (maps to _text_)
         if (this.options.underline !== false) {
-            extensions.push(Underline.configure(this.options.underline ?? {}));
+            extensions.push(Underline.extend(carveMarkRules('underline')).configure(this.options.underline ?? {}));
         }
 
         // Link extension with keyboard shortcut
@@ -648,7 +962,21 @@ export const CarveKit = Extension.create({
 
         // Table extensions
         if (this.options.table !== false) {
-            extensions.push(Table.configure({
+            const CarveTable = Table.extend({
+                addAttributes() {
+                    return {
+                        ...this.parent?.(),
+                        // The table's own attribute line (`{.wide}` above it).
+                        ...attributeSlots(['style', 'data-carve-separator-widths']),
+                        carveSeparatorWidths: {
+                            default: null,
+                            parseHTML: () => null,
+                            renderHTML: () => ({}),
+                        },
+                    };
+                },
+            });
+            extensions.push(CarveTable.configure({
                 resizable: true,
                 ...this.options.table,
             }));
@@ -685,7 +1013,7 @@ export const CarveKit = Extension.create({
             const withoutStockAlign = (parent) => (parent?.align
                 ? { ...parent, align: { ...parent.align, parseHTML: () => null } }
                 : parent);
-            const CustomTableRow = TableRow.extend({ addAttributes() { return { ...this.parent?.(), ...tableAttrs() }; } });
+            const CustomTableRow = TableRow.extend({ addAttributes() { return { ...this.parent?.(), ...tableAttrs(['data-carve-continuation-lines']) }; } });
             const CustomTableCell = TableCell.extend({ addAttributes() { return { ...withoutStockAlign(this.parent?.()), ...tableAttrs() }; } });
             const CustomTableHeader = TableHeader.extend({ addAttributes() { return { ...withoutStockAlign(this.parent?.()), ...tableAttrs(['scope']) }; } });
             extensions.push(CustomTableRow.configure(this.options.tableRow ?? {}));
@@ -697,6 +1025,15 @@ export const CarveKit = Extension.create({
         if (this.options.taskList !== false) {
             // Extend TaskList to also match ul.task-list with high priority
             const CustomTaskList = TaskList.extend({
+                addCommands() {
+                    const parent = this.parent?.();
+                    return {
+                        ...parent,
+                        toggleTaskList: () => toggleCarveList(
+                            this.name, this.options.itemTypeName, (props) => parent.toggleTaskList()(props),
+                        ),
+                    };
+                },
                 parseHTML() {
                     return [
                         { tag: 'ul[data-type="taskList"]', priority: 60 },
@@ -717,6 +1054,10 @@ export const CarveKit = Extension.create({
             // Extend TaskItem to also match li with checkbox input with high priority
             const CustomTaskItem = TaskItem.extend({
                 content: 'block*',
+                addInputRules() {
+                    const parent = this.parent?.() ?? [];
+                    return [...parent.map((rule) => taskMarkerInBulletItem(rule.find, this.name)), ...parent];
+                },
                 addAttributes() {
                     return {
                         ...this.parent?.(),
@@ -745,7 +1086,10 @@ export const CarveKit = Extension.create({
                         carveTaskState: {
                             default: null,
                             keepOnSplit: false,
-                            parseHTML: element => element.getAttribute('data-task-state') || null,
+                            parseHTML: (element) => {
+                                const state = element.getAttribute('data-task-state');
+                                return state && !DONE_TASK_STATES.has(state) ? state : null;
+                            },
                             renderHTML: attributes => (
                                 attributes.carveTaskState ? { 'data-task-state': attributes.carveTaskState } : {}
                             ),

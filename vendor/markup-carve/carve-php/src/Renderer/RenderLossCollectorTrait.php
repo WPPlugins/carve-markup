@@ -6,6 +6,7 @@ namespace MarkupCarve\Carve\Renderer;
 
 use InvalidArgumentException;
 use MarkupCarve\Carve\Node\Node;
+use SplObjectStorage;
 
 trait RenderLossCollectorTrait
 {
@@ -54,6 +55,16 @@ trait RenderLossCollectorTrait
      */
     private array $seenRubyLosses = [];
 
+    /**
+     * @var array<int, true>
+     */
+    private array $seenEditorialCommentLosses = [];
+
+    /**
+     * @var \SplObjectStorage<\MarkupCarve\Carve\Node\Node, array<string, true>>|null
+     */
+    private ?SplObjectStorage $seenCarrierAttributeLosses = null;
+
     public function beginRenderLossCollection(string $target, int $maximum): void
     {
         if ($maximum < 0) {
@@ -65,6 +76,8 @@ trait RenderLossCollectorTrait
         $this->renderLossCounts = [];
         $this->renderLosses = [];
         $this->seenRubyLosses = [];
+        $this->seenEditorialCommentLosses = [];
+        $this->seenCarrierAttributeLosses = new SplObjectStorage();
     }
 
     public function finishRenderLossCollection(): array
@@ -200,6 +213,120 @@ trait RenderLossCollectorTrait
             'target' => $this->renderLossTarget,
             'nodeType' => 'inline',
             'message' => 'Flattened ruby annotations while rendering ' . $this->renderLossTarget,
+        ];
+        if ($node->getPos() !== null) {
+            $loss['pos'] = $node->getPos()->toArray();
+        }
+        $this->renderLosses[] = $loss;
+    }
+
+    /**
+     * One row per authored attribute a roundtrip carrier displaced.
+     *
+     * PART 10 section 13b: the carrier wins and the authored attribute is
+     * dropped, which emitting both never was - two attributes of one name is
+     * invalid HTML. The NAME is the finding, so it is a field; a message no
+     * clause names is presentation and is not compared across engines.
+     */
+    protected function recordCarrierAttributeDropped(Node $node, string $attribute, string $nodeType): void
+    {
+        if ($this->renderLossTarget === null) {
+            return;
+        }
+        // A node's attributes are read more than once in a render; the row is owed once.
+        $this->seenCarrierAttributeLosses ??= new SplObjectStorage();
+        $seen = $this->seenCarrierAttributeLosses[$node] ?? [];
+        if (isset($seen[$attribute])) {
+            return;
+        }
+        $seen[$attribute] = true;
+        $this->seenCarrierAttributeLosses[$node] = $seen;
+        $this->renderLossTotal++;
+        $this->renderLossCounts['carrier-attribute-dropped'] = ($this->renderLossCounts['carrier-attribute-dropped'] ?? 0) + 1;
+        if (count($this->renderLosses) >= $this->renderLossMaximum) {
+            return;
+        }
+        $loss = [
+            'code' => 'carrier-attribute-dropped',
+            'target' => $this->renderLossTarget,
+            'nodeType' => $nodeType,
+            'attribute' => $attribute,
+            'message' => sprintf('Dropped authored attribute %s reserved for roundtrip import', $attribute),
+        ];
+        if ($node->getPos() !== null) {
+            $loss['pos'] = $node->getPos()->toArray();
+        }
+        $this->renderLosses[] = $loss;
+    }
+
+    protected function recordListStyleDropped(Node $node, string $style): void
+    {
+        if ($this->renderLossTarget !== 'markdown') {
+            return;
+        }
+        $styles = ['a' => 'lower-alpha', 'A' => 'upper-alpha', 'i' => 'lower-roman', 'I' => 'upper-roman'];
+        if (!isset($styles[$style])) {
+            return;
+        }
+        $name = $styles[$style];
+        $this->renderLossTotal++;
+        $this->renderLossCounts['list-style-dropped'] = ($this->renderLossCounts['list-style-dropped'] ?? 0) + 1;
+        if (count($this->renderLosses) >= $this->renderLossMaximum) {
+            return;
+        }
+        $loss = [
+            'code' => 'list-style-dropped',
+            'target' => 'markdown',
+            'nodeType' => 'block',
+            'style' => $name,
+            'message' => sprintf('Wrote a %s ordered list as decimal while rendering markdown', $name),
+        ];
+        if ($node->getPos() !== null) {
+            $loss['pos'] = $node->getPos()->toArray();
+        }
+        $this->renderLosses[] = $loss;
+    }
+
+    protected function recordListDelimiterChanged(Node $node, string $delim, string $emittedDelim): void
+    {
+        if ($this->renderLossTarget !== 'markdown' || $delim === $emittedDelim) {
+            return;
+        }
+        $this->renderLossTotal++;
+        $this->renderLossCounts['list-delimiter-changed'] = ($this->renderLossCounts['list-delimiter-changed'] ?? 0) + 1;
+        if (count($this->renderLosses) >= $this->renderLossMaximum) {
+            return;
+        }
+        $loss = [
+            'code' => 'list-delimiter-changed',
+            'target' => 'markdown',
+            'nodeType' => 'block',
+            'delim' => $delim,
+            'emittedDelim' => $emittedDelim,
+            'message' => sprintf('Changed an ordered list delimiter from %s to %s while rendering markdown', $delim, $emittedDelim),
+        ];
+        if ($node->getPos() !== null) {
+            $loss['pos'] = $node->getPos()->toArray();
+        }
+        $this->renderLosses[] = $loss;
+    }
+
+    protected function recordEditorialCommentFlattened(Node $node): void
+    {
+        if ($this->renderLossTarget === null || isset($this->seenEditorialCommentLosses[spl_object_id($node)])) {
+            return;
+        }
+        $this->seenEditorialCommentLosses[spl_object_id($node)] = true;
+        $this->renderLossTotal++;
+        $this->renderLossCounts['editorial-comment-flattened'] = ($this->renderLossCounts['editorial-comment-flattened'] ?? 0) + 1;
+        if (count($this->renderLosses) >= $this->renderLossMaximum) {
+            return;
+        }
+        $loss = [
+            'code' => 'editorial-comment-flattened',
+            'target' => $this->renderLossTarget,
+            'nodeType' => 'inline',
+            'message' => 'Flattened an editorial comment into the surrounding text',
         ];
         if ($node->getPos() !== null) {
             $loss['pos'] = $node->getPos()->toArray();

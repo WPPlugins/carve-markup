@@ -19,6 +19,11 @@ final class HtmlImportSession
     public ?DOMDocument $builtDocument = null;
 
     /**
+     * @var \SplObjectStorage<\DOMElement, string>
+     */
+    public SplObjectStorage $supFootnoteTargets;
+
+    /**
      * @var \SplObjectStorage<\DOMNode, int>
      */
     public SplObjectStorage $pathSiblingIndices;
@@ -35,6 +40,16 @@ final class HtmlImportSession
      * @var \SplObjectStorage<\DOMElement, null>
      */
     public SplObjectStorage $droppedEmptyElements;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, string|null>
+     */
+    public SplObjectStorage $unwrappedSameKindSpans;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, null>
+     */
+    public SplObjectStorage $unwrappedBareSpans;
 
     /**
      * @var \SplObjectStorage<\DOMElement, null>
@@ -95,6 +110,23 @@ final class HtmlImportSession
      */
     public SplObjectStorage $tableBlockCells;
 
+    public int $pipeCellDepth = 0;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, null>
+     */
+    public SplObjectStorage $foldedCodeSpans;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, null>
+     */
+    public SplObjectStorage $nativeCodeSpans;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, array{code: ?\DOMElement, lang: ?string}>
+     */
+    public SplObjectStorage $nativeCodeBlocks;
+
     public ?bool $tableCellAllowsEmptyCode = null;
 
     /**
@@ -103,14 +135,66 @@ final class HtmlImportSession
     public array $footnoteTargets = [];
 
     /**
+     * @var array<string, \DOMElement>
+     */
+    public array $endnoteItems = [];
+
+    /**
+     * @var array<string, string>
+     */
+    public array $endnoteLabels = [];
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, string>
+     */
+    public SplObjectStorage $endnoteItemLabels;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, true>
+     */
+    public SplObjectStorage $referencedEndnoteItems;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, true>
+     */
+    public SplObjectStorage $droppedFootnoteLabelCarriers;
+
+    /**
+     * @var array<string, true>
+     */
+    public array $activeInlineFootnotes = [];
+
+    /**
      * @var list<ImportedNode>
      */
     public array $footnoteDefinitions = [];
 
     /**
-     * @var array<string, string>
+     * @var array<array-key, string>
      */
     public array $referenceDefinitions = [];
+
+    /**
+     * @var array<array-key, string>
+     */
+    public array $referenceTitles = [];
+
+    /**
+     * @var array<string, array{href: string, title: string|null}>
+     */
+    public array $referenceClaims = [];
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, null>
+     */
+    public SplObjectStorage $droppedReferenceCarriers;
+
+    /**
+     * Links whose autolink and reference carriers contradict each other.
+     *
+     * @var \SplObjectStorage<\DOMElement, null>
+     */
+    public SplObjectStorage $contradictoryLinkCarriers;
 
     /**
      * The bracket text an ordered task item's checkbox is written as, keyed by
@@ -132,6 +216,8 @@ final class HtmlImportSession
      */
     public array $inlineTypeStack = [];
 
+    public int $nativeInlineDepth = 0;
+
     public int $quoteDepth = 0;
 
     public bool $inCaption = false;
@@ -140,11 +226,31 @@ final class HtmlImportSession
 
     public bool $preserveInlineWhitespace = false;
 
+    /**
+     * @var \SplObjectStorage<\DOMElement, true>
+     */
+    public SplObjectStorage $retainedListTypes;
+
+    /**
+     * @var \SplObjectStorage<\DOMElement, bool>
+     */
+    public SplObjectStorage $consumedExtensionElements;
+
     public function __construct()
     {
+        $this->consumedExtensionElements = new SplObjectStorage();
+        $this->droppedFootnoteLabelCarriers = new SplObjectStorage();
+        $this->droppedReferenceCarriers = new SplObjectStorage();
+        $this->contradictoryLinkCarriers = new SplObjectStorage();
+        $this->endnoteItemLabels = new SplObjectStorage();
+        $this->referencedEndnoteItems = new SplObjectStorage();
+        $this->retainedListTypes = new SplObjectStorage();
+        $this->supFootnoteTargets = new SplObjectStorage();
         $this->pathSiblingIndices = new SplObjectStorage();
         $this->summaryTitles = new SplObjectStorage();
         $this->droppedEmptyElements = new SplObjectStorage();
+        $this->unwrappedSameKindSpans = new SplObjectStorage();
+        $this->unwrappedBareSpans = new SplObjectStorage();
         $this->droppedEmptyHeadings = new SplObjectStorage();
         $this->urlListCarriers = new SplObjectStorage();
         $this->codeLanguageWrappers = new SplObjectStorage();
@@ -153,5 +259,8 @@ final class HtmlImportSession
         $this->mergedDefinitionLists = new SplObjectStorage();
         $this->flattenedSummaryBlocks = new SplObjectStorage();
         $this->tableBlockCells = new SplObjectStorage();
+        $this->foldedCodeSpans = new SplObjectStorage();
+        $this->nativeCodeSpans = new SplObjectStorage();
+        $this->nativeCodeBlocks = new SplObjectStorage();
     }
 }

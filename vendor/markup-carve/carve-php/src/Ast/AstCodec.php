@@ -36,6 +36,7 @@ use MarkupCarve\Carve\Parser\BlockParser;
 use MarkupCarve\Carve\Profile;
 use MarkupCarve\Carve\Renderer\CrossReferenceResolver;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
+use MarkupCarve\Carve\Renderer\TableSpanGrid;
 use MarkupCarve\Carve\Transform\BlockImagePromotion;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
@@ -166,6 +167,7 @@ class AstCodec
         'block_extension.fallback', 'block_extension.name', 'directive.children', 'directive.kind',
         'ruby.pairs', 'section.children', 'small_caps.children',
         'block_quote.children',
+        'cell_wrap.line',
         'citation.key', 'citation.pos', 'citation.suppressAuthor',
         'citation_definition.children', 'citation_definition.key',
         'citation_group.items', 'citation_group.raw',
@@ -251,11 +253,6 @@ class AstCodec
      * @var array<int, array<int, string>>
      */
     private array $tableHeaderAlignments = [];
-
-    /**
-     * @var array<int, array<int, int>>
-     */
-    private array $rowCellColumns = [];
 
     /**
      * The class map WITHOUT the application classes `register()` added.
@@ -1254,17 +1251,25 @@ class AstCodec
     private static function mergeAdjacentText(array $children): array
     {
         $merged = [];
+        $textNode = null;
+        $parts = [];
         foreach ($children as $child) {
-            $previous = $merged !== [] ? array_key_last($merged) : null;
-            $left = $previous !== null ? self::plainTextValue($merged[$previous]) : null;
-            $right = self::plainTextValue($child);
-            if ($previous !== null && $left !== null && $right !== null) {
-                $merged[$previous] = ['type' => 'text', 'value' => $left . $right];
+            $text = self::plainTextValue($child);
+            if ($text !== null) {
+                $textNode ??= $child;
+                $parts[] = $text;
 
                 continue;
             }
-
+            if ($textNode !== null) {
+                $merged[] = count($parts) === 1 ? $textNode : ['type' => 'text', 'value' => implode('', $parts)];
+                $textNode = null;
+                $parts = [];
+            }
             $merged[] = $child;
+        }
+        if ($textNode !== null) {
+            $merged[] = count($parts) === 1 ? $textNode : ['type' => 'text', 'value' => implode('', $parts)];
         }
 
         return $merged;
@@ -1302,6 +1307,15 @@ class AstCodec
     {
         if ($value === [] || $value === null) {
             // Empty children/attrs and an absent value carry nothing either way.
+            return true;
+        }
+
+        // PART 12 §22 reaches the list markers now that the schema calls their
+        // defaults absent (carve#2828). The question below asks the NODE CLASS
+        // for a default, and this engine keeps one `marker` property whose
+        // default is null, so a payload spelling `.` or `-` out would read as a
+        // loss when the re-encode legitimately leaves it out.
+        if ($type === 'list' && (($field === 'delim' && $value === '.') || ($field === 'bulletChar' && $value === '-'))) {
             return true;
         }
 
@@ -1523,7 +1537,7 @@ class AstCodec
      */
     private static function openerKind(Div $node): ?string
     {
-        $classes = $node->getClassList();
+        $classes = $node->getClassEntries();
 
         return ($classes[0] ?? '') === '' ? null : $classes[0];
     }
@@ -1698,36 +1712,39 @@ class AstCodec
     private static function coalesceTextRuns(array $nodes): array
     {
         $out = [];
+        $textNode = null;
+        $parts = [];
         foreach ($nodes as $node) {
-            $previous = $out === [] ? null : $out[count($out) - 1];
-            if (
-                $previous !== null
-                && ($previous['type'] ?? null) === 'text'
-                && ($node['type'] ?? null) === 'text'
-                && is_string($previous['value'] ?? null)
-                && is_string($node['value'] ?? null)
-            ) {
-                $merged = $previous;
-                $merged['value'] = $previous['value'] . $node['value'];
-                // Contiguous only. Two pieces that are not adjacent in the
-                // source join into a value that is not a slice of it at any
-                // offset, and PART 12 §4 rates a span selecting the wrong text
-                // worse than no span at all.
-                $previousPos = $previous['pos'] ?? null;
-                $nodePos = $node['pos'] ?? null;
-                $span = is_array($previousPos) && is_array($nodePos)
-                    ? self::mergedSpan($previousPos, $nodePos)
-                    : null;
-                if ($span === null) {
-                    unset($merged['pos']);
+            if (($node['type'] ?? null) === 'text' && is_string($node['value'] ?? null)) {
+                if ($textNode === null) {
+                    $textNode = $node;
                 } else {
-                    $merged['pos'] = $span;
+                    $previousPos = $textNode['pos'] ?? null;
+                    $nodePos = $node['pos'] ?? null;
+                    $span = is_array($previousPos) && is_array($nodePos)
+                        ? self::mergedSpan($previousPos, $nodePos)
+                        : null;
+                    if ($span === null) {
+                        unset($textNode['pos']);
+                    } else {
+                        $textNode['pos'] = $span;
+                    }
                 }
-                $out[count($out) - 1] = $merged;
+                $parts[] = $node['value'];
 
                 continue;
             }
+            if ($textNode !== null) {
+                $textNode['value'] = implode('', $parts);
+                $out[] = $textNode;
+                $textNode = null;
+                $parts = [];
+            }
             $out[] = $node;
+        }
+        if ($textNode !== null) {
+            $textNode['value'] = implode('', $parts);
+            $out[] = $textNode;
         }
 
         return $out;
@@ -1761,12 +1778,10 @@ class AstCodec
     private function encodeDocument(Document $document): array
     {
         $this->tableHeaderAlignments = [];
-        $this->rowCellColumns = [];
         try {
             return $this->encodeNode($document);
         } finally {
             $this->tableHeaderAlignments = [];
-            $this->rowCellColumns = [];
         }
     }
 
@@ -1816,6 +1831,30 @@ class AstCodec
         $encoded = ['type' => $type];
         foreach (self::encodingProperties(self::reflectNode($node::class), $type) as [$property, $field, $default, $required]) {
             $value = $property->isInitialized($node) ? $property->getValue($node) : null;
+            if ($type === 'table' && $field === 'separatorWidths' && $value !== null) {
+                $arrayIsListFunction = function (array $array): bool {
+                    if (function_exists('array_is_list')) {
+                        return array_is_list($array);
+                    }
+                    if ($array === []) {
+                        return true;
+                    }
+                    $current_key = 0;
+                    foreach ($array as $key => $noop) {
+                        if ($key !== $current_key) {
+                            return false;
+                        }
+                        ++$current_key;
+                    }
+                    return true;
+                };
+                if (
+                    !is_array($value) || $value === [] || !$arrayIsListFunction($value)
+                    || array_filter($value, static fn (mixed $width): bool => !is_int($width) || $width < 1) !== []
+                ) {
+                    continue;
+                }
+            }
 
             // Omit a field only when it holds the node's own default. Omitting
             // every null/[]/false instead would lose information wherever the
@@ -1836,7 +1875,7 @@ class AstCodec
             if (
                 $field === 'align'
                 && $node instanceof TableCell
-                && !$node->isHeader()
+                && !$node->hasExplicitAlignment()
                 && $this->inheritsColumnAlignment($node)
             ) {
                 continue;
@@ -1844,7 +1883,6 @@ class AstCodec
             if (
                 $field === 'valign'
                 && $node instanceof TableCell
-                && !$node->isHeader()
                 && !$node->hasExplicitVerticalAlignment()
             ) {
                 continue;
@@ -1982,6 +2020,13 @@ class AstCodec
      * Both are AUTHOR-CHOICE fields under PART 11 §6, and §11 makes them
      * semantic: a sibling item with a different delimiter starts a NEW list.
      *
+     * NEITHER IS PUBLISHED AT ITS DEFAULT (carve#2828). The schema calls
+     * `delim: "."` and `bulletChar: "-"` absent, so writing them would publish
+     * two legal trees for one document and leave a consumer comparing engines
+     * or versions to guess which it holds. This engine still keeps the
+     * character internally - the formatter reproduces it - and drops it on the
+     * way out, the same place the ordered rename happens.
+     *
      * @param array<string, mixed> $encoded
      *
      * @return array<string, mixed>
@@ -1991,13 +2036,20 @@ class AstCodec
         if (($encoded['type'] ?? null) !== 'list' || !array_key_exists('bulletChar', $encoded)) {
             return $encoded;
         }
+
+        $marker = $encoded['bulletChar'];
         if (($encoded['ordered'] ?? false) !== true) {
+            if ($marker === '-') {
+                unset($encoded['bulletChar']);
+            }
+
             return $encoded;
         }
 
-        $marker = $encoded['bulletChar'];
         unset($encoded['bulletChar']);
-        $encoded['delim'] = $marker;
+        if ($marker !== '.') {
+            $encoded['delim'] = $marker;
+        }
 
         return $encoded;
     }
@@ -2280,7 +2332,7 @@ class AstCodec
                 // because that slot arrives in the wire's `order` and is
                 // restored below.
                 $order = $node->getAttributeOrder();
-                $classes = $node->getClassList();
+                $classes = $node->getClassEntries();
                 if (!in_array($kind, $classes, true)) {
                     array_unshift($classes, $kind);
                 }
@@ -2346,55 +2398,63 @@ class AstCodec
             return;
         }
 
-        if ($node instanceof TableRow) {
-            // The reference has no row flag: a header row is one whose cells are
-            // header cells, so recompute rather than invent a field. PART 11 §10n
-            // gives a placeholder to the cell whose span covers it, so its own
-            // flag does not vote.
-            $cells = array_filter(
-                $node->getChildren(),
-                static fn ($cell): bool => !$cell instanceof TableCell || $cell->getSpanMarker() === null,
-            );
-            $allHeaders = $cells !== [];
-            foreach ($cells as $cell) {
-                if (!$cell instanceof TableCell || !$cell->isHeader()) {
-                    $allHeaders = false;
-
-                    break;
-                }
-            }
-            self::writeProperty($node, 'isHeader', $allHeaders);
-        }
-
         if ($node instanceof Table) {
-            // A column's alignment is on the wire ONCE, on the header cells,
-            // because that is where the delimiter row declares it (carve#784).
-            // This engine's renderer aligns each body cell from its own node,
-            // so the column's value is copied back down here - the same
-            // recomputation a consumer performs, rather than a field the
-            // reference does not have.
+            // The reference has no row flag: a header row owns a cell that is
+            // not a placeholder, and every cell it owns is a header cell. A
+            // placeholder the T5 walk resolves belongs to the cell covering it,
+            // so it does not vote; a blocked one is a cell the row owns and
+            // votes with its own flag (carve#3047).
+            $rows = array_values(array_filter($node->getChildren(), static fn ($row): bool => $row instanceof TableRow));
+            foreach (TableSpanGrid::resolve($node) as $index => $gridRow) {
+                $owned = array_filter($gridRow, static fn (array $entry): bool => !$entry['skip']);
+                $allHeaders = array_filter($owned, static fn (array $entry): bool => $entry['cell']->getSpanMarker() === null) !== [];
+                foreach ($owned as $entry) {
+                    if (!$entry['cell']->isHeader()) {
+                        $allHeaders = false;
+
+                        break;
+                    }
+                }
+                self::writeProperty($rows[$index], 'isHeader', $allHeaders);
+            }
+
+            // Each header-row marker updates its column. Later header cells
+            // without a marker and body cells inherit the last value.
             $columns = [];
             $verticalColumns = [];
             foreach ($node->getChildren() as $row) {
                 if (!$row instanceof TableRow || !$row->isHeader()) {
-                    continue;
+                    break;
                 }
                 $index = 0;
                 foreach ($row->getChildren() as $cell) {
                     if ($cell instanceof TableCell) {
-                        $columns[$index] = $cell->getAlignment();
-                        $verticalColumns[$index] = $cell->getVerticalAlignment();
+                        if ($cell->getAlignment() === TableCell::ALIGN_DEFAULT && isset($columns[$index])) {
+                            self::writeProperty($cell, 'alignment', $columns[$index]);
+                        }
+                        if ($cell->getVerticalAlignment() === TableCell::VALIGN_DEFAULT && isset($verticalColumns[$index])) {
+                            $cell->setVerticalAlignment($verticalColumns[$index], false);
+                        }
+                        if ($cell->getAlignment() !== TableCell::ALIGN_DEFAULT) {
+                            $columns[$index] = $cell->getAlignment();
+                        }
+                        if ($cell->getVerticalAlignment() !== TableCell::VALIGN_DEFAULT) {
+                            $verticalColumns[$index] = $cell->getVerticalAlignment();
+                        }
                         $index++;
                     }
                 }
-
-                break;
             }
-            if ($columns !== []) {
+            if ($columns !== [] || $verticalColumns !== []) {
+                $inHeadRows = true;
                 foreach ($node->getChildren() as $row) {
-                    if (!$row instanceof TableRow || $row->isHeader()) {
+                    if (!$row instanceof TableRow) {
                         continue;
                     }
+                    if ($inHeadRows && $row->isHeader()) {
+                        continue;
+                    }
+                    $inHeadRows = false;
                     $index = 0;
                     foreach ($row->getChildren() as $cell) {
                         if (!$cell instanceof TableCell) {
@@ -2414,12 +2474,7 @@ class AstCodec
     }
 
     /**
-     * True when a body cell's alignment is its COLUMN's, taken from the header
-     * row, rather than one the author wrote on the cell itself.
-     *
-     * A cell with no header row above it inherits nothing - a headerless table
-     * carries its alignment on the cells that state it, which is where the
-     * author wrote it.
+     * Whether a cell's alignment came from a preceding head-row marker.
      */
     private function inheritsColumnAlignment(TableCell $cell): bool
     {
@@ -2439,37 +2494,32 @@ class AstCodec
         $tableId = spl_object_id($table);
         if (!isset($this->tableHeaderAlignments[$tableId])) {
             $alignments = [];
+            $columns = [];
+            $inHeadRows = true;
             foreach ($table->getChildren() as $candidate) {
-                if (!$candidate instanceof TableRow || !$candidate->isHeader()) {
+                if (!$candidate instanceof TableRow) {
                     continue;
                 }
+                if (!$candidate->isHeader()) {
+                    $inHeadRows = false;
+                }
+                $column = 0;
                 foreach ($candidate->getChildren() as $headerCell) {
                     if ($headerCell instanceof TableCell) {
-                        $alignments[] = $headerCell->getAlignment();
+                        if (isset($columns[$column]) && !$headerCell->hasExplicitAlignment()) {
+                            $alignments[spl_object_id($headerCell)] = $columns[$column];
+                        }
+                        if ($inHeadRows && $headerCell->hasExplicitAlignment()) {
+                            $columns[$column] = $headerCell->getAlignment();
+                        }
+                        $column++;
                     }
                 }
-
-                break;
             }
             $this->tableHeaderAlignments[$tableId] = $alignments;
         }
-        $alignments = $this->tableHeaderAlignments[$tableId];
-        if ($alignments === []) {
-            return false;
-        }
-        $rowId = spl_object_id($row);
-        if (!isset($this->rowCellColumns[$rowId])) {
-            $columns = [];
-            foreach ($row->getChildren() as $sibling) {
-                if ($sibling instanceof TableCell) {
-                    $columns[spl_object_id($sibling)] = count($columns);
-                }
-            }
-            $this->rowCellColumns[$rowId] = $columns;
-        }
-        $column = $this->rowCellColumns[$rowId][spl_object_id($cell)] ?? null;
 
-        return $column !== null && ($alignments[$column] ?? null) === $cell->getAlignment();
+        return ($this->tableHeaderAlignments[$tableId][spl_object_id($cell)] ?? null) === $cell->getAlignment();
     }
 
     /**
@@ -2844,6 +2894,9 @@ class AstCodec
             $wire['classes'] = $classes;
         }
         [$attrs, $order] = self::attrsFromWire($wire);
+        if ($this->decodeImporterHints && $node instanceof Heading && array_key_exists('id', $attrs) && !in_array('#id', $order, true)) {
+            array_unshift($order, '#id');
+        }
         if ($this->decodeImporterHints) {
             foreach ($attrs as $name => $value) {
                 if (!str_starts_with($name, "\0carve-") || !is_string($value)) {

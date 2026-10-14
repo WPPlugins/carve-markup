@@ -243,18 +243,19 @@ final class StringUtil
      * extending the marker length as needed.
      *
      * @param string $content The content that will be fenced
-     * @param int $minTicks Minimum number of backticks (1 for inline, 3 for blocks)
+     * @param int $minTicks Minimum fence length (1 for inline, 3 for blocks)
+     * @param string $marker Fence character
      *
      * @return string Safe fence marker
      */
-    public static function findSafeCodeFence(string $content, int $minTicks = 1): string
+    public static function findSafeCodeFence(string $content, int $minTicks = 1, string $marker = '`'): string
     {
         $maxRun = 0;
         $currentRun = 0;
         $length = strlen($content);
 
         for ($i = 0; $i < $length; $i++) {
-            if ($content[$i] === '`') {
+            if ($content[$i] === $marker) {
                 $currentRun++;
                 if ($currentRun > $maxRun) {
                     $maxRun = $currentRun;
@@ -266,20 +267,32 @@ final class StringUtil
             $currentRun = 0;
         }
 
-        return str_repeat('`', max($minTicks, $maxRun + 1));
+        return str_repeat($marker, max($minTicks, $maxRun + 1));
     }
 
     /**
-     * Escape string for safe HTML output (attributes and text content)
+     * Escape a string for HTML TEXT CONTENT, quotes included.
      *
-     * Escapes <, >, &, and quotes. Also converts literal NBSP and the internal
-     * nbsp placeholder (U+E000) to &nbsp; entity.
+     * Escapes <, >, &, and quotes, and rewrites a no-break space to `&nbsp;`.
+     * PART 10 §2 scopes that rewrite to text content, so an ATTRIBUTE VALUE
+     * takes escapeHtmlAttribute() instead.
      */
     public static function escapeHtml(string $value): string
     {
         $escaped = htmlspecialchars($value, ENT_QUOTES | ENT_HTML5, 'UTF-8');
 
         return str_replace("\u{00A0}", '&nbsp;', $escaped);
+    }
+
+    /**
+     * Escape a string for an HTML ATTRIBUTE VALUE.
+     *
+     * PART 10 §2 allows `&nbsp;` as the one entity beyond the three, and only
+     * in text content, so a no-break space survives here as itself.
+     */
+    public static function escapeHtmlAttribute(string $value): string
+    {
+        return htmlspecialchars($value, ENT_QUOTES | ENT_HTML5, 'UTF-8');
     }
 
     public static function visibleWidth(string $value): int

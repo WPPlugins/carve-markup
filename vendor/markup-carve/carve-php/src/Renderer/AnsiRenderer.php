@@ -21,6 +21,7 @@ use MarkupCarve\Carve\Node\Block\FigureGroup;
 use MarkupCarve\Carve\Node\Block\Footnote;
 use MarkupCarve\Carve\Node\Block\Heading;
 use MarkupCarve\Carve\Node\Block\LineBlock;
+use MarkupCarve\Carve\Node\Block\LinkReferenceDefinition;
 use MarkupCarve\Carve\Node\Block\ListBlock;
 use MarkupCarve\Carve\Node\Block\ListItem;
 use MarkupCarve\Carve\Node\Block\Paragraph;
@@ -28,10 +29,12 @@ use MarkupCarve\Carve\Node\Block\RawBlock;
 use MarkupCarve\Carve\Node\Block\Section;
 use MarkupCarve\Carve\Node\Block\Table;
 use MarkupCarve\Carve\Node\Block\TableCell;
+use MarkupCarve\Carve\Node\Block\TableRow;
 use MarkupCarve\Carve\Node\Block\ThematicBreak;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Node\Inline\Abbreviation;
 use MarkupCarve\Carve\Node\Inline\CaptionNumber;
+use MarkupCarve\Carve\Node\Inline\CellWrap;
 use MarkupCarve\Carve\Node\Inline\CitationGroup;
 use MarkupCarve\Carve\Node\Inline\Code;
 use MarkupCarve\Carve\Node\Inline\CriticComment;
@@ -70,7 +73,9 @@ use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Renderer\Utility\AbbreviationBudgetTrait;
 use MarkupCarve\Carve\Renderer\Utility\ConsumedAbbreviationDefinitions;
 use MarkupCarve\Carve\Renderer\Utility\DerivedLabelTrait;
+use MarkupCarve\Carve\Renderer\Utility\DocumentRenderOrder;
 use MarkupCarve\Carve\Renderer\Utility\DocumentSentinels;
+use MarkupCarve\Carve\Renderer\Utility\ReferencedLinkDefinitions;
 use MarkupCarve\Carve\Renderer\Utility\TableCellBlockFlattener;
 use MarkupCarve\Carve\Util\StringUtil;
 
@@ -98,7 +103,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      */
     protected function renderSmartPunctuation(SmartPunctuation $node): string
     {
-        if ($this->smartTypography === SmartTypographyMode::Source) {
+        if ($this->smartTypography->usesSource($node->getKind())) {
             return $node->getContent();
         }
 
@@ -402,6 +407,11 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected HeadingIdTracker $headingIdTracker;
 
+    /**
+     * @var array<string, true>
+     */
+    protected array $referencedLinkDefinitions = [];
+
     protected int $renderDepth = 0;
 
     /**
@@ -573,6 +583,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     public function render(Document $document): string
     {
         $this->headingIdTracker->reset();
+        $this->referencedLinkDefinitions = ReferencedLinkDefinitions::labels($document);
         $this->resetExpansionBudgetForDocument($document);
         (new CrossReferenceResolver())->resolve($document, $this->headingIdTracker);
         // PART 11 §10f: a definition line can be written ABOVE the occurrence
@@ -581,11 +592,13 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // body has said which expansions it actually emitted.
         $this->emittedAbbreviationExpansions = [];
         $this->deferredAbbreviationDefinitions = [];
-        $this->abbreviationDefinitionSentinel = DocumentSentinels::pick(
-            DocumentSentinels::collectStrings($document),
-            1,
-            self::ABBREVIATION_SENTINEL_FIRST,
-        )[0];
+        $this->abbreviationDefinitionSentinel = ConsumedAbbreviationDefinitions::hasDefinitionNodes($document)
+            ? DocumentSentinels::pickRenderMarkers(
+                DocumentSentinels::collectStrings($document),
+                1,
+                self::ABBREVIATION_SENTINEL_FIRST,
+            )[0]
+            : '';
 
         // The definition renders WHERE IT WAS WRITTEN, from its node, because the
         // dispatch has an arm for it. This used to place the whole set at one end
@@ -645,6 +658,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 // rendered output moving on a tree change that must not move it
                 // (markup-carve/carve#1276).
                 $node instanceof CitationDefinition => '',
+                $node instanceof LinkReferenceDefinition => $this->renderLinkReferenceDefinition($node),
                 $node instanceof FigureGroup => $this->renderFigureGroup($node),
                 $node instanceof Figure => $this->renderFigure($node),
                 $node instanceof RawBlock => $this->renderRawBlock($node),
@@ -686,6 +700,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 $node instanceof HardBreak => "\n",
                 $node instanceof NonBreakingSpace => "\0",
                 $node instanceof SoftBreak => $this->softBreakMode === SoftBreakMode::Space ? ' ' : "\n",
+                $node instanceof CellWrap => $node->visibleText(),
                 $node instanceof Superscript => $this->renderSuperscript($node),
                 $node instanceof Subscript => $this->renderSubscript($node),
                 $node instanceof Highlight => $this->renderHighlight($node),
@@ -693,7 +708,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 $node instanceof Delete => $this->renderDelete($node),
                 $node instanceof Substitution => $this->renderSubstitution($node),
                 $node instanceof Ruby => $this->renderRuby($node),
-                $node instanceof CriticComment => $this->stripControls($node->getContent()),
+                $node instanceof CriticComment => $this->renderCriticComment($node),
                 $node instanceof Span => $this->renderSpan($node),
                 $node instanceof Math => $this->renderMath($node),
                 $node instanceof Symbol => $this->renderSymbol($node),
@@ -755,11 +770,18 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected function renderChildren(Node $node): string
     {
         $output = '';
-        foreach ($node->getChildren() as $child) {
+        foreach ($node instanceof Document ? DocumentRenderOrder::children($node) : $node->getChildren() as $child) {
             $output .= $this->renderNode($child);
         }
 
         return $output;
+    }
+
+    protected function renderCriticComment(CriticComment $node): string
+    {
+        $this->recordEditorialCommentFlattened($node);
+
+        return $this->stripControls($node->getContent());
     }
 
     protected function renderRuby(Ruby $node): string
@@ -778,6 +800,17 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
 
         return $out;
+    }
+
+    protected function renderLinkReferenceDefinition(LinkReferenceDefinition $node): string
+    {
+        if (isset($this->referencedLinkDefinitions[ReferencedLinkDefinitions::definitionKey($node)])) {
+            return '';
+        }
+
+        $href = $this->stripControls($this->blankDeniedDestination($node->getHref(), self::DESTINATION_SINK_LINK, $node));
+
+        return $this->style(rtrim($this->stripControls(ReferencedLinkDefinitions::line($node, $href, true)), "\n"), self::DIM) . "\n\n";
     }
 
     /**
@@ -813,6 +846,9 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         return $parent !== null
             && !$parent instanceof Paragraph
             && !$parent instanceof Heading
+            && !$parent instanceof DefinitionTerm
+            && !$parent instanceof Caption
+            && !($parent instanceof TableCell && !$parent->hasBlockContent())
             && !$parent instanceof InlineNode;
     }
 
@@ -1069,11 +1105,26 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $node,
             fn (TableCell $cell): array => [
                 'content' => trim($this->renderChildren($cell->hasBlockContent() ? TableCellBlockFlattener::flatten($cell) : $cell), StringUtil::TRIMMABLE_WHITESPACE),
-                'isHeader' => $cell->isHeader(),
             ],
         );
 
-        foreach ($layout['rows'] as $row) {
+        $headerRows = [];
+        foreach ($node->getChildren() as $tableRow) {
+            if (!$tableRow instanceof TableRow) {
+                continue;
+            }
+            $cellCount = 0;
+            $allHeaders = true;
+            foreach ($tableRow->getChildren() as $tableCell) {
+                if ($tableCell instanceof TableCell) {
+                    $cellCount++;
+                    $allHeaders = $allHeaders && $tableCell->isHeader();
+                }
+            }
+            $headerRows[] = $cellCount > 0 && $allHeaders;
+        }
+
+        foreach ($layout['rows'] as $rowIndex => $row) {
             $cells = [];
             foreach ($row['cells'] as $colIndex => $cell) {
                 $isGenuine = is_array($cell) && isset($cell['content']) && is_string($cell['content']);
@@ -1082,7 +1133,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 $colWidths[$colIndex] = max($colWidths[$colIndex] ?? 0, $width);
                 $cells[] = [
                     'content' => $content,
-                    'isHeader' => $row['isHeader'],
+                    'isHeader' => $headerRows[$rowIndex] ?? false,
                 ];
             }
             $rows[] = $cells;
@@ -1372,7 +1423,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     {
         // Show raw blocks dimmed
         $format = $this->stripControls($node->getFormat());
-        $content = $this->stripControls($node->getContent());
+        $content = $this->stripControls($node->getPassthroughContent());
 
         return $this->style('[raw:' . $format . '] ' . $content, self::DIM) . "\n\n";
     }

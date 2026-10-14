@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Renderer;
 
+use MarkupCarve\Carve\Renderer\Utility\HeadingRawCodeTracker;
+
 /**
  * Per-render mutable state for HtmlRenderer.
  */
@@ -15,6 +17,13 @@ class RenderContext
      * @var array<string, int>
      */
     public array $footnoteRefCounts = [];
+
+    /**
+     * The id each reference to a footnote rendered with, in reference order.
+     *
+     * @var array<string, array<int, string>>
+     */
+    public array $footnoteRefIds = [];
 
     public HeadingIdTracker $headingIdTracker;
 
@@ -36,6 +45,11 @@ class RenderContext
     public int $footnoteCounter = 0;
 
     public int $admonitionCounter = 0;
+
+    /**
+     * Open raw code tags while rendering one heading.
+     */
+    public ?HeadingRawCodeTracker $headingRawCodeTracker = null;
 
     /**
      * Collected footnote nodes for rendering at end.
@@ -95,11 +109,14 @@ class RenderContext
     public function reset(): void
     {
         $this->footnoteRefCounts = [];
+        $this->footnoteRefIds = [];
         $this->headingIdTracker->reset();
         $this->footnoteNumbers = [];
         $this->pendingFootnoteLabels = [];
         $this->footnoteCounter = 0;
         $this->admonitionCounter = 0;
+        $this->headingRawCodeTracker?->invalidate();
+        $this->headingRawCodeTracker = null;
         $this->collectedFootnotes = [];
         $this->inlineFootnoteRenderers = [];
         $this->documentHasNote = false;

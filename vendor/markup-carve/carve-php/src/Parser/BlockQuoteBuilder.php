@@ -38,8 +38,8 @@ final class BlockQuoteBuilder
      * @param \Closure(string, array{type: string, content: string, attributesWidth?: int}): (int) $listMarkerWidthCallback
      * @param \Closure(int, int): (bool) $markerSitsAtColumnCallback
      * @param \Closure(\MarkupCarve\Carve\Node\Node, array<string>, int, array<int, int>|null, bool, bool): (void) $parseBlocksCallback
-     * @param \Closure(array<string>, int, int, string, int, array<string, array{from:int, end:int, maxRun:int}>, int): (bool) $quotedCodeFenceHasCloserCallback
-     * @param \Closure(array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null}}, string): (bool) $trackWrappedAttributeRunCallback
+     * @param \Closure(array<string>, int, int, string, int, array<string, array{from:int, end:int, maxRun:int, inlineBoundary:bool, inlineChecked:bool}>, int, bool): (bool) $quotedCodeFenceHasCloserCallback
+     * @param \Closure(array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}}, string): (bool) $trackWrappedAttributeRunCallback
      * @param (\Closure(array<string>, int): (int))|null $blockQuoteLazyExtentEndCallback
      */
     public function __construct(
@@ -124,10 +124,17 @@ final class BlockQuoteBuilder
                 continue;
             }
 
-            if (!$state['paragraphOpen'] || $this->endsBlockQuote($line, true, $lines, $j)) {
+            if (
+                !$state['paragraphOpen']
+                || (($this->getListParser)()->parseListItemMarker(ltrim($line, " \t")) !== null
+                    && $this->lastQuoteLineIsBareTerm([$lines[$end]]))
+                || ($state['colonClaims'][array_key_last($state['colonClaims']) ?? 0]['literal'] ?? false)
+                || $this->endsBlockQuote($line, true, $lines, $j)
+            ) {
                 break;
             }
 
+            $state['colonClaims'] = array_values(array_filter($state['colonClaims'], static fn (array $claim): bool => $claim['body']));
             $end = $j;
         }
 
@@ -228,12 +235,43 @@ final class BlockQuoteBuilder
         $lazyState = self::initialBlockQuoteLazyState();
         $codeCloserMemo = [];
 
-        $innerLines[] = $content;
-        $innerLineMap[] = $this->sourceLineFor($start);
-        $this->trackBlockQuoteLazyState($content, $lazyState, $lines, $start, $codeCloserMemo);
-
         $i = $start + 1;
         $count = count($lines);
+        $nestedFirstBlock = preg_match('/^(?:> )+\+[ \t]*$/D', $content) === 1
+            && isset($lines[$i]) && !IndentationHelper::isBlankLine($lines[$i])
+            && IndentationHelper::getLeadingColumns($lines[$i]) === 0
+            && $this->blockQuoteLineContent($lines[$i]) === null;
+        $firstBlock = trim($content, " \t") === '+' && isset($lines[$i])
+            && !IndentationHelper::isBlankLine($lines[$i])
+            && IndentationHelper::getLeadingColumns($lines[$i]) === 0
+            && $this->blockQuoteLineContent($lines[$i]) === null;
+        if ($firstBlock) {
+            [$i, $innerLines, $rawLineMap] = $this->attachedFlushLeftBlock($lines, $i, $count);
+            $innerLineMap = array_map(fn (int $raw): int => $this->sourceLineFor($raw), $rawLineMap);
+            $firstBlock = $innerLines !== [];
+        }
+        if (!$firstBlock) {
+            $innerLines[] = $content;
+            $innerLineMap[] = $this->sourceLineFor($start);
+            $this->trackBlockQuoteLazyState($content, $lazyState, $lines, $start, $codeCloserMemo);
+            if ($nestedFirstBlock) {
+                [$end, $attached, $attachedLineMap] = $this->attachedFlushLeftBlock($lines, $i, $count);
+                foreach ($attached as $index => $attachedLine) {
+                    $innerLines[] = $attachedLine;
+                    $innerLineMap[] = $this->sourceLineFor($attachedLineMap[$index]);
+                }
+                if ($attached !== []) {
+                    $innerLines[] = '';
+                    $innerLineMap[] = -1;
+                    $lazyState['paragraphOpen'] = false;
+                }
+                $i = $end;
+            }
+        } else {
+            $innerLines[] = '';
+            $innerLineMap[] = -1;
+            $lazyState['paragraphOpen'] = false;
+        }
 
         while ($i < $count) {
             $currentLine = $lines[$i];
@@ -289,8 +327,15 @@ final class BlockQuoteBuilder
                 $i++;
             } elseif (
                 $lazyState['paragraphOpen']
+                && !(($this->getListParser)()->parseListItemMarker(ltrim($currentLine, " \t")) !== null
+                    && $this->lastQuoteLineIsBareTerm($innerLines))
+                && !(preg_match(BlockGrammar::DEFINITION_BODY_PATTERN, ltrim($currentLine, " \t")) === 1
+                    && $this->lastQuoteLineIsATerm($innerLines))
+                && !(($lazyState['colonClaims'][array_key_last($lazyState['colonClaims']) ?? 0]['literal'] ?? false)
+                    && ($lazyState['colonClaims'][array_key_last($lazyState['colonClaims']) ?? 0]['base'] ?? 0) > 0)
                 && !$this->endsBlockQuote($currentLine, $lazyState['paragraphOpen'], $lines, $i)
             ) {
+                $lazyState['colonClaims'] = array_values(array_filter($lazyState['colonClaims'], static fn (array $claim): bool => $claim['body']));
                 // Lazy continuation only extends an OPEN paragraph (djot rule).
                 // A non-">" line inside an open code fence/comment, or after a
                 // block that left no open paragraph (a just-opened div, a closed
@@ -302,7 +347,11 @@ final class BlockQuoteBuilder
                 // table, or other closed block there is no paragraph to fold
                 // into, so the list marker ENDS the quote and starts a sibling
                 // list (endsBlockQuote() handles this via paragraphOpen).
-                $innerLines[] = $currentLine;
+                // Framed, so a nested item's open paragraph takes it as text
+                // too (`CARVE-P0-009`).
+                $innerLines[] = ($this->getListParser)()->parseListItemMarker(ltrim($currentLine, " \t")) !== null
+                    ? BlockGrammar::LAZY_FRAME . ltrim($currentLine, " \t")
+                    : $currentLine;
                 $lazySourceLine = $this->sourceLineFor($i);
                 $innerLineMap[] = $lazySourceLine;
                 $this->state->session->blockQuoteLazySourceLines[$lazySourceLine] = true;
@@ -340,27 +389,55 @@ final class BlockQuoteBuilder
      * Track a fence at or beyond a quoted host's content column.
      *
      * @param string $content
-     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null}} $state
+     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}} $state
      * @param array<string> $lines
      * @param int $index
-     * @param array<string, array{from:int, end:int, maxRun:int}> $memo
+     * @param array<string, array{from:int, end:int, maxRun:int, inlineBoundary:bool, inlineChecked:bool}> $memo
      */
     public function trackQuotedHostFence(string $content, array &$state, array $lines, int $index, array &$memo): bool
     {
         $state['hosts'] ??= ['columns' => [0], 'markers' => [], 'kinds' => [], 'fence' => null, 'pending' => null];
         $host = &$state['hosts'];
+        $afterComment = $host['commentBoundary'] ?? false;
+        unset($host['commentBoundary']);
+        $afterLiteral = isset($host['inlineFenceLines']);
+        $closedLiteralColumn = $host['closedLiteralColumn'] ?? 0;
+        unset($host['closedLiteralColumn']);
+        $inlineFenceLines = $host['inlineFenceLines'] ?? [];
+        unset($host['inlineFenceLines']);
         $column = IndentationHelper::getLeadingColumns($content);
         $text = ltrim($content, " \t");
+        // A line below a note's body column releases it. A later heading at
+        // that column must not close the paragraph of a different host.
+        foreach ($host['kinds'] as $hostIndex => $kind) {
+            if ($kind === 'note' && $text !== '' && $column < $host['columns'][$hostIndex + 1]) {
+                $host['noteBodyBroken'][$hostIndex] = true;
+            }
+        }
+        if ($text === '') {
+            // Blanks inside opaque spans or before the colon owner also make
+            // this quoted body ineligible for the narrow inline handoff.
+            $host['paragraphBoundary'] = true;
+            foreach ($state['colonClaims'] as &$claim) {
+                $claim['paragraphBoundary'] = true;
+            }
+            unset($claim);
+        }
         if ($host['fence'] !== null) {
             $fence = $host['fence'];
             if ($text !== '' && $column < $fence['base']) {
                 $host['fence'] = null;
             } else {
                 if (
-                    ($column === $fence['column'] || $column === $fence['base'])
-                    && ($this->getFencedBlockParser)()->isCodeFenceCloser($text, $fence['char'], $fence['length'])
+                    ($fence['column'] < 0 || $column === $fence['column'] || $column === $fence['base'])
+                    && ($fence['char'] === '%'
+                        ? ($this->getFencedBlockParser)()->isFencedCommentCloser($text, $fence['length'])
+                        : ($this->getFencedBlockParser)()->isCodeFenceCloser($text, $fence['char'], $fence['length']))
                 ) {
                     $host['fence'] = null;
+                    if ($fence['char'] === '%') {
+                        $host['commentBoundary'] = $column < $host['columns'][array_key_last($host['columns'])];
+                    }
                 }
                 $state['paragraphOpen'] = false;
 
@@ -368,14 +445,206 @@ final class BlockQuoteBuilder
             }
         }
         if ($text === '') {
+            if ($host['markers'] === []) {
+                unset($host['initialMarkerColumn']);
+            }
+            // An inline run does not reach across a blank. A colon body
+            // keeps its own reading of an over-indented run.
+            if ($state['colonClaims'] === []) {
+                $host['pending'] = null;
+            }
+
             return false;
         }
+        $heldColon = $state['colonClaims'][array_key_last($state['colonClaims']) ?? 0] ?? null;
+        if (
+            str_starts_with($text, '%%')
+            && ($this->getFencedBlockParser)()->parseFencedCommentOpener($text) === null
+            && $heldColon !== null
+            && (!$heldColon['literal'] || $column < ($heldColon['base'] ?? $heldColon['column']))
+        ) {
+            $state['paragraphOpen'] = false;
+
+            return true;
+        }
+        if (
+            $heldColon !== null && $heldColon['literal']
+            && $column < ($heldColon['base'] ?? $heldColon['column'])
+        ) {
+            array_pop($state['colonClaims']);
+            $state['paragraphOpen'] = false;
+            $comment = ($this->getFencedBlockParser)()->parseFencedCommentOpener($text);
+            if ($comment !== null && $this->hasClosingCommentFenceAheadInBlockQuote($lines, $index, $comment['length'])) {
+                return false;
+            }
+        }
+        unset($heldColon);
+        $paragraph = $state['paragraphOpen'];
+        if (
+            $afterComment && ($host['kinds'][array_key_last($host['kinds']) ?? 0] ?? null) === 'item'
+            && $column > 0 && $column < $host['columns'][array_key_last($host['columns'])]
+            && (
+                $this->advanceTrailingState(new TrailingBlockState(), $text, true)->openParagraph
+                || ($this->getListParser)()->parseListItemMarker($text) !== null
+                || $column < ($host['columns'][1] ?? 0)
+                || ($state['colonClaims'] !== [] && ($this->getFencedBlockParser)()->isCodeFenceHead($text, 0))
+            )
+        ) {
+            $state['paragraphOpen'] = true;
+
+            return true;
+        }
+        $leftOfOutermost = $host['markers'] !== [] && $column < min($host['markers']);
+        $lazyMarker = false;
+        if ($paragraph && !$leftOfOutermost && ($this->getListParser)()->parseListItemMarker($text) !== null) {
+            $structuralMarker = false;
+            foreach ($host['markers'] as $i => $markerColumn) {
+                $structuralMarker = $structuralMarker || ($column <= $markerColumn && $column >= $host['columns'][$i]);
+            }
+            $lazyMarker = !$structuralMarker && $column < $host['columns'][array_key_last($host['columns'])];
+        }
+        $foldedText = $paragraph
+            && (($this->getListParser)()->parseListItemMarker($text) === null || $lazyMarker)
+            && !$this->endsBlockQuote($content, true, $lines, $index);
+        foreach ($host['kinds'] as $hostIndex => $kind) {
+            if (
+                $kind === 'note' && !($host['noteBodyBroken'][$hostIndex] ?? false)
+                && $column === $host['columns'][$hostIndex + 1]
+                && (preg_match('/^#{1,6} .*' . StringUtil::NON_WHITESPACE_CLASS . '/', $text) === 1
+                    || ($this->getTableParser)()->isTableRow($text))
+            ) {
+                $foldedText = false;
+
+                break;
+            }
+        }
+        // A fence with a closer at its own column interrupts the paragraph of
+        // a deeper host it no longer reaches (`CARVE-P0-014`); it is not text.
+        if ($foldedText && $column < $host['columns'][array_key_last($host['columns'])] && ($text[0] === '`' || $text[0] === '~')) {
+            $run = ($this->getFencedBlockParser)()->parseRawBlockOpener($text)
+                ?? ($this->getFencedBlockParser)()->parseCodeFenceOpener($text);
+            // The closer may also sit at the content column of the host the
+            // fence lands in.
+            $owner = 0;
+            foreach ($host['columns'] as $hostColumn) {
+                $owner = $hostColumn <= $column ? max($owner, $hostColumn) : $owner;
+            }
+            if (
+                $run !== null
+                && (
+                    $this->quotedCodeFenceHasCloser($lines, $index, $state['innerDepth'] + 1, $run['char'] ?? $run['fence'][0], $run['length'], $memo, $column)
+                    || ($owner > 0 && $owner < $column && $this->quotedCodeFenceHasCloser($lines, $index, $state['innerDepth'] + 1, $run['char'] ?? $run['fence'][0], $run['length'], $memo, $owner))
+                )
+            ) {
+                $foldedText = false;
+            }
+        }
+        $lazyMarker = $lazyMarker && $foldedText;
+        while (
+            $state['colonClaims'] !== []
+            && $column < ($state['colonClaims'][array_key_last($state['colonClaims'])]['base'] ?? $state['colonClaims'][array_key_last($state['colonClaims'])]['column'])
+            && !($foldedText && $state['colonClaims'][array_key_last($state['colonClaims'])]['body'])
+        ) {
+            array_pop($state['colonClaims']);
+        }
+        $colon = $state['colonClaims'][array_key_last($state['colonClaims']) ?? 0] ?? null;
+        if (
+            $colon !== null
+            && ($column === $colon['column'] || $column === ($colon['base'] ?? $colon['column']))
+            && ($this->getFencedBlockParser)()->isDivFenceCloser($text, $colon['length'])
+        ) {
+            if ($colon['literal']) {
+                // A plain payload line cannot lend the next fence an inline
+                // pairing claim once this line block closes.
+                if (!($colon['plainBeforeFence'] ?? false)) {
+                    $host['inlineFenceLines'] = $colon['inlineFenceLines'] ?? [];
+                }
+                $host['closedLiteralColumn'] = $colon['column'];
+            }
+            array_pop($state['colonClaims']);
+            $state['paragraphOpen'] = false;
+
+            return true;
+        }
+        if ($colon !== null && $colon['literal']) {
+            // A paired comment in the literal body shields the colon runs
+            // between its delimiters, as it does in the item's own parse.
+            $literalComment = $column === $colon['column']
+                ? ($this->getFencedBlockParser)()->parseFencedCommentOpener($text)
+                : null;
+            if (
+                $literalComment !== null
+                && $this->quotedCodeFenceHasCloser($lines, $index, $state['innerDepth'] + 1, '%', $literalComment['length'], $memo, $column)
+            ) {
+                $host['fence'] = ['char' => '%', 'length' => $literalComment['length'], 'column' => $column, 'base' => $colon['base'] ?? $colon['column']];
+                $state['paragraphOpen'] = false;
+
+                return true;
+            }
+            $open = ($this->getFencedBlockParser)()->parseRawBlockOpener($text)
+                ?? ($this->getFencedBlockParser)()->parseCodeFenceOpener($text);
+            if ($open !== null) {
+                $colon['sawFence'] = true;
+            } elseif (!($colon['sawFence'] ?? false)) {
+                $colon['plainBeforeFence'] = true;
+            }
+            if ($open !== null && $column >= ($colon['base'] ?? $colon['column'])) {
+                $char = $open['char'] ?? $open['fence'][0];
+                if (
+                    $this->quotedCodeFenceHasCloser($lines, $index, $state['innerDepth'] + 1, $char, $open['length'], $memo, -1)
+                ) {
+                    $host['fence'] = ['char' => $char, 'length' => $open['length'], 'column' => -1, 'base' => $colon['base'] ?? $colon['column']];
+                    $state['paragraphOpen'] = false;
+
+                    return true;
+                }
+            }
+            $colon['body'] = true;
+            array_pop($state['colonClaims']);
+            $sourceLine = $this->sourceLineFor($index);
+            if ($open !== null && $sourceLine >= 0) {
+                $colon['inlineFenceLines'][] = $sourceLine;
+            }
+            $state['colonClaims'][] = $colon;
+            $state['paragraphOpen'] = true;
+
+            return true;
+        }
+        // A bare run at a nested host's own floor opens that host's container;
+        // only a run off every column is the colon body's text.
+        $hostFloor = $host['columns'][array_key_last($host['columns'])];
+        if (
+            $colon !== null && !$paragraph && !($host['absorbing'] ?? false)
+            && $column === $hostFloor && $hostFloor > ($colon['base'] ?? $colon['column'])
+            && preg_match('/^:{3,}[ \t]*$/', $text) === 1
+        ) {
+            $state['colonClaims'][] = ['length' => strspn($text, ':'), 'column' => $column, 'body' => false, 'literal' => false, 'base' => $hostFloor];
+            $state['paragraphOpen'] = false;
+
+            return true;
+        }
+        if (
+            $colon !== null
+            && $column !== $colon['column'] && $column !== ($colon['base'] ?? $colon['column'])
+            && preg_match('/^:{3,}[ \t]*$/', $text) === 1
+        ) {
+            $colon['body'] = true;
+            array_pop($state['colonClaims']);
+            $state['colonClaims'][] = $colon;
+            $state['paragraphOpen'] = true;
+
+            return true;
+        }
+        foreach ($state['colonClaims'] as &$claim) {
+            $claim['body'] = true;
+        }
+        unset($claim);
         $paragraph = $state['paragraphOpen'];
         $sibling = false;
         foreach ($host['markers'] as $i => $col) {
             $sibling = $sibling || ($col === $column && $host['kinds'][$i] === 'item');
         }
-        while (($host['columns'][array_key_last($host['columns']) ?? 0] ?? 0) > $column) {
+        while (!$foldedText && ($host['columns'][array_key_last($host['columns']) ?? 0] ?? 0) > $column) {
             array_pop($host['columns']);
             array_pop($host['markers']);
             array_pop($host['kinds']);
@@ -385,11 +654,12 @@ final class BlockQuoteBuilder
         $at = $column;
         $blockStart = false;
         while (true) {
-            $marker = ($this->getListParser)()->parseListItemMarker($inner);
+            $marker = $lazyMarker ? null : ($this->getListParser)()->parseListItemMarker($inner);
             if ($marker !== null) {
-                if ($paragraph && !$insideItem && !$sibling) {
+                if ($paragraph && !$insideItem && !$sibling && !$leftOfOutermost) {
                     break;
                 }
+                $host['initialMarkerColumn'] ??= $at;
                 $host['markers'][] = $at;
                 $at += $this->listMarkerWidth($inner, $marker);
                 $host['columns'][] = $at;
@@ -404,6 +674,7 @@ final class BlockQuoteBuilder
                 $host['markers'][] = $at;
                 $host['columns'][] = $at + BlockGrammar::FOOTNOTE_BODY_COLUMN;
                 $host['kinds'][] = 'note';
+                $host['noteBodyBroken'][array_key_last($host['kinds'])] = false;
             }
 
             break;
@@ -412,6 +683,57 @@ final class BlockQuoteBuilder
         if ($host['pending'] !== null && $host['pending']['column'] > $floor) {
             $host['pending'] = null;
         }
+        $comment = ($this->getFencedBlockParser)()->parseFencedCommentOpener($inner);
+        if (
+            $comment !== null && $state['colonClaims'] !== [] && $floor > 0
+            && $this->quotedCodeFenceHasCloser($lines, $index, $state['innerDepth'] + 1, '%', $comment['length'], $memo, $at)
+        ) {
+            $host['fence'] = ['char' => '%', 'length' => $comment['length'], 'column' => $at, 'base' => $floor];
+            $state['paragraphOpen'] = false;
+
+            return true;
+        }
+        $host['absorbing'] = !$blockStart && $paragraph && ($host['absorbing'] ?? false);
+        $div = ($this->getFencedBlockParser)()->parseDivFenceOpener($inner);
+        if ($div !== null && $floor === 0 && $at === 0 && $state['innerDepth'] === 0 && $div['className'] === '|') {
+            $state['colonClaims'][] = ['length' => $div['length'], 'column' => 0, 'body' => false, 'literal' => true, 'base' => 0];
+        }
+        if ($floor > 0 && $div === null && preg_match('/^:{3,}/', $inner) === 1) {
+            $host['absorbing'] = true;
+        }
+        if ($div !== null && $host['absorbing'] && preg_match('/^:{3,}[ \t]*$/', $inner) === 1) {
+            $state['absorbingFence'] = true;
+            $state['paragraphOpen'] = true;
+
+            return true;
+        }
+
+        if (
+            $div !== null && $floor > 0 && $state['mode'] !== BlockQuoteLazyMode::Div
+            && ($div['className'] !== '|' || $colon === null || $floor !== ($colon['base'] ?? $colon['column']) || $at <= $colon['column'])
+        ) {
+            $state['colonClaims'][] = ['length' => $div['length'], 'column' => $at, 'body' => false, 'literal' => $div['className'] === '|', 'base' => $floor];
+            $state['paragraphOpen'] = false;
+
+            return true;
+        }
+        if ($floor > 0 && $at >= $floor && !$blockStart) {
+            $row = ($this->getTableParser)()->isTableRow($inner)
+                || ($state['inTable'] && ($this->getTableParser)()->isContinuationRow($inner));
+            if (
+                $row
+                || preg_match('/^#{1,6} .*' . StringUtil::NON_WHITESPACE_CLASS . '/', $inner) === 1
+                || preg_match('/^([-*_])\\1{2,}[ \t]*$/', $inner) === 1
+                || $this->isReferenceDefinitionLine($inner)
+                || (($host['kinds'][array_key_last($host['kinds']) ?? 0] ?? null) === 'item'
+                    && (preg_match(BlockGrammar::DEFINITION_TERM_LINE_PATTERN, $inner) === 1 || $this->isBlockAttributeLine($inner)))
+            ) {
+                $state['inTable'] = $row;
+                $state['paragraphOpen'] = false;
+
+                return true;
+            }
+        }
         $open = ($this->getFencedBlockParser)()->parseRawBlockOpener($inner)
             ?? ($this->getFencedBlockParser)()->parseCodeFenceOpener($inner);
         if ($open === null || $floor === 0) {
@@ -419,13 +741,45 @@ final class BlockQuoteBuilder
         }
         $char = $open['char'] ?? $open['fence'][0];
         $length = $open['length'];
-        if ($host['pending'] !== null && $char === $host['pending']['char'] && $length >= $host['pending']['length']) {
+        // Only an unmatched run between a closed descendant and its tight
+        // colon owner can restore that owner's paragraph claim.
+        if (
+            $afterLiteral && !$blockStart && $colon !== null && $colon['body']
+            && !($colon['paragraphBoundary'] ?? false) && !($host['paragraphBoundary'] ?? false)
+            && $floor === ($colon['base'] ?? $colon['column']) && $at > $floor && $at < $closedLiteralColumn
+            && !$this->quotedCodeFenceHasCloser($lines, $index, $state['innerDepth'] + 1, $char, $length, $memo, $at, true)
+            && !($memo[IndentationHelper::getLeadingColumns($lines[$index]) . ':' . ($state['innerDepth'] + 1) . ':' . $at . ':' . $char]['inlineBoundary'] ?? true)
+        ) {
+            $sourceLine = $this->sourceLineFor($index);
+            if ($sourceLine >= 0) {
+                $this->state->session->blockQuoteInlineFenceSourceLines[$sourceLine] = true;
+            }
+            foreach ($inlineFenceLines as $sourceLine) {
+                $this->state->session->blockQuoteInlineFenceSourceLines[$sourceLine] = true;
+            }
+            $state['paragraphOpen'] = true;
+
+            return true;
+        }
+        if (
+            $host['pending'] !== null && $char === $host['pending']['char'] && $length >= $host['pending']['length']
+            // A tilde run has no inline pairing: one that opens a fence of its
+            // own is not the pending run's end.
+            && !($char === '~' && $at > $host['pending']['column'] && $this->quotedCodeFenceHasCloser($lines, $index, $state['innerDepth'] + 1, $char, $length, $memo, $at))
+        ) {
             $host['pending'] = null;
 
             return false;
         }
         $fence = ['char' => $char, 'length' => $length, 'column' => $floor];
-        if ($at >= $floor && ($blockStart || !$paragraph || $this->quotedCodeFenceHasCloser($lines, $index, $state['innerDepth'] + 1, $char, $length, $memo, $at))) {
+        if (
+            $at >= $floor
+            && (
+                $blockStart || !$paragraph
+                || $this->quotedCodeFenceHasCloser($lines, $index, $state['innerDepth'] + 1, $char, $length, $memo, $at)
+                || ($at > $floor && $colon === null && $this->quotedCodeFenceHasCloser($lines, $index, $state['innerDepth'] + 1, $char, $length, $memo, $floor))
+            )
+        ) {
             $host['fence'] = ['char' => $char, 'length' => $length, 'column' => $at, 'base' => $floor];
             $state['paragraphOpen'] = false;
 
@@ -441,7 +795,7 @@ final class BlockQuoteBuilder
     /**
      * A quote's lazy tracker before it has read a line.
      *
-     * @return array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null}}
+     * @return array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}}
      */
     public static function initialBlockQuoteLazyState(): array
     {
@@ -452,6 +806,7 @@ final class BlockQuoteBuilder
             'commentLength' => 0,
             'paragraphOpen' => false,
             'divFenceLength' => 0,
+            'colonClaims' => [],
             'divDepth' => 0,
             'absorbingFence' => false,
             'inTable' => false,
@@ -462,11 +817,11 @@ final class BlockQuoteBuilder
 
     /**
      * @param string $content Inner content line (after the "> " marker is stripped).
-     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null}} $state
+     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}} $state
      *     Running state, mutated in place.
      * @param array<string> $sourceLines
      * @param int $sourceIndex
-     * @param array<string, array{from:int, end:int, maxRun:int}> $codeCloserMemo
+     * @param array<string, array{from:int, end:int, maxRun:int, inlineBoundary:bool, inlineChecked:bool}> $codeCloserMemo
      * @param bool $nested
      */
     public function trackBlockQuoteLazyState(
@@ -513,6 +868,8 @@ final class BlockQuoteBuilder
                         )
                         : $this->endsBlockQuote($leaf, true, $sourceLines, $sourceIndex);
                     if (!IndentationHelper::isBlankLine($leaf) && !$interrupts) {
+                        $state['colonClaims'] = array_values(array_filter($state['colonClaims'], static fn (array $claim): bool => $claim['body']));
+
                         // A missing inner marker can continue the same paragraph.
                         // Keep its depth for the next explicitly marked line.
                         return;
@@ -645,6 +1002,10 @@ final class BlockQuoteBuilder
                 // into the OUTER quote (markup-carve/carve#2519). The code and
                 // comment branches above read at this depth for the same reason.
                 $content = BlockGrammar::quotedContentAtDepth($content, $state['innerDepth']) ?? $content;
+                if (IndentationHelper::isBlankLine($content)) {
+                    $state['hosts'] ??= ['columns' => [0], 'markers' => [], 'kinds' => [], 'fence' => null, 'pending' => null];
+                    $state['hosts']['paragraphBoundary'] = true;
+                }
                 if (($this->getFencedBlockParser)()->isDivFenceCloser($content, $state['divFenceLength'])) {
                     // A CLOSED container holds no open paragraph either.
                     $state['divDepth']--;
@@ -786,7 +1147,9 @@ final class BlockQuoteBuilder
             }
 
             $trimmed = ltrim($content, " \t");
-            $atContentColumn = $trimmed === $content;
+            $hostColumns = $state['hosts']['columns'] ?? [0];
+            $atContentColumn = $trimmed === $content
+                || IndentationHelper::getLeadingColumns($content) === $hostColumns[array_key_last($hostColumns)];
             $isHeading = $atContentColumn && preg_match('/^#{1,6} .*' . StringUtil::NON_WHITESPACE_CLASS . '/', $trimmed) === 1;
             $isThematicBreak = $atContentColumn && preg_match('/^([-*_])\1{2,}[ \t]*$/', $trimmed) === 1;
             $isTableRow = $atContentColumn && ($this->getTableParser)()->isTableRow($trimmed);
@@ -855,7 +1218,6 @@ final class BlockQuoteBuilder
             || $isTableRow
             || $isContinuationRow
             || $isCommentLine
-            || $isDefinitionTerm
             || $isDefinitionLine
             || $isAttributeLine;
 
@@ -894,6 +1256,32 @@ final class BlockQuoteBuilder
     private function endContainerAttributeScope(): void
     {
         ($this->endContainerAttributeScopeCallback)();
+    }
+
+    /**
+     * @param array<string> $lines
+     */
+    private function lastQuoteLineIsBareTerm(array $lines): bool
+    {
+        $last = array_key_last($lines);
+        $line = $last === null ? '' : $lines[$last];
+        $line = ContainerPrefix::afterLeadingQuoteMarkers($line);
+
+        return preg_match(BlockGrammar::DEFINITION_TERM_LINE_PREFIX, ltrim($line, " \t")) === 1;
+    }
+
+    /**
+     * @param array<string> $lines
+     */
+    private function lastQuoteLineIsATerm(array $lines): bool
+    {
+        $last = array_key_last($lines);
+        $line = $last === null ? '' : $lines[$last];
+        $line = ContainerPrefix::afterLeadingQuoteMarkers($line);
+        $at = IndentationHelper::pastLeadingWhitespace($line);
+        $at = ($this->getListParser)()->markerWalkOffset($line, $at) ?? $at;
+
+        return preg_match(BlockGrammar::DEFINITION_TERM_LINE_PREFIX, substr($line, $at)) === 1;
     }
 
     /**
@@ -997,12 +1385,21 @@ final class BlockQuoteBuilder
      * @param int $depth
      * @param string $char
      * @param int $length
-     * @param array<string, array{from:int, end:int, maxRun:int}> $memo
+     * @param array<string, array{from:int, end:int, maxRun:int, inlineBoundary:bool, inlineChecked:bool}> $memo
      * @param int $column
+     * @param bool $withInlineBoundary
      */
-    private function quotedCodeFenceHasCloser(array $lines, int $index, int $depth, string $char, int $length, array &$memo, int $column = 0): bool
-    {
-        return ($this->quotedCodeFenceHasCloserCallback)($lines, $index, $depth, $char, $length, $memo, $column);
+    private function quotedCodeFenceHasCloser(
+        array $lines,
+        int $index,
+        int $depth,
+        string $char,
+        int $length,
+        array &$memo,
+        int $column = 0,
+        bool $withInlineBoundary = false,
+    ): bool {
+        return ($this->quotedCodeFenceHasCloserCallback)($lines, $index, $depth, $char, $length, $memo, $column, $withInlineBoundary);
     }
 
     private function sourceLineFor(int $index): int
@@ -1011,7 +1408,7 @@ final class BlockQuoteBuilder
     }
 
     /**
-     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null}} $state Mutated in place.
+     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}} $state Mutated in place.
      * @param string $content
      */
     private function trackWrappedAttributeRun(array &$state, string $content): bool

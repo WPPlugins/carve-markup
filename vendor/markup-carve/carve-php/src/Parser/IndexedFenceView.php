@@ -19,9 +19,11 @@ final class IndexedFenceView
     private array $groups = [];
 
     /**
-     * @var array<int, array{string, int}>
+     * Only the last indexed entry can change.
+     *
+     * @var array{int, list<array{string, int}>}|null
      */
-    private array $entries = [];
+    private ?array $lastEntry = null;
 
     private int $count = 0;
 
@@ -48,23 +50,29 @@ final class IndexedFenceView
 
     private function replace(int $index, string $line): void
     {
-        if (isset($this->entries[$index])) {
-            [$oldKey, $oldSlot] = $this->entries[$index];
-            $this->groups[$oldKey]['maximum']->set($oldSlot, 0);
-            unset($this->entries[$index]);
+        if ($this->lastEntry !== null && $this->lastEntry[0] === $index) {
+            foreach ($this->lastEntry[1] as [$oldKey, $oldSlot]) {
+                $this->groups[$oldKey]['maximum']->set($oldSlot, 0);
+            }
         }
+        $this->lastEntry = null;
         if (preg_match('/^[ \t]*(`{3,}|~{3,})[ \t]*$/', $line, $match) !== 1) {
             return;
         }
-        $key = IndentationHelper::getLeadingColumns($line) . $match[1][0];
-        if (!isset($this->groups[$key])) {
-            $this->groups[$key] = ['positions' => [], 'maximum' => new RangeMaximum()];
+        $keys = [IndentationHelper::getLeadingColumns($line) . $match[1][0], '-1' . $match[1][0]];
+        $entries = [];
+        foreach ($keys as $key) {
+            if (!isset($this->groups[$key])) {
+                $this->groups[$key] = ['positions' => [], 'maximum' => new RangeMaximum()];
+            }
+            $group =&$this->groups[$key];
+            $slot = count($group['positions']);
+            $group['positions'][] = $index;
+            $group['maximum']->set($slot, strlen($match[1]));
+            $entries[] = [$key, $slot];
+            unset($group);
         }
-        $group =&$this->groups[$key];
-        $slot = count($group['positions']);
-        $group['positions'][] = $index;
-        $group['maximum']->set($slot, strlen($match[1]));
-        $this->entries[$index] = [$key, $slot];
+        $this->lastEntry = [$index, $entries];
     }
 
     public function contains(int $start, int $end, int $column, string $char, int $width): bool

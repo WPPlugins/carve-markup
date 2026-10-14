@@ -38,7 +38,10 @@
 	const postIdEl = document.getElementById( 'post_ID' );
 	const postId = postIdEl ? ( parseInt( postIdEl.value, 10 ) || 0 ) : 0;
 
+	// Set while a bare-marker line holds the preview back (see holdsPreview).
+	let held = false;
 	function render( source ) {
+		held = false;
 		if ( ! preview || ! cfg.restRender || ! wp || ! wp.apiFetch ) {
 			return;
 		}
@@ -66,18 +69,107 @@
 		cm = instance && instance.codemirror;
 	}
 
+	const lists = window.wpCarveListContinuation;
+	if ( lists && cm ) {
+		// A key map added here outranks `extraKeys`, and Pass hands every Enter
+		// or Tab it does not handle to them and to the editor's default.
+		const Pass = wp.CodeMirror && wp.CodeMirror.Pass;
+		const listIndent = ( editor, outdent ) => {
+			const single = ! editor.listSelections || editor.listSelections().length === 1;
+			const next = single
+				? lists.indent( editor.getValue(), editor.indexFromPos( editor.getCursor( 'from' ) ), editor.indexFromPos( editor.getCursor( 'to' ) ), outdent )
+				: null;
+			if ( ! next ) {
+				if ( Pass ) {
+					return Pass;
+				}
+				editor.execCommand( outdent ? 'indentLess' : 'defaultTab' );
+
+				return undefined;
+			}
+			editor.replaceRange( next.text, editor.posFromIndex( next.from ), editor.posFromIndex( next.to ) );
+			editor.setSelection( editor.posFromIndex( next.start ), editor.posFromIndex( next.end ) );
+
+			return undefined;
+		};
+		cm.addKeyMap( {
+			Enter: ( editor ) => {
+				const next = editor.somethingSelected()
+					? null
+					: lists.edit( editor.getValue(), editor.indexFromPos( editor.getCursor() ) );
+				if ( ! next ) {
+					if ( Pass ) {
+						return Pass;
+					}
+					editor.execCommand( 'newlineAndIndent' );
+
+					return undefined;
+				}
+				editor.replaceRange( next.text, editor.posFromIndex( next.from ), editor.posFromIndex( next.to ) );
+				editor.setCursor( editor.posFromIndex( next.cursor ) );
+
+				return undefined;
+			},
+			Tab: ( editor ) => listIndent( editor, false ),
+			'Shift-Tab': ( editor ) => listIndent( editor, true ),
+		} );
+	} else if ( lists ) {
+		textarea.addEventListener( 'keydown', ( event ) => {
+			if ( ! lists.isPlainEnter( event ) || textarea.selectionStart !== textarea.selectionEnd ) {
+				return;
+			}
+			const next = lists.edit( textarea.value, textarea.selectionStart );
+			if ( ! next ) {
+				return;
+			}
+			event.preventDefault();
+			textarea.setRangeText( next.text, next.from, next.to );
+			textarea.setSelectionRange( next.cursor, next.cursor );
+			textarea.dispatchEvent( new Event( 'input', { bubbles: true } ) );
+		} );
+	}
+
+	// A bare list marker under the focused cursor would render folded into the
+	// item above; the preview keeps its last render until the line changes.
 	let timer = null;
+	function holdsPreview() {
+		if ( ! lists || ! lists.holdsPreview ) {
+			return false;
+		}
+		if ( cm ) {
+			return cm.hasFocus() && lists.holdsPreview( cm.getValue(), cm.indexFromPos( cm.getCursor() ) );
+		}
+
+		return document.activeElement === textarea && lists.holdsPreview( textarea.value, textarea.selectionEnd );
+	}
+
 	function schedule() {
 		clearTimeout( timer );
 		timer = setTimeout( () => {
+			timer = null;
+			if ( holdsPreview() ) {
+				held = true;
+				return;
+			}
 			render( cm ? cm.getValue() : textarea.value );
 		}, 250 );
 	}
 
+	function releaseHold( force ) {
+		if ( ! held || timer || ( ! force && holdsPreview() ) ) {
+			return;
+		}
+		render( cm ? cm.getValue() : textarea.value );
+	}
+
 	if ( cm ) {
 		cm.on( 'change', schedule );
+		cm.on( 'cursorActivity', () => releaseHold( false ) );
+		cm.on( 'blur', () => releaseHold( true ) );
 	} else {
 		textarea.addEventListener( 'input', schedule );
+		[ 'select', 'keyup', 'mouseup' ].forEach( ( type ) => textarea.addEventListener( type, () => releaseHold( false ) ) );
+		textarea.addEventListener( 'blur', () => releaseHold( true ) );
 	}
 
 	let syncingScroll = false;

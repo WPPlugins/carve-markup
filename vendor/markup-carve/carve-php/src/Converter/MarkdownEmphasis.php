@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Converter;
 
 use Closure;
+use MarkupCarve\Carve\Parser\InlineParser;
 
 final class MarkdownEmphasis
 {
@@ -14,6 +15,7 @@ final class MarkdownEmphasis
      * @param \Closure|null $onStep
      * @param array<string> $protectedSpans
      * @param bool $plainText
+     * @param bool $strikethrough
      */
     public static function convert(
         string $source,
@@ -21,6 +23,7 @@ final class MarkdownEmphasis
         ?Closure $onStep = null,
         array $protectedSpans = [],
         bool $plainText = false,
+        bool $strikethrough = false,
     ): string {
         $neighbor = static function (int $offset, bool $left) use ($source, $protectedSpans): string {
             $index = $left ? $offset - 1 : $offset;
@@ -43,8 +46,11 @@ final class MarkdownEmphasis
         $pairs = [];
         $claimed = [];
         $literalEscapes = [];
-        preg_match_all('/\*+|_+/', $source, $matches, PREG_OFFSET_CAPTURE);
+        preg_match_all($strikethrough ? '/\*+|_+|~+/' : '/\*+|_+/', $source, $matches, PREG_OFFSET_CAPTURE);
         foreach ($matches[0] as [$text, $start]) {
+            if ($text[0] === '~' && strlen($text) > 2) {
+                continue;
+            }
             $end = $start + strlen($text);
             if (($source[$start - 1] ?? '') === '\\' && $start > 0) {
                 continue;
@@ -63,8 +69,8 @@ final class MarkdownEmphasis
                 $start,
                 $end,
                 $text[0],
-                $left && ($text[0] === '*' || !$right || $beforePunct),
-                $right && ($text[0] === '*' || !$left || $afterPunct),
+                $left && ($text[0] !== '_' || !$right || $beforePunct),
+                $right && ($text[0] !== '_' || !$left || $afterPunct),
             );
         }
         $brackets = self::bracketRuns($source, $protectedSpans);
@@ -105,7 +111,10 @@ final class MarkdownEmphasis
                     }
                     $a = $opener->remaining();
                     $b = $closer->remaining();
-                    if (($opener->close || $closer->open) && ($a + $b) % 3 === 0 && ($a % 3 !== 0 || $b % 3 !== 0)) {
+                    if ($closer->char === '~' && $a !== $b) {
+                        continue;
+                    }
+                    if ($closer->char !== '~' && ($opener->close || $closer->open) && ($a + $b) % 3 === 0 && ($a % 3 !== 0 || $b % 3 !== 0)) {
                         continue;
                     }
 
@@ -118,7 +127,7 @@ final class MarkdownEmphasis
                 }
                 $width = min($runs[$o]->remaining(), $closer->remaining()) >= 2 ? 2 : 1;
                 $open = $runs[$o]->end - $runs[$o]->right - $width;
-                $pairs[$open] = ['close' => $closer->start + $closer->left, 'width' => $width, 'kind' => $width === 2 ? '*' : '/', 'scope' => $closer->scope];
+                $pairs[$open] = ['close' => $closer->start + $closer->left, 'width' => $width, 'kind' => $closer->char === '~' ? '~' : ($width === 2 ? '*' : '/'), 'scope' => $closer->scope];
                 for ($k = 0; $k < $width; $k++) {
                     $claimed[$open + $k] = true;
                     $claimed[$closer->start + $closer->left + $k] = true;
@@ -164,10 +173,57 @@ final class MarkdownEmphasis
         foreach (array_keys(self::straddledBracketClosers($brackets, $pairs)) as $offset) {
             $literalEscapes[$offset] = true;
         }
+        $tildeEscapes = [];
+        if ($strikethrough) {
+            $closer = false;
+            for ($i = strlen($source) - 1; $i >= 0; $i--) {
+                $ch = $source[$i];
+                if ($ch === "\n") {
+                    $closer = false;
+
+                    continue;
+                }
+                if ($ch !== '~' || ($i > 0 && $source[$i - 1] === '\\')) {
+                    continue;
+                }
+                $before = $i > 0 ? $source[$i - 1] : '';
+                $after = $source[$i + 1] ?? '';
+                if (
+                    !isset($claimed[$i]) && $before !== '~' && $after !== '~'
+                    && preg_match('/[A-Za-z0-9_]/', $before) !== 1 && $after !== ''
+                    && preg_match('/\s/u', $after) !== 1 && $closer
+                ) {
+                    $tildeEscapes[$i] = true;
+                }
+                if ($before !== '' && preg_match('/\s/u', $before) !== 1 && preg_match('/[A-Za-z0-9]/', $after) !== 1) {
+                    $closer = true;
+                }
+            }
+        }
+        $hostChanges = [];
+        foreach ($brackets as $bracket) {
+            if (!$bracket['link']) {
+                continue;
+            }
+            $start = $bracket['open'] + 1;
+            $end = $bracket['close'];
+            $hostChanges[$start] = ($hostChanges[$start] ?? 0) + 1;
+            $hostChanges[$end] = ($hostChanges[$end] ?? 0) - 1;
+        }
+        if ($hostChanges !== []) {
+            $hostDepth = 0;
+            for ($at = 0, $length = strlen($source); $at < $length; $at++) {
+                $hostDepth += $hostChanges[$at] ?? 0;
+                if (isset($pairs[$at])) {
+                    $pairs[$at]['hostDepth'] = $hostDepth;
+                }
+            }
+        }
         $flattened = false;
         $output = [];
         $stack = [];
-        $frame = ['i' => 0, 'end' => strlen($source), 'kind' => '', 'parent' => '', 'slot' => -1, 'first' => '', 'last' => '', 'pair' => null, 'scope' => -1, 'force' => false, 'strong' => false, 'italic' => false];
+        $frame = ['i' => 0, 'end' => strlen($source), 'kind' => '', 'parent' => '', 'slot' => -1, 'first' => '', 'last' => '', 'pair' => null, 'scope' => -1, 'force' => false, 'strong' => false, 'italic' => false, 'strike' => false, 'literalTilde' => false, 'repeated' => false, 'keep' => true];
+        $active = ['/' => 0, '*' => 0, '~' => 0];
         while (true) {
             if ($frame['i'] < $frame['end']) {
                 $pair = $pairs[$frame['i']] ?? null;
@@ -189,11 +245,22 @@ final class MarkdownEmphasis
                         'pair' => $pair,
                         'strong' => false,
                         'italic' => false,
+                        'strike' => false,
+                        'literalTilde' => false,
+                        'repeated' => $active[$pair['kind']] > 0,
+                        'keep' => count($stack) + ($pair['hostDepth'] ?? 0) < InlineParser::MAX_INLINE_DEPTH,
                     ];
+                    $active[$pair['kind']] = $active[$pair['kind']] + 1;
                     $output[] = '';
                 } else {
                     $ch = $source[$frame['i']++];
-                    $output[] = isset($literalEscapes[$frame['i'] - 1]) ? '\\' . $ch : $ch;
+                    if ($ch === '~') {
+                        $frame['literalTilde'] = true;
+                    }
+                    $at = $frame['i'] - 1;
+                    $escape = isset($literalEscapes[$at]) || isset($tildeEscapes[$at])
+                        || ($active['~'] > 0 && ($ch === '*' || $ch === '_') && !isset($claimed[$at]));
+                    $output[] = $escape ? '\\' . $ch : $ch;
                     if ($frame['first'] === '') {
                         $frame['first'] = $ch;
                     }
@@ -210,18 +277,21 @@ final class MarkdownEmphasis
             $last = $frame['last'];
             $strong = $frame['strong'];
             $italic = $frame['italic'];
-            if ($frame['parent'] !== $frame['kind'] || $frame['force']) {
+            $strike = $frame['strike'];
+            if ($frame['keep']) {
                 $intraword = preg_match('/[\p{L}\p{N}]$/u', $neighbor($pair['open'], true))
                     || preg_match('/^[\p{L}\p{N}]/u', $neighbor($pair['close'] + $pair['width'], false));
                 $besideLiteral = false;
                 foreach ([$pair['open'] - 1, $pair['close'] + $pair['width']] as $neighborIndex) {
-                    if ($neighborIndex >= 0 && in_array($source[$neighborIndex] ?? '', ['*', '_'], true) && !isset($claimed[$neighborIndex])) {
+                    if ($neighborIndex >= 0 && in_array($source[$neighborIndex] ?? '', $pair['kind'] === '~' ? ['*', '_', '~'] : ['*', '_'], true) && !isset($claimed[$neighborIndex])) {
                         $besideLiteral = true;
                     }
                 }
-                $braced = $frame['force'] || $intraword || $besideLiteral || $first === $pair['kind'] || $last === $pair['kind'] || ($frame['parent'] === '/' && $italic) || ($pair['kind'] === '/' && ($first === '*' || $last === '*' || ($frame['parent'] === '*' && $strong)));
+                $besideSlash = $pair['kind'] === '/' && $pair['scope'] !== -1 && ($neighbor($pair['open'], true) === '/' || ($source[$pair['close'] + $pair['width']] ?? '') === '/' || substr($source, $pair['close'] + $pair['width'], 2) === '\\/');
+                $braced = $besideSlash || $frame['repeated'] || ($frame['kind'] === '*' && $strong) || ($frame['kind'] === '/' && $italic) || ($frame['kind'] === '~' && ($strike || $frame['literalTilde'])) || $frame['force'] || $intraword || $besideLiteral || $first === $pair['kind'] || $last === $pair['kind'] || ($frame['parent'] === '/' && $italic) || ($pair['kind'] === '/' && ($first === '*' || $last === '*' || ($frame['parent'] === '*' && $strong)));
                 $strong = $strong || $pair['kind'] === '*';
                 $italic = $italic || $pair['kind'] === '/';
+                $strike = $strike || $pair['kind'] === '~';
                 $output[$frame['slot']] = $braced ? '{' . $pair['kind'] : $pair['kind'];
                 $output[] = $braced ? $pair['kind'] . '}' : $pair['kind'];
                 $first = $braced ? '{' : $pair['kind'];
@@ -229,12 +299,16 @@ final class MarkdownEmphasis
             } else {
                 $flattened = true;
             }
+            $active[$pair['kind']]--;
+            $literalTilde = $frame['literalTilde'];
             $frame = array_pop($stack);
             if ($frame === null) {
                 break;
             }
+            $frame['literalTilde'] = $frame['literalTilde'] || $literalTilde;
             $frame['strong'] = $frame['strong'] || $strong;
             $frame['italic'] = $frame['italic'] || $italic;
+            $frame['strike'] = $frame['strike'] || $strike;
             if ($frame['first'] === '') {
                 $frame['first'] = $first;
             }
@@ -248,6 +322,26 @@ final class MarkdownEmphasis
         }
 
         return implode('', $output);
+    }
+
+    /**
+     * @internal
+     *
+     * @param string $source
+     * @param array<string> $protectedSpans
+     *
+     * @return list<array{start: int, end: int}>
+     */
+    public static function linkLabelRanges(string $source, array $protectedSpans): array
+    {
+        $ranges = [];
+        foreach (self::bracketRuns($source, $protectedSpans) as $bracket) {
+            if ($bracket['link']) {
+                $ranges[] = ['start' => $bracket['open'] + 1, 'end' => $bracket['close']];
+            }
+        }
+
+        return $ranges;
     }
 
     /**

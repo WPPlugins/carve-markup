@@ -41,6 +41,7 @@ use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\BlockParser;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
+use MarkupCarve\Carve\Renderer\Utility\DocumentRenderOrder;
 use Throwable;
 
 /**
@@ -136,7 +137,7 @@ class IncludeExpander implements TransformerInterface
     /**
      * @var string
      */
-    public const RULE_HEADING_ID_RENAME = 'include-heading-id-rename';
+    public const RULE_ID_RENAME = 'include-id-rename';
 
     /**
      * @var string
@@ -159,6 +160,8 @@ class IncludeExpander implements TransformerInterface
     protected array $warnings = [];
 
     protected int $bytesUsed = 0;
+
+    protected int $admittedBytes = 0;
 
     protected int $resolverCalls = 0;
 
@@ -294,6 +297,7 @@ class IncludeExpander implements TransformerInterface
     {
         $this->warnings = [];
         $this->bytesUsed = 0;
+        $this->admittedBytes = 0;
         $this->resolverCalls = 0;
         $this->resourcesSpent = null;
         $this->suppressedWarnings = 0;
@@ -324,6 +328,7 @@ class IncludeExpander implements TransformerInterface
         $rootStack = $this->currentPath !== null ? [$this->currentPath] : [];
         $this->expandChildren($transformed, $this->currentPath, $rootStack, 0, $budget);
         $this->resolveCollisions($transformed);
+        $transformed->addAdmittedIncludeLength($this->admittedBytes);
 
         return $transformed;
     }
@@ -439,6 +444,15 @@ class IncludeExpander implements TransformerInterface
             if ($directive !== null) {
                 $replacement = $this->resolveDirective($directive, true, $currentPath, $stack, $depth, $budget, $parent, $paragraph);
                 if ($replacement !== null) {
+                    $hostOffset = $paragraph->getRenderHint('includeHostOffset');
+                    if ($hostOffset === null && $paragraph->getPos() !== null) {
+                        $hostOffset = (string)$paragraph->getPos()->startOffset;
+                    }
+                    if ($hostOffset !== null) {
+                        foreach ($replacement as $node) {
+                            $node->setRenderHint('includeHostOffset', $hostOffset);
+                        }
+                    }
                     $parent->replaceChildWithMany($paragraph, $replacement);
                 }
 
@@ -753,6 +767,7 @@ class IncludeExpander implements TransformerInterface
             return null;
         }
 
+        $this->admittedBytes += $bytes;
         $sliceLineBase = 0;
         $completeSource = $source;
         if ($directive['lines'] !== null) {
@@ -798,7 +813,7 @@ class IncludeExpander implements TransformerInterface
         // the child's content, so they are the including document's problem.
         $this->warningFile = $outerFile;
 
-        $nodes = array_values($document->getChildren());
+        $nodes = DocumentRenderOrder::children($document, $id);
         if ($block) {
             return $nodes;
         }
@@ -888,6 +903,13 @@ class IncludeExpander implements TransformerInterface
             // just text and stays silent.
             if ($parts['error'] === IncludeDirectiveSyntax::ERROR_UNKNOWN_OPTION) {
                 $this->warn("Unknown include option '{$parts['errorPart']}'", self::RULE_UNKNOWN_OPTION);
+            } elseif ($parts['error'] === IncludeDirectiveSyntax::ERROR_DUPLICATE_SECTION) {
+                // Over-specified selection, the family section 19 already warns
+                // about for a `#section` paired with a line range.
+                $this->warn(
+                    "Include directive cannot name two sections: '{$parts['errorPart']}'",
+                    self::RULE_SELECTION_CONFLICT,
+                );
             }
 
             return null;
@@ -1533,7 +1555,7 @@ class IncludeExpander implements TransformerInterface
             $what = $node instanceof Heading ? 'heading id' : 'id';
             $this->warn(
                 "Duplicate {$what} '{$id}' renamed to '{$newId}'",
-                self::RULE_HEADING_ID_RENAME,
+                self::RULE_ID_RENAME,
                 $this->fileOf($node),
             );
         }

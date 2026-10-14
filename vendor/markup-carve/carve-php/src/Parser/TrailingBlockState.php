@@ -12,6 +12,23 @@ namespace MarkupCarve\Carve\Parser;
  */
 final class TrailingBlockState
 {
+    /**
+     * @var list<array{marker:int, parent:int}>
+     */
+    public array $nestedDivHosts = [];
+
+    public ?self $nestedDiv = null;
+
+    public int $nestedDivColumn = 0;
+
+    public bool $nestedDivBody = false;
+
+    public bool $literalDiv = false;
+
+    public bool $nestedListSeen = false;
+
+    public ?int $literalCommentLength = null;
+
     // Legacy array hooks expose the fence metadata after its closer.
     private ?TrailingCodeFence $lastFence = null;
 
@@ -74,13 +91,44 @@ final class TrailingBlockState
         }
 
         $result->legacyExtras = array_diff_key($state, $result->toArray());
+        $result->restoreNestedDivState();
 
         return $result;
     }
 
-    public function openFence(string $char, int $length, int $column, int $hostColumn = 0): void
+    private function restoreNestedDivState(): void
     {
-        $this->fence = new TrailingCodeFence($char, $length, $column, $hostColumn);
+        $snapshot = $this->legacyExtras["\0carve.nestedDivState"] ?? null;
+        if ($snapshot instanceof self) {
+            $this->nestedDiv = $snapshot->nestedDiv;
+            $this->nestedDivColumn = $snapshot->nestedDivColumn;
+            $this->nestedDivBody = $snapshot->nestedDivBody;
+            $this->nestedListSeen = $snapshot->nestedListSeen;
+            $this->literalDiv = $snapshot->literalDiv;
+            $this->literalCommentLength = $snapshot->literalCommentLength;
+            $this->nestedDivHosts = $snapshot->nestedDivHosts;
+            unset($this->legacyExtras["\0carve.nestedDivState"]);
+        }
+    }
+
+    public function hasOpenDiv(): bool
+    {
+        return $this->inDiv || $this->nestedDiv !== null;
+    }
+
+    public function hasLiteralDiv(): bool
+    {
+        $state = $this;
+        while ($state->nestedDiv !== null) {
+            $state = $state->nestedDiv;
+        }
+
+        return $state->inDiv && $state->literalDiv;
+    }
+
+    public function openFence(string $char, int $length, int $column, int $hostColumn = 0, bool $pairedInline = false): void
+    {
+        $this->fence = new TrailingCodeFence($char, $length, $column, $hostColumn, $pairedInline);
         $this->lastFence = $this->fence;
     }
 
@@ -89,6 +137,13 @@ final class TrailingBlockState
      */
     public function toArray(): array
     {
+        $extras = $this->legacyExtras;
+        if ($this->nestedDiv !== null || $this->nestedDivHosts !== [] || $this->literalDiv || $this->nestedListSeen) {
+            $snapshot = clone $this;
+            $snapshot->legacyExtras = [];
+            $extras["\0carve.nestedDivState"] = $snapshot;
+        }
+
         return [
             'openParagraph' => $this->openParagraph,
             'inFence' => $this->fence !== null,
@@ -110,6 +165,6 @@ final class TrailingBlockState
             'quoteParagraph' => $this->quoteParagraph,
             'nestedColumn' => $this->nestedColumn,
             'nestedIsQuote' => $this->nestedIsQuote,
-        ] + $this->legacyExtras;
+        ] + $extras;
     }
 }

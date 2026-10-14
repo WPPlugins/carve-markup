@@ -9,6 +9,7 @@ use MarkupCarve\Carve\Node\Inline\Mention;
 use MarkupCarve\Carve\Node\Inline\SmartPunctuation;
 use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Node;
+use MarkupCarve\Carve\Parser\Utility\AttributeParser;
 
 /**
  * Recognition and serialization of the include directive shape (spec section 19
@@ -53,7 +54,7 @@ class IncludeDirectiveSyntax
      *
      * @var string
      */
-    public const SCAN = '/\{\{[ \t]++(?:"(?:\\\\.|[^"\\\\\n])*+"|[^{}])*+(?<=[ \t])\}\}/s';
+    public const SCAN = '/\{\{ ++(?:"(?:\\\\.|[^"\\\\\n])*+"|[^{}])*+(?<= )\}\}/s';
 
     /**
      * Loose directive shape: one whole token, valid options or not. Same body
@@ -65,14 +66,19 @@ class IncludeDirectiveSyntax
     public const SHAPE = '/^\{\{(?:"(?:\\\\.|[^"\\\\\n])*+"|[^{}])*+\}\}$/s';
 
     /**
-     * Split the option slot into tokens, keeping a quoted value whole.
-     * Splitting on whitespace tore `@label:"a b"` into three, so a value's own
-     * `#` reached the section slot and a diagnostic named a token that is
-     * nowhere in the source.
+     * One slot of the tail: its first character, then everything up to the
+     * next whitespace or the next unquoted `#` or `@`.
+     *
+     * The separating whitespace is OPTIONAL in every position (carve#2773), so
+     * a slot cannot be found by splitting on whitespace: that read
+     * `#Alpha@shift:1` as one unknown token and left a well-formed directive
+     * literal. A quoted value stays whole, because a value's own `#` is not a
+     * boundary and naming it in a diagnostic names a token that is nowhere in
+     * the source.
      *
      * @var string
      */
-    private const OPTION_TOKENS = '/(?:"(?:\\\\.|[^"\\\\\n])*+"|[^\s])++/';
+    private const SLOT = '/\G[#@]?(?:"(?:\\\\.|[^"\\\\\n])*+"|[^ #@\n])++/';
 
     /**
      * @var string
@@ -83,6 +89,11 @@ class IncludeDirectiveSyntax
      * @var string
      */
     public const ERROR_MALFORMED = 'malformed';
+
+    /**
+     * @var string
+     */
+    public const ERROR_DUPLICATE_SECTION = 'duplicate-section';
 
     /**
      * Nodes whose source form is recoverable verbatim, and which may therefore
@@ -161,14 +172,7 @@ class IncludeDirectiveSyntax
      */
     public static function parse(string $text): ?array
     {
-        // The padding is a RUN of whitespace, not one space (grammar PART 6).
-        // At least one character is required on each side - `{{c.crv}}` and
-        // `{{ c.crv}}` are literal text - but beyond the first, more changes
-        // nothing: a bare path stops at the first space anyway. Refusing the
-        // extra turned an ALIGNED directive into prose with no warning, which
-        // is the failure mode section 19's error rules exist to avoid, and it
-        // is what carve-js and carve-rs already accepted.
-        if (!preg_match('/^\{\{[ \t]+(.+?)[ \t]+\}\}$/s', $text, $match)) {
+        if (!preg_match('/^\{\{ +(.+?) +\}\}$/s', $text, $match)) {
             return null;
         }
 
@@ -182,14 +186,15 @@ class IncludeDirectiveSyntax
             if (!preg_match($pattern, $body, $pathMatch)) {
                 return null;
             }
-            $path = stripcslashes($pathMatch[1]);
-            $rest = trim($pathMatch[2]);
+            // The escape set of a quoted attribute value (carve#2778).
+            $path = AttributeParser::processEscapes($pathMatch[1]);
+            $rest = trim($pathMatch[2], ' ');
         } else {
-            if (!preg_match('/^([^#@} "]+)(.*)$/s', $body, $pathMatch)) {
+            if (!preg_match('/^([^#@} \n"]+)(.*)$/s', $body, $pathMatch)) {
                 return null;
             }
             $path = $pathMatch[1];
-            $rest = trim($pathMatch[2]);
+            $rest = trim($pathMatch[2], ' ');
         }
 
         $section = null;
@@ -198,10 +203,21 @@ class IncludeDirectiveSyntax
         $error = null;
         $errorPart = null;
         if ($rest !== '') {
-            preg_match_all(self::OPTION_TOKENS, $rest, $tokens);
-            foreach ($tokens[0] as $part) {
+            foreach (static::slots($rest) as $part) {
                 // `explicit_identifier`, so a digit-leading id is nameable (I1a).
                 if (preg_match('/^#([A-Za-z0-9_][A-Za-z0-9_-]*)$/', $part, $sectionMatch)) {
+                    // `include_section` is ONE optional slot. A second name is
+                    // not a directive the author can mean, and taking the last
+                    // one returned the wrong fragment with nothing on the page
+                    // to say a selector had been dropped.
+                    if ($section !== null) {
+                        if ($error === null) {
+                            $error = static::ERROR_DUPLICATE_SECTION;
+                            $errorPart = $part;
+                        }
+
+                        continue;
+                    }
                     $section = $sectionMatch[1];
 
                     continue;
@@ -251,5 +267,36 @@ class IncludeDirectiveSyntax
             'error' => $error,
             'errorPart' => $errorPart,
         ];
+    }
+
+    /**
+     * The tail after the path, cut into slots.
+     *
+     * @return list<string>
+     */
+    protected static function slots(string $tail): array
+    {
+        $slots = [];
+        $at = 0;
+        $length = strlen($tail);
+        while ($at < $length) {
+            if ($tail[$at] === ' ') {
+                $at++;
+
+                continue;
+            }
+            if (preg_match(self::SLOT, $tail, $match, 0, $at) !== 1) {
+                // A `#` or `@` with nothing spellable behind it. Take the one
+                // character so the scan advances and the slot is reported.
+                $slots[] = substr($tail, $at, 1);
+                $at++;
+
+                continue;
+            }
+            $slots[] = $match[0];
+            $at += strlen($match[0]);
+        }
+
+        return $slots;
     }
 }

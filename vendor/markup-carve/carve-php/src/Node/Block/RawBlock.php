@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Node\Block;
 
+use MarkupCarve\Carve\CodePayload;
 use MarkupCarve\Carve\Node\ContentNodeInterface;
 
 /**
@@ -25,6 +26,11 @@ class RawBlock extends BlockNode implements ContentNodeInterface
     public function setContent(string $content): void
     {
         $this->content = $content;
+    }
+
+    public function getPassthroughContent(): string
+    {
+        return trim($this->content, "\n") === '' ? $this->content : CodePayload::joinedLines($this->content);
     }
 
     public function getFormat(): string

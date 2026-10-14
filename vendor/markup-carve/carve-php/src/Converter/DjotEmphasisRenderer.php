@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Converter;
 
 use Closure;
+use MarkupCarve\Carve\Parser\InlineParser;
 
 final class DjotEmphasisRenderer
 {
@@ -21,11 +22,29 @@ final class DjotEmphasisRenderer
     private array $rendered = [];
 
     /**
+     * @var array<int, true>
+     */
+    private array $emptyBlockAttributes = [];
+
+    /**
+     * @var array<int, string>
+     */
+    private array $attributeComments = [];
+
+    /**
      * @param string $source
      * @param string $mask
      * @param array<int, true> $structural
      * @param array<int, true> $literalBrackets
+     * @param array<int, true> $literalDashes
      * @param \Closure(string): string $convert
+     * @param array<int, array{end: int, source: string, single?: bool}> $attributes
+     * @param array<int, true> $validBraces
+     * @param array<int, true> $validBraceClosers
+     * @param array<int, true> $bracketCloses
+     * @param array<int, true> $omittedQuoteBraces
+     * @param bool $omitQuoteDelimiters
+     * @param \Closure(int): void|null $onFlattened
      */
     public function __construct(
         /**
@@ -47,11 +66,92 @@ final class DjotEmphasisRenderer
         /**
          * @readonly
          */
+        private array $literalDashes,
+        /**
+         * @readonly
+         */
         private Closure $convert,
+        /**
+         * @readonly
+         */
+        private array $attributes = [],
+        /**
+         * @readonly
+         */
+        private array $bracketCloses = [],
+        /**
+         * @readonly
+         */
+        private array $validBraceClosers = [],
+        /**
+         * @readonly
+         */
+        private array $validBraces = [],
+        /**
+         * @readonly
+         */
+        private ?Closure $onFlattened = null,
+        /**
+         * @readonly
+         */
+        private array $omittedQuoteBraces = [],
+        /**
+         * @readonly
+         */
+        private bool $omitQuoteDelimiters = false,
     ) {
-        $this->literalPrefix = "\0DJOTLITERAL\0";
-        while (str_contains($source, $this->literalPrefix)) {
-            $this->literalPrefix .= "\0";
+        $this->literalPrefix = DjotPlaceholderPrefix::choose($source, "\0DJOTLITERAL\0");
+        $lineStart = 0;
+        $lineEnd = -1;
+        $previous = '';
+        $prefixEnd = 0;
+        $listAttribute = false;
+        $previousContent = '';
+        $previousItemWidth = 0;
+        $attributeIndent = 0;
+        $matchedPrefix = '';
+        $activeListColumn = null;
+        foreach ($attributes as $at => $attrs) {
+            while ($lineEnd < $at) {
+                if ($lineEnd >= 0) {
+                    $previous = substr($source, $lineStart, $lineEnd - $lineStart);
+                    $lineStart = $lineEnd + 1;
+                }
+                $newline = strpos($source, "\n", $lineStart);
+                $lineEnd = $newline === false ? strlen($source) : $newline;
+                preg_match('/^[ \t>]*(?:(?:[-*+]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)\))[ \t]+)?/', substr($source, $lineStart, $lineEnd - $lineStart), $prefix);
+                $matchedPrefix = $prefix[0] ?? '';
+                $prefixEnd = $lineStart + strlen($matchedPrefix);
+                $listAttribute = preg_match('/[-*+.)]/', $matchedPrefix) === 1;
+                $previousContent = preg_replace('/^(?:[ \t]*>[ \t]?)*/', '', $previous) ?? $previous;
+                preg_match('/^[ \t]*(?:[-*+]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)\))[ \t]+/', $previousContent, $previousItem);
+                $previousItemWidth = strlen($previousItem[0] ?? '');
+                $attributeIndent = strlen(preg_replace('/^(?:[ \t]*>[ \t]?)*/', '', $matchedPrefix) ?? $matchedPrefix);
+                $listAttribute = $listAttribute && ($lineStart === 0 || trim($previousContent) === '' || $activeListColumn !== null);
+                if ($activeListColumn !== null && trim(substr($source, $lineStart, $lineEnd - $lineStart)) !== '' && $attributeIndent < $activeListColumn && !$listAttribute) {
+                    $previousItemWidth = $activeListColumn;
+                    $activeListColumn = null;
+                }
+                if ($listAttribute) {
+                    $activeListColumn = $attributeIndent;
+                }
+            }
+            if (
+                $at === $prefixEnd && !($attrs['single'] ?? true) && $attrs['end'] <= $lineEnd
+            ) {
+                $this->attributeComments[$at] = '{%%}';
+            }
+            if (
+                $attrs['source'] === '{}' && ($attrs['single'] ?? true) && $attrs['end'] <= $lineEnd
+                && $at === $prefixEnd
+                && trim(substr($source, $attrs['end'], $lineEnd - $attrs['end'])) === ''
+                && ($listAttribute || $lineStart === 0 || trim($previousContent) === '' || preg_match('/^\{.*\}$/', trim($previousContent)) === 1 || $attributeIndent < $previousItemWidth)
+            ) {
+                $this->emptyBlockAttributes[$at] = true;
+                if ($attributeIndent < $previousItemWidth) {
+                    $this->attributeComments[$at] = "%%%\n" . $matchedPrefix . '%%%';
+                }
+            }
         }
     }
 
@@ -62,25 +162,21 @@ final class DjotEmphasisRenderer
     {
         $work = [];
         foreach (array_reverse($roots) as $pair) {
-            $work[] = ['pair' => $pair, 'outer' => [], 'ready' => false];
+            $work[] = ['pair' => $pair, 'outer' => [], 'depth' => 0, 'ready' => false];
         }
         while ($work !== []) {
             $frame = array_pop($work);
             $pair = $frame['pair'];
             $outer = $frame['outer'];
             if ($frame['ready']) {
-                $this->rendered[spl_object_id($pair)] = $this->render($pair, $outer);
+                $this->rendered[spl_object_id($pair)] = $this->render($pair, $outer, $frame['depth']);
 
                 continue;
             }
-            $work[] = ['pair' => $pair, 'outer' => $outer, 'ready' => true];
-            $scope = false;
-            foreach ($pair->children as $child) {
-                $scope = $scope || array_intersect_key($child->kinds, $outer) !== [];
-            }
-            $inner = isset($outer[$pair->kind]) ? $outer : ($scope ? [$pair->kind => true] : $outer + [$pair->kind => true]);
+            $work[] = ['pair' => $pair, 'outer' => $outer, 'depth' => $frame['depth'], 'ready' => true];
+            $inner = $outer + [$pair->kind => true];
             foreach (array_reverse($pair->children) as $child) {
-                $work[] = ['pair' => $child, 'outer' => $inner, 'ready' => false];
+                $work[] = ['pair' => $child, 'outer' => $inner, 'depth' => $frame['depth'] + 1, 'ready' => false];
             }
         }
 
@@ -89,8 +185,23 @@ final class DjotEmphasisRenderer
 
     private function plain(int $start, int $end): string
     {
-            $text = '';
+        $text = '';
         for ($i = $start; $i < $end; $i++) {
+            $attributes = $this->attributes[$i] ?? null;
+            if ($attributes !== null && $attributes['end'] <= $end) {
+                $written = $this->attributeComments[$i] ?? $attributes['source'];
+                if ($written === '{}') {
+                    $span = isset($this->bracketCloses[$i - 1]) && !isset($this->literalBrackets[$i - 1]);
+                    $written = $span ? '{}' : (isset($this->emptyBlockAttributes[$i]) ? '%%' : '{%%}');
+                }
+                $text .= $this->protect($written);
+                $i = $attributes['end'] - 1;
+
+                continue;
+            }
+            if (isset($this->omittedQuoteBraces[$i])) {
+                continue;
+            }
             $ch = $this->source[$i];
             if ($ch === '\\' && ($this->source[$i + 1] ?? '') !== "\n") {
                 $text .= substr($this->source, $i, min(2, $end - $i));
@@ -98,12 +209,21 @@ final class DjotEmphasisRenderer
 
                 continue;
             }
-            if ($this->mask[$i] === $ch && ((str_contains('_*', $ch) && !isset($this->structural[$i])) || isset($this->literalBrackets[$i]))) {
+            if ($ch === '=' && (isset($this->validBraceClosers[$i]) || isset($this->validBraces[$i - 1]))) {
+                $text .= $this->protect($ch);
+
+                continue;
+            }
+            if ($this->mask[$i] === $ch && ((str_contains('~^_*', $ch) && !isset($this->structural[$i])) || isset($this->literalBrackets[$i]))) {
                 $token = $this->literalPrefix . count($this->literals) . "\0";
                 $this->literals[$token] = '\\' . $ch;
                 $text .= $token;
             } else {
-                $text .= $ch;
+                $text .= isset($this->literalDashes[$i]) ? '\\-' : $ch;
+                if ($ch === '^' && isset($this->structural[$i]) && ($this->source[$i + 1] ?? '') === "\t") {
+                    $text .= ' ';
+                    $i++;
+                }
             }
         }
 
@@ -118,7 +238,7 @@ final class DjotEmphasisRenderer
      */
     private function body(int $start, int $end, array $children, array $outer): string
     {
-            $text = '';
+        $text = '';
         $cursor = $start;
         foreach ($children as $child) {
             $text .= $this->plain($cursor, $child->start) . $this->rendered[spl_object_id($child)];
@@ -131,27 +251,38 @@ final class DjotEmphasisRenderer
     /**
      * @param \MarkupCarve\Carve\Converter\DjotEmphasisSpan $pair
      * @param array<string, true> $outer
+     * @param int $depth
      */
-    private function render(DjotEmphasisSpan $pair, array $outer): string
+    private function render(DjotEmphasisSpan $pair, array $outer, int $depth): string
     {
-        if (isset($outer[$pair->kind])) {
+        if ($depth + $pair->hostDepth >= InlineParser::MAX_INLINE_DEPTH - 1) {
+            if ($this->onFlattened !== null) {
+                ($this->onFlattened)($pair->start);
+            }
+
             return $this->body($pair->openEnd, $pair->close, $pair->children, $outer);
         }
-        $scope = false;
+        $scope = isset($outer[$pair->kind]);
         foreach ($pair->children as $child) {
-            if (array_intersect_key($child->kinds, $outer) !== []) {
+            if (isset($child->kinds[$pair->kind])) {
                 $scope = true;
 
                 break;
             }
         }
-        $content = $this->body($pair->openEnd, $pair->close, $pair->children, $scope ? [$pair->kind => true] : $outer + [$pair->kind => true]);
-        $delimiter = $pair->kind === '_' ? '/' : '*';
-        $forced = $pair->forced || $scope || str_starts_with($content, "\0") || str_ends_with($content, "\0")
+        $content = $this->body($pair->openEnd, $pair->close, $pair->children, $outer + [$pair->kind => true]);
+        if ($pair->kind === '"' || $pair->kind === "'") {
+            return $content;
+        }
+        $delimiter = match ($pair->kind) {
+            '_' => '/', '~' => ',', '^' => '^', '=' => '=', default => '*'
+        };
+        $forced = $this->omitQuoteDelimiters || str_contains('~^', $pair->kind) || $pair->forced || $scope || str_starts_with($content, "\0") || str_ends_with($content, "\0")
                 || ($pair->start > 0 && preg_match('/[A-Za-z0-9_]/', $this->source[$pair->start - 1]) === 1)
                 || preg_match('/[A-Za-z0-9_]/', $this->source[$pair->end] ?? '') === 1
                 || preg_match('/^[ \t\r\n]|[ \t\r\n]$/', $content) === 1
                 || str_starts_with($content, $delimiter) || str_ends_with($content, $delimiter)
+                || ($delimiter === '/' && (($this->source[$pair->start - 1] ?? '') === '/' || ($this->source[$pair->end] ?? '') === '/'))
                 || ($delimiter === '/' && str_starts_with($content, '*') && str_ends_with($content, '*'));
 
         return $this->protect($forced ? '{' . $delimiter : $delimiter) . $content . $this->protect($forced ? $delimiter . '}' : $delimiter);

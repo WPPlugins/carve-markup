@@ -29,6 +29,10 @@ final class TrailingCodeFence
          * @readonly
          */
         public int $hostColumn = 0,
+        /**
+         * @readonly
+         */
+        public bool $pairedInline = false,
     ) {
     }
 }

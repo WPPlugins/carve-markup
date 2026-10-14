@@ -67,7 +67,7 @@ class InlineFootnotesExtension implements ExtensionInterface
                 return;
             }
 
-            if (!$node->hasClass($cssClass)) {
+            if (!$node->hasClassEntry($cssClass)) {
                 return;
             }
 
@@ -87,10 +87,10 @@ class InlineFootnotesExtension implements ExtensionInterface
             $html = '<a id="fnref' . $number . '" href="#fn' . $number . '" role="doc-noteref"';
             if ($renderer->isRoundTripMode()) {
                 $contentHtml = $event->getChildrenHtml();
-                $html .= ' data-djot-inline-footnote-html="'
+                $html .= ' data-carve-inline-footnote-html="'
                     . htmlspecialchars($contentHtml, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
                 if ($cssClass !== 'fn') {
-                    $html .= ' data-djot-inline-footnote-class="'
+                    $html .= ' data-carve-inline-footnote-class="'
                         . htmlspecialchars($cssClass, ENT_QUOTES | ENT_HTML5, 'UTF-8') . '"';
                 }
             }
@@ -106,6 +106,6 @@ class InlineFootnotesExtension implements ExtensionInterface
      */
     protected function isFootnoteSpan(Span $span): bool
     {
-        return $span->hasClass($this->cssClass);
+        return $span->hasClassEntry($this->cssClass);
     }
 }

@@ -108,9 +108,11 @@ export function carveToProseMirror(source, options = {}) {
         }
         try {
             const reparsed = parse(serializeToCarve(doc), options.parse);
-            if (stableAst(ast) !== stableAst(reparsed)) return sourceEnvelope(doc, sourceLayout, reporting);
+            if (stableAst(ast) !== stableAst(reparsed)) {
+                return sourceEnvelope(doc, sourceLayout, reporting, appendable(source, ast, options.parse));
+            }
         } catch {
-            return sourceEnvelope(doc, sourceLayout, reporting);
+            return sourceEnvelope(doc, sourceLayout, reporting, appendable(source, ast, options.parse));
         }
     }
 
@@ -127,7 +129,25 @@ function opaqueDocument(source, ctx = null) {
     };
 }
 
-function sourceEnvelope(doc, sourceLayout, ctx = null) {
+// Whether a block appended after the authored source stays a block of its own.
+// The projection can move blocks (a footnote body written on a list marker
+// line ends up last), so its closing line says nothing about the source's.
+function appendable(source, ast, parseOptions) {
+    try {
+        const probe = parse(`${source.replace(/[ \t\r\n]+$/, '')}\n\nprobe`, parseOptions);
+        // Hoisted definitions follow the last block in `children`, so the probe
+        // is found rather than assumed last.
+        const children = probe.children || [];
+        const at = children.findLastIndex(block => block.type === 'paragraph' && block.children?.length === 1
+            && block.children[0].type === 'text' && block.children[0].value === 'probe');
+        if (at < 0) return false;
+        return stableAst({ ...probe, children: children.filter((_, i) => i !== at) }) === stableAst(ast);
+    } catch {
+        return false;
+    }
+}
+
+function sourceEnvelope(doc, sourceLayout, ctx = null, canAppend = null) {
     // The rich projection is kept, but writing it back would not reproduce the
     // document, so the source and canonical projection ride along as the two
     // merge bases. Edits are applied to the authored branch, preserving layout
@@ -145,6 +165,7 @@ function sourceEnvelope(doc, sourceLayout, ctx = null) {
             carveFingerprint: pmFingerprint(clean),
             carveSourceLayout: JSON.stringify(sourceLayout),
             carveProjectedSource: projectedSource,
+            ...(typeof canAppend === 'boolean' ? { carveSourceAppendable: canAppend } : {}),
         },
     };
 }
@@ -326,6 +347,21 @@ function authoredReferenceAttrs(rawRef) {
     }
 }
 
+// A line block keeps each line's leading spaces by resolving them to
+// no-break spaces, the same node `\ ` produces. Read back as U+00A0 text, the
+// first edit wrote that character into the source, so the run at a line start
+// is the ASCII indentation the author typed. A typed U+00A0 is a text node.
+function lineBlockIndentation(paragraph) {
+    if (paragraph.type !== 'paragraph') return paragraph;
+    let lineStart = true;
+    const children = (paragraph.children || []).map((child) => {
+        if (lineStart && child.type === 'non_breaking_space') return { type: 'text', value: ' ' };
+        lineStart = child.type === 'hard_break' || child.type === 'hard-break';
+        return child;
+    });
+    return { ...paragraph, children };
+}
+
 function convertBlocks(nodes, ctx, localizeLossy = false) {
     return nodes.map((node) => {
         try {
@@ -447,9 +483,13 @@ function convertBlock(node, ctx) {
                 // Mixed task/non-task items in one list are not a thing the
                 // serializer reconstructs cleanly; require the whole list.
                 if (checkedItems.length !== (node.items || []).length) return unsupported('mixed-task-list', node, ctx);
+                const taskListAttrs = {
+                    ...(convertAttrs(node.attrs) || {}),
+                    ...(typeof node.tight === 'boolean' ? { carveTight: node.tight } : {}),
+                };
                 return {
                     type: 'taskList',
-                    ...(typeof node.tight === 'boolean' ? { attrs: { carveTight: node.tight } } : {}),
+                    ...(Object.keys(taskListAttrs).length ? { attrs: taskListAttrs } : {}),
                     content: (node.items || []).map((it) => ({
                         type: 'taskItem',
                         attrs: {
@@ -492,7 +532,8 @@ function convertBlock(node, ctx) {
                 // The MARKER STYLE: `1.` / `1)` / `a.` / `iv.` / the bare `.`.
                 // Dropping it rewrote every alpha and roman list as `1.`.
                 if (node.olType) listNode.attrs.carveOlType = node.olType;
-                if (node.delim) listNode.attrs.carveDelim = node.delim;
+                // carve-js 0.1.11 omits the default `.`; 0.1.9 always wrote it.
+                listNode.attrs.carveDelim = node.delim || '.';
                 // Spell this out in both directions. The schema default is
                 // `true` for newly authored Tiptap lists, while an imported
                 // explicit `1.` list must override that default with `false`.
@@ -506,7 +547,12 @@ function convertBlock(node, ctx) {
             // `block+`: an empty quote holds an empty paragraph, as HTML
             // parsing already gives it (#537).
             const content = convertBlocks(node.children || [], ctx);
-            return { type: 'blockquote', content: content.length ? content : [{ type: 'paragraph' }] };
+            const quote = { type: 'blockquote', content: content.length ? content : [{ type: 'paragraph' }] };
+            const attrs = { ...(convertAttrs(node.attrs) || {}) };
+            // `::: >` and `>` build the same quote; only the spelling differs.
+            if (node.fenced === true) attrs.carveFenced = true;
+            if (Object.keys(attrs).length) quote.attrs = attrs;
+            return quote;
         }
 
         case 'code-block':
@@ -525,7 +571,10 @@ function convertBlock(node, ctx) {
 
         case 'thematic-break':
         case 'thematic_break':
-            return { type: 'horizontalRule' };
+            // The engine records `*` and `_`; a dash rule carries no marker.
+            return node.marker === '*' || node.marker === '_'
+                ? { type: 'horizontalRule', attrs: { carveMarker: node.marker } }
+                : { type: 'horizontalRule' };
 
         case 'image':
             // A bare image as a block (figure-less) is serialized as a paragraph
@@ -548,7 +597,11 @@ function convertBlock(node, ctx) {
 
         case 'line-block':
         case 'line_block':
-            return { type: 'carveLineBlock', attrs: { mode: '|' }, content: convertBlocks(node.children || [], ctx) };
+            return {
+                type: 'carveLineBlock',
+                attrs: { mode: '|' },
+                content: convertBlocks((node.children || []).map(lineBlockIndentation), ctx),
+            };
 
         case 'admonition':
             return convertAdmonition(node, ctx);
@@ -802,7 +855,7 @@ function inlinePlainText(nodes) {
 }
 
 function convertTable(node, ctx) {
-    const table = convertTableCore(node, ctx);
+    const table = withSeparatorWidths(convertTableCore(node, ctx), node);
     if (node.caption) {
         return {
             type: 'carveFigure',
@@ -811,7 +864,15 @@ function convertTable(node, ctx) {
         };
     }
     const attrs = convertAttrs(node.attrs);
-    if (attrs) table.attrs = attrs;
+    if (attrs) table.attrs = { ...attrs, ...(table.attrs || {}) };
+    return table;
+}
+
+// The separator-row form and the `|=` form build the same cells; only
+// `separatorWidths` (carve-js 0.1.11) says which one the author wrote.
+function withSeparatorWidths(table, node) {
+    if (!Array.isArray(node.separatorWidths)) return table;
+    table.attrs = { ...(table.attrs || {}), carveSeparatorWidths: [...node.separatorWidths] };
     return table;
 }
 
@@ -822,29 +883,54 @@ function convertTableCore(node, ctx) {
     (headingRow?.cells || []).forEach((cell, col) => {
         if (cell.header && cell.align) inheritedColumnAligns[col] = cell.align;
     });
+    // A span marker extends its cell only where the grown rectangle covers no
+    // other cell; a blocked one stays an empty cell, as the engine renders it.
+    const startCol = new Map(); // origin cell -> its first column
     const rows = (node.rows || []).map((row) => {
         const cells = [];
         const grid = [];
-        for (let col = 0; col < (row.cells || []).length; col++) {
-            const cell = row.cells[col];
+        const startedHere = new Set();
+        const rowCells = row.cells || [];
+        // A blocked marker is an empty cell of its own, which later markers
+        // may extend, and which takes the text of a continuation row.
+        const blocked = (cell, marker, col) => {
+            const orphan = orphanSpanCell(cell, marker, ctx);
+            cells.push(orphan);
+            grid[col] = orphan;
+            startCol.set(orphan, col);
+            startedHere.add(orphan);
+        };
+        for (let col = 0; col < rowCells.length; col++) {
+            const cell = rowCells[col];
+            if (grid[col]) continue; // consumed by a rowspan to its left
             if (cell.span === 'rowspan') {
                 const origin = previousGrid[col];
-                if (!origin) {
-                    const orphan = orphanSpanCell(cell, '^');
-                    cells.push(orphan);
-                    grid[col] = orphan;
+                if (!origin || startCol.get(origin) !== col) {
+                    blocked(cell, '^', col);
                     continue;
                 }
+                const width = origin.attrs.colspan || 1;
+                const covered = rowCells.slice(col + 1, col + width);
+                if (covered.length !== width - 1 || covered.some(other => !other.span)) {
+                    blocked(cell, '^', col);
+                    continue;
+                }
+                // `^` and `<` both continue a covered column; keep the spelling
+                // when it is not the canonical all-`<`.
+                const markers = covered.map(other => (other.span === 'rowspan' ? '^' : '<')).join('');
+                if (markers.includes('^') || origin.attrs.carveCoverMarkers) {
+                    const before = (origin.attrs.rowspan || 1) - 1;
+                    origin.attrs.carveCoverMarkers ||= Array(before).fill('<'.repeat(width - 1));
+                    origin.attrs.carveCoverMarkers.push(markers);
+                }
                 origin.attrs.rowspan = (origin.attrs.rowspan || 1) + 1;
-                grid[col] = origin;
+                for (let k = 0; k < width; k++) grid[col + k] = origin;
                 continue;
             }
             if (cell.span === 'colspan') {
                 const origin = grid[col - 1];
-                if (!origin) {
-                    const orphan = orphanSpanCell(cell, '<');
-                    cells.push(orphan);
-                    grid[col] = orphan;
+                if (!origin || !startedHere.has(origin)) {
+                    blocked(cell, '<', col);
                     continue;
                 }
                 origin.attrs.colspan = (origin.attrs.colspan || 1) + 1;
@@ -857,33 +943,39 @@ function convertTableCore(node, ctx) {
             const converted = {
                 type: cell.header ? 'tableHeader' : 'tableCell',
                 attrs,
-                content: [{ type: 'paragraph', content: convertInline(cell.children || [], ctx) }],
+                content: [{ type: 'paragraph', content: convertInline(cell.children || [], ctx, true) }],
             };
             cells.push(converted);
             grid[col] = converted;
+            startCol.set(converted, col);
+            startedHere.add(converted);
         }
         previousGrid = grid;
         const convertedRow = { type: 'tableRow', content: cells };
         const rowAttrs = convertAttrs(row.attrs);
         if (rowAttrs) convertedRow.attrs = rowAttrs;
+        if (row.continuationLines > 0) {
+            convertedRow.attrs = { ...(convertedRow.attrs || {}), carveContinuationLines: row.continuationLines };
+        }
         return convertedRow;
     });
     return { type: 'table', content: rows };
 }
 
-function orphanSpanCell(cell, marker) {
+function orphanSpanCell(cell, marker, ctx) {
+    const content = (cell.children || []).length ? convertInline(cell.children, ctx, true) : [];
     return {
         type: cell.header ? 'tableHeader' : 'tableCell',
         attrs: { carveSpanMarker: marker },
-        content: [{ type: 'paragraph' }],
+        content: [content.length ? { type: 'paragraph', content } : { type: 'paragraph' }],
     };
 }
 
-function convertInline(nodes, ctx) {
+function convertInline(nodes, ctx, tableCell = false) {
     const out = [];
-    for (const node of nodes) {
+    for (const [index, node] of nodes.entries()) {
         try {
-            out.push(...convertInlineNode(node, [], ctx));
+            out.push(...convertInlineNode(node, [], ctx, tableCell && index === 0));
         } catch (error) {
             if (ctx.unsupported === 'preserve' && error instanceof UnsupportedNodeError) {
                 const carveSource = sourceFor(node, ctx);
@@ -960,7 +1052,7 @@ function convertCitationItem(item, ctx) {
  * @param {{type: string, attrs?: object}[]} marks
  * @returns {object[]}
  */
-function convertInlineNode(node, marks, ctx) {
+function convertInlineNode(node, marks, ctx, leadingCellWrap = false) {
     switch (node.type) {
         case 'text':
         // An ESCAPED character is literal text and nothing else: the backslash
@@ -1025,11 +1117,17 @@ function convertInlineNode(node, marks, ctx) {
 
             return [{ type: 'text', text: '\n' }];
 
+        case 'cell_wrap':
+            record(ctx, 'degraded', 'cell_wrap',
+                'a continuation join is the space it replaced in the ProseMirror model');
+            return leadingCellWrap ? [] : [{ type: 'text', text: ' ', ...(marks.length ? { marks } : {}) }];
+
         case 'hard-break':
         case 'hard_break':
             return [{ type: 'hardBreak' }];
 
         case 'code': {
+            recordCellWraps(node, ctx);
             // An attribute run on inline code (`` `x`{.cls} ``) belongs to the
             // code mark. The stock mark declares no attributes, so the run used
             // to be dropped on the way in with nothing reporting it - the
@@ -1057,6 +1155,7 @@ function convertInlineNode(node, marks, ctx) {
         }
 
         case 'math': {
+            recordCellWraps(node, ctx);
             const attrs = { src: node.content || '', display: !!node.display, ...(convertAttrs(node.attrs) || {}) };
 
             return [{ type: 'carveMath', attrs, ...(marks.length ? { marks } : {}) }];
@@ -1083,7 +1182,8 @@ function convertInlineNode(node, marks, ctx) {
         case 'footnote_ref':
             return [{
                 type: 'carveFootnote',
-                attrs: { label: node.id || 'note' },
+                // carve-js 0.1.11 names the field `label`; 0.1.9 named it `id`.
+                attrs: { label: node.label || node.id || 'note', ...(convertAttrs(node.attrs) || {}) },
                 ...(marks.length ? { marks } : {}),
             }];
 
@@ -1173,6 +1273,7 @@ function convertInlineNode(node, marks, ctx) {
             }];
 
         case 'raw_inline':
+            recordCellWraps(node, ctx);
             return [{
                 type: 'carveRawInline',
                 attrs: {
@@ -1283,10 +1384,22 @@ function convertInlineNode(node, marks, ctx) {
                 // A mark cannot hold itself; `{*a {*b*}*}` renders the same
                 // without the inner run (#537).
                 if (marks.some((mark) => mark.type === markType)) return descend(node, marks, ctx);
-                return descend(node, [...marks, { type: markType }], ctx);
+                // `/*a*/` and `*/a/*` build the same marks; `boldItalic` says
+                // the author wrote the combined delimiter.
+                const mark = node.type === 'strong' && node.boldItalic
+                    ? { type: markType, attrs: { carveBoldItalic: true } }
+                    : { type: markType };
+                return descend(node, [...marks, mark], ctx);
             }
             throw new UnsupportedNodeError(node.type, node);
         }
+    }
+}
+
+function recordCellWraps(node, ctx) {
+    if (Array.isArray(node.cellWraps) && node.cellWraps.length) {
+        record(ctx, 'degraded', 'cell_wrap',
+            'a continuation join is the space it replaced in the ProseMirror model');
     }
 }
 

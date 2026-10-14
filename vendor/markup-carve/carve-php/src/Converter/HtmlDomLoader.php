@@ -32,12 +32,36 @@ final class HtmlDomLoader
      */
     private const ENCODED_NAME = 'CARVE-N-';
 
+    public static function isCoreCodeBlock(DOMElement $node): bool
+    {
+        if (strtolower($node->tagName) !== 'pre') {
+            return false;
+        }
+        foreach ($node->childNodes as $child) {
+            if ($child instanceof DOMElement && strtolower($child->tagName) === 'code') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static function usesHtml5(): bool
     {
         return class_exists(HTMLDocument::class);
     }
 
     public static function load(string $html): DOMDocument
+    {
+        return self::loadDocument($html);
+    }
+
+    public static function fragment(string $html, string $rootName = 'carve-import-root'): DOMDocument
+    {
+        return self::fragmentDocument($html, $rootName);
+    }
+
+    private static function loadDocument(string $html): DOMDocument
     {
         if (!class_exists(DOMDocument::class)) {
             throw new RuntimeException('HTML import requires the PHP DOM extension (ext-dom).');
@@ -222,7 +246,7 @@ final class HtmlDomLoader
         return preg_match('/\A(?:\s|<!--.*?-->)*(?:<!doctype(?=[\s>])|<(?:html|body)(?=[\s\/>]))/is', $html) === 1;
     }
 
-    public static function fragment(string $html, string $rootName = 'carve-import-root'): DOMDocument
+    private static function fragmentDocument(string $html, string $rootName = 'carve-import-root'): DOMDocument
     {
         if (!class_exists(DOMDocument::class)) {
             throw new RuntimeException('HTML import requires the PHP DOM extension (ext-dom).');

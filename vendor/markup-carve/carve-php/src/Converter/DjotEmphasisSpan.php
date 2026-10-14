@@ -16,6 +16,8 @@ final class DjotEmphasisSpan
      */
     public array $kinds;
 
+    public int $hostDepth = 0;
+
     public function __construct(
         /**
          * @readonly

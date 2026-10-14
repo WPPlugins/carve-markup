@@ -73,6 +73,8 @@ const FENCE_CONTAINERS = new Set(['carveDiv', 'carveTabSet', 'carveTab']);
 // need to know its own maximum depth before it could emit its opening line.
 const CARVE_MIN_FENCE = 3;
 
+const MAX_NESTING_DEPTH = 200;
+
 function carveDivFenceLength(depth) {
     return CARVE_MIN_FENCE + depth;
 }
@@ -274,6 +276,35 @@ function isTightPair(prev, next) {
     return isLineComment(prev) && isLineComment(next);
 }
 
+const LIST_TYPES = ['bulletList', 'orderedList', 'taskList'];
+
+// An empty list item means nothing (divergence-from-djot §2), and a bare
+// marker reparses as a different document, so empty items and lists left with
+// no items never reach the source. The editor model keeps them.
+function isEmptyListItem(item) {
+    return (item.content || []).every((child) => child.type === 'paragraph' && !child.content?.length);
+}
+
+function pruneEmptyListItems(node) {
+    if (!Array.isArray(node?.content)) return node;
+    let changed = false;
+    const content = [];
+    for (const child of node.content) {
+        const pruned = pruneEmptyListItems(child);
+        if (pruned !== child) changed = true;
+        if (LIST_TYPES.includes(node.type) && isEmptyListItem(pruned)) {
+            changed = true;
+            continue;
+        }
+        if (LIST_TYPES.includes(pruned?.type) && !pruned.content?.length) {
+            changed = true;
+            continue;
+        }
+        content.push(pruned);
+    }
+    return changed ? { ...node, content } : node;
+}
+
 export function serializeToCarve(doc, options = {}) {
     const report = options.report && typeof options.report === 'object' ? options.report : null;
     const preservedSource = doc?.attrs?.carveSource;
@@ -291,7 +322,8 @@ export function serializeToCarve(doc, options = {}) {
             // changed the same characters, the editor wins: the user changed
             // that construct and canonical Carve is safer than stale source.
             const currentProjection = serializeToCarve(clean, options);
-            return mergeAuthoredSource(preservedSource, projectedSource, currentProjection);
+            return mergeAuthoredSource(preservedSource, projectedSource, currentProjection,
+                doc.attrs.carveSourceAppendable);
         }
     }
     // A whole-document fallback is already exact Carve source. Sending it
@@ -301,7 +333,10 @@ export function serializeToCarve(doc, options = {}) {
         return doc.content[0].attrs?.carveSource || '';
     }
 
+    doc = pruneEmptyListItems(doc);
     let output = '';
+    // Above zero while a block is rendered into a detached buffer.
+    let detached = 0;
 
     // Reference links write their LABEL, so the definitions they point at have
     // to be written too - otherwise the round trip turns a link into literal
@@ -335,7 +370,7 @@ export function serializeToCarve(doc, options = {}) {
             case 'paragraph': {
                 const paragraphAttrs = serializeAttributes(node.attrs);
                 if (paragraphAttrs) output += paragraphAttrs + '\n';
-                output += serializeParagraphText(node.content) + '\n';
+                output += serializeParagraphText(node.content, fenceDepth) + '\n';
                 break;
             }
 
@@ -441,8 +476,20 @@ export function serializeToCarve(doc, options = {}) {
                 break;
 
             case 'blockquote':
-                const quoteAttrs = serializeAttributes(node.attrs);
+                const quoteAttrs = serializeAttributes(node.attrs, ['carveFenced']);
                 if (quoteAttrs) output += quoteAttrs + '\n';
+                if (node.attrs?.carveFenced) {
+                    const quoteFence = ':'.repeat(carveDivFenceLength(fenceDepth));
+                    output += quoteFence + ' >\n';
+                    (node.content || []).forEach((child, i) => {
+                        serializeNode(child, indent, fenceDepth + 1);
+                        if (i < node.content.length - 1 && !isTightPair(child, node.content[i + 1])) {
+                            output += '\n';
+                        }
+                    });
+                    output += quoteFence + '\n';
+                    break;
+                }
                 // Serialize each child block with proper blank line separation
                 (node.content || []).forEach((child, i) => {
                     const childText = serializeNodeToString(child);
@@ -487,9 +534,14 @@ export function serializeToCarve(doc, options = {}) {
             }
 
             case 'horizontalRule':
-                const ruleAttrs = serializeAttributes(node.attrs);
+                const ruleAttrs = serializeAttributes(node.attrs, ['carveMarker']);
                 if (ruleAttrs) output += ruleAttrs + '\n';
-                output += '---\n';
+                const ruleMarker = node.attrs?.carveMarker === '*' || node.attrs?.carveMarker === '_'
+                    ? node.attrs.carveMarker
+                    : '-';
+                // A dash run on the first line opens frontmatter when a later
+                // `---` closes it, so a dash rule that starts the document is `***`.
+                output += (ruleMarker === '-' && output === '' && detached === 0 ? '*' : ruleMarker).repeat(3) + '\n';
                 break;
 
             case 'hardBreak':
@@ -505,9 +557,14 @@ export function serializeToCarve(doc, options = {}) {
                 break;
             }
 
-            case 'table':
+            case 'table': {
+                // Only the authored run: the table node also carries editor state.
+                const { id, class: cls, carveKeyValues, carveAttrOrder } = node.attrs || {};
+                const tableAttrs = serializeAttributes({ id, class: cls, carveKeyValues, carveAttrOrder });
+                if (tableAttrs) output += tableAttrs + '\n';
                 serializeTable(node);
                 break;
+            }
 
             // A directive is SPELLED like a typed container, so it is written by
             // the carveDiv branch with its `kind` as the opener's word. The type
@@ -759,7 +816,7 @@ export function serializeToCarve(doc, options = {}) {
                 const raw = (node.content || []).map(child => child.text || '').join('');
                 const longest = (raw.match(/`+/g) || []).reduce((max, run) => Math.max(max, run.length), 0);
                 const fence = '`'.repeat(Math.max(3, longest + 1));
-                output += `${fence}=${node.attrs?.format || ''}\n${raw}${raw && !/^\n+$/.test(raw) ? '\n' : ''}${fence}\n`;
+                output += `${fence}=${node.attrs?.format || ''}\n${raw}${raw && !raw.endsWith('\n') ? '\n' : ''}${fence}\n`;
                 break;
             }
 
@@ -930,74 +987,179 @@ export function serializeToCarve(doc, options = {}) {
         // a cell node for grid positions covered by a span, so we rebuild the grid
         // row by row, carrying rowspans forward per column.
         const rowspanCarry = []; // rowspanCarry[col] = remaining rows to fill with `^`
-        rows.forEach(row => {
+        const carryMarker = [];
+        const separatorWidths = table.attrs?.carveSeparatorWidths;
+        const continuationLines = rows.map(row => (row.content || []).some(cell => cell.attrs?.carveSpanMarker && (cell.content || []).some(p => (p.content || []).length))
+            ? Math.max(0, Number(row.attrs?.carveContinuationLines) || 0) : 0);
+        const grid = []; // per row: { header, content, align, attrs } per grid column
+        const owners = []; // { cell, row, col, colspan, rowspan, marker, segments }
+
+        const PARAGRAPH_JOIN = {};
+        // A cell's text stays together. A span marker may need a continuation
+        // line to place text in the cell it resolves into.
+        const segmentsOf = (cell) => {
+            const segments = [{ line: null, nodes: [] }];
+            (cell.content || []).forEach((paragraph, index) => {
+                if (index > 0) segments.at(-1).nodes.push(PARAGRAPH_JOIN);
+                for (const inline of paragraph.content || []) {
+                    segments.at(-1).nodes.push(inline);
+                }
+            });
+            return segments;
+        };
+        const cellText = (nodes) => nodes.map(inline => {
+            if (inline === PARAGRAPH_JOIN) return ' ';
+            let rendered = serializeInline([inline], false);
+            // Pipes inside code spans are literal already: escaping
+            // one there adds a real backslash to the code payload.
+            // Every other inline form still needs table-delimiter
+            // protection.
+            const isCode = inline.type === 'text'
+                && (inline.marks || []).some(mark => mark.type === 'code');
+            // Bare superscript-looking text (`^2^`) is literal in
+            // Carve; only the braced `{^2^}` form is a mark. The
+            // generic prose escaper is intentionally conservative,
+            // but retaining that escape changes the parsed AST.
+            if (inline.type === 'text' && !(inline.marks || []).length) {
+                rendered = rendered.replace(/\\\^/g, '^');
+            }
+            return isCode ? rendered : rendered.replace(/\|/g, '\\|');
+        }).join('')
+            // A table cell occupies one physical line.
+            .replace(/\n/g, ' ');
+
+        rows.forEach((row, rowIndex) => {
             const cells = row.content || [];
-            const out = []; // { header, content } per grid column, incl. `^`/`<` fillers
+            const out = [];
             let col = 0;
             let ci = 0;
             while (ci < cells.length || rowspanCarry.slice(col).some(c => c > 0)) {
                 if (rowspanCarry[col] > 0) {
-                    out.push({ header: false, content: '^' });
+                    // `^` under the cell's first column, `<` under the rest.
+                    const { cell: spanning, offset } = carryMarker[col];
+                    const spanRow = (spanning.attrs?.rowspan || 1) - 1 - rowspanCarry[col];
+                    out.push({
+                        header: false,
+                        content: offset === 0 ? '^' : spanning.attrs?.carveCoverMarkers?.[spanRow]?.[offset - 1] || '<',
+                    });
                     rowspanCarry[col]--;
                     col++;
                     continue;
                 }
                 if (ci >= cells.length) break;
                 const cell = cells[ci++];
-                if (cell.attrs?.carveSpanMarker) {
-                    out.push({ header: Boolean(cell.type === 'tableHeader'), content: cell.attrs.carveSpanMarker });
-                    col++;
-                    continue;
-                }
                 const colspan = cell.attrs?.colspan || 1;
                 const rowspan = cell.attrs?.rowspan || 1;
                 const header = cell.type === 'tableHeader';
-                const content = (cell.content || [])
-                    .map(p => (p.content || []).map(inline => {
-                        let rendered = serializeInline([inline], false);
-                        // Pipes inside code spans are literal already: escaping
-                        // one there adds a real backslash to the code payload.
-                        // Every other inline form still needs table-delimiter
-                        // protection.
-                        const isCode = inline.type === 'text'
-                            && (inline.marks || []).some(mark => mark.type === 'code');
-                        // Bare superscript-looking text (`^2^`) is literal in
-                        // Carve; only the braced `{^2^}` form is a mark. The
-                        // generic prose escaper is intentionally conservative,
-                        // but retaining that escape changes the parsed AST.
-                        if (inline.type === 'text' && !(inline.marks || []).length) {
-                            rendered = rendered.replace(/\\\^/g, '^');
-                        }
-                        return isCode ? rendered : rendered.replace(/\|/g, '\\|');
-                    }).join(''))
-                    .join(' ')
-                    // A table cell occupies one physical line.
-                    .replace(/\n/g, ' ');
-                out.push({ header, content, align: cell.attrs?.textAlign || null, attrs: cell.attrs });
-                if (rowspan > 1) rowspanCarry[col] = rowspan - 1;
+                const marker = cell.attrs?.carveSpanMarker || null;
+                const segments = segmentsOf(cell);
+                owners.push({ row: rowIndex, col, colspan, rowspan, marker, segments });
+                if (marker) out.push({ header, content: marker });
+                else out.push({ header, content: cellText(segments[0].nodes), align: cell.attrs?.textAlign || null, attrs: cell.attrs });
+                if (rowspan > 1) { rowspanCarry[col] = rowspan - 1; carryMarker[col] = { cell, offset: 0 }; }
                 col++;
                 for (let k = 1; k < colspan; k++) {
                     out.push({ header: false, content: '<' });
-                    if (rowspan > 1) rowspanCarry[col] = rowspan - 1;
+                    if (rowspan > 1) { rowspanCarry[col] = rowspan - 1; carryMarker[col] = { cell, offset: k }; }
                     col++;
                 }
+            }
+            grid.push(out);
+        });
+
+        // Put each joined piece back on a continuation line: the first row in
+        // the cell's span that has that line, and the next column of the cell
+        // when one line holds several pieces. A marker cell has no text of its
+        // own, so its first piece came from a continuation line too.
+        const continued = rows.map((_, r) => Array.from({ length: continuationLines[r] + 1 }, () => []));
+        for (const owner of owners) {
+            const pieces = owner.segments.map((segment, index) => ({
+                line: index === 0 ? (owner.marker ? 1 : null) : segment.line,
+                row: segment.row, col: segment.col,
+                text: cellText(segment.nodes),
+            }));
+            let cursor = { row: owner.row, line: 0, col: owner.col };
+            for (const piece of pieces) {
+                if (piece.line === null || piece.text === '') continue;
+                // The engine names the row and column a join came from.
+                const r = owner.row + (piece.row || 0);
+                const c = owner.col + (piece.col || 0);
+                if ((piece.row || piece.col) && r < rows.length && continuationLines[r] >= piece.line
+                    && c < owner.col + owner.colspan && continued[r][piece.line][c] === undefined) {
+                    continued[r][piece.line][c] = piece.text;
+                    cursor = { row: r, line: piece.line, col: c };
+                    continue;
+                }
+                let placed = false;
+                for (let r = cursor.row; r < owner.row + owner.rowspan && r < rows.length && !placed; r++) {
+                    if (continuationLines[r] < piece.line) continue;
+                    let column = owner.col;
+                    if (r === cursor.row && piece.line < cursor.line) continue;
+                    if (r === cursor.row && piece.line === cursor.line) {
+                        column = cursor.col + 1;
+                        if (column >= owner.col + owner.colspan) continue;
+                    }
+                    continued[r][piece.line][column] = piece.text;
+                    cursor = { row: r, line: piece.line, col: column };
+                    placed = true;
+                }
+                if (!placed && piece.text !== '') {
+                    const { row: r, line, col: c } = cursor;
+                    if (line > 0) continued[r][line][c] = `${continued[r][line][c] || ''} ${piece.text}`.trim();
+                }
+            }
+        }
+
+        const cellAttrsOf = c => serializeAttributes(c.attrs, ['colspan', 'rowspan', 'colwidth', 'textAlign', 'carveInheritedTextAlign', 'carveSpanMarker', 'carveCoverMarkers']);
+        rows.forEach((row, rowIndex) => {
+            const out = grid[rowIndex];
+            const rowAttrs = serializeAttributes(row.attrs, ['textAlign', 'carveContinuationLines']);
+            const continuation = () => {
+                for (let line = 1; line <= continuationLines[rowIndex]; line++) {
+                    const pieces = out.map((_, column) => continued[rowIndex][line][column] || '');
+                    output += '+ ' + pieces.join(' | ') + ' |\n';
+                }
+            };
+            // The author's separator row: the head row is written plain and its
+            // alignment moves into the separator's colons. Any shape the form
+            // cannot spell keeps the `|=` cells.
+            // A ragged table's separator may count fewer or more cells than
+            // its head row; a head cell past the separator has no alignment.
+            const separatorForm = rowIndex === 0 && Array.isArray(separatorWidths)
+                && separatorWidths.length > 0 && continuationLines[0] === 0
+                && separatorWidths.every(width => Number.isInteger(width) && width > 0)
+                && out.every((c, i) => c.header && c.content !== '<' && c.content !== '^'
+                    && (i < separatorWidths.length || !c.align))
+                && rows.slice(1).every(other => !(other.content || []).some(cell => cell.type === 'tableHeader'));
+            if (separatorForm) {
+                output += out.map(c => '|' + cellAttrsOf(c) + ' ' + c.content + ' ').join('') + '|' + rowAttrs + '\n';
+                output += separatorWidths.map((width, i) => {
+                    const dashes = '-'.repeat(width);
+                    const align = out[i]?.align;
+                    if (align === 'left') return '|:' + dashes;
+                    if (align === 'right') return '|' + dashes + ':';
+                    if (align === 'center') return '|:' + dashes + ':';
+                    return '|' + dashes;
+                }).join('') + '|\n';
+                return;
             }
             let line = '';
             for (const c of out) {
                 const align = c.align === 'left' ? '<' : c.align === 'right' ? '>' : c.align === 'center' ? '~' : '';
-                const cellAttrs = serializeAttributes(c.attrs, ['colspan', 'rowspan', 'colwidth', 'textAlign', 'carveInheritedTextAlign', 'carveSpanMarker']);
                 // Cell attributes bind after the kind/alignment markers.
-                line += '|' + (c.header ? '=' : '') + align + cellAttrs + ' ' + c.content + ' ';
+                line += '|' + (c.header ? '=' : '') + align + cellAttrsOf(c) + ' ' + c.content + ' ';
             }
-            const rowAttrs = serializeAttributes(row.attrs, ['textAlign']);
             output += line + '|' + rowAttrs + '\n';
+            continuation();
         });
     }
 
     function serializeNodeToString(node) {
         const oldOutput = output;
         output = '';
+        detached++;
         serializeNode(node);
+        detached--;
         const result = output;
         output = oldOutput;
         return trimSource(result);
@@ -1018,7 +1180,7 @@ export function serializeToCarve(doc, options = {}) {
                 // only its FIRST line does. A soft break puts every later line
                 // at column 0, where a block opener stops being text
                 // (carve-grammars#145).
-                output += escapeContinuationOpeners(serializeInline(child.content)) + '\n';
+                output += escapeContinuationOpeners(escapeLeadingOpener(child.content, serializeInline(child.content), true)) + '\n';
             } else if (i === 0) {
                 // The caller has already written this item's marker and one
                 // separating space. A block authored on that marker line must
@@ -1151,8 +1313,31 @@ export function serializeToCarve(doc, options = {}) {
         return text.replace(CONTINUATION_BLOCK_OPENER, '\n ');
     }
 
-    function serializeParagraphText(content) {
-        const text = serializeInline(content);
+    // A block opener at the START of a paragraph, where the line sits at column
+    // 0 or right after a container marker. Each alternative was measured to
+    // turn `opener + T` into a block in carve-js and to stay text when it is
+    // not one (a tab separator, an all-blank row, an attribute run that is not
+    // valid). The escape goes on the punctuation, since a backslash before a
+    // letter or digit is literal.
+    const LEADING_BLOCK_OPENER =
+        /^(?:(?=#{1,6} +\S|[-*.] |>(?: |\n|$)|:: +\S|~{3,}|(?:-{3,}|\*{3,}|_{3,}|\|[^\n]*\||\{(?:[#.][^\s}]|:[A-Za-z][\w-]*[\s}]|[A-Za-z][\w-]*[=\s}])[^}\n]*\})[ \t]*(?:\n|$))|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)(?=[.)] ))/;
+    // On a list item's marker line, a following lazy line folds a colon
+    // opener back into the paragraph, so only a one-line paragraph needs it.
+    const LEADING_COLON_FENCE = /^(?=:{3,}(?: +(?:[A-Za-z0-9_][\w-]*|\|))? *(?:\n|$))/;
+
+    function escapeLeadingOpener(content, text, onMarkerLine = false) {
+        const first = content?.[0];
+        if (first?.type !== 'text' || first.marks?.length) return text;
+        const match = LEADING_BLOCK_OPENER.exec(text)
+            ?? (onMarkerLine && text.includes('\n') ? null : LEADING_COLON_FENCE.exec(text));
+        return match ? `${match[0]}\\${text.slice(match[0].length)}` : text;
+    }
+
+    // Past the spec's MAX_NESTING_DEPTH an opener is literal text already
+    // (PART 9 §25 resource bounds), so the escape would only respell it.
+    function serializeParagraphText(content, fenceDepth = 0) {
+        const inline = serializeInline(content);
+        const text = fenceDepth >= MAX_NESTING_DEPTH ? inline : escapeLeadingOpener(content, inline);
         if (LEADING_DEFINITION_ESCAPE.test(text)) {
             // A real leading space is safe here UNLESS this paragraph is
             // about to be the first thing written to `output` at all - only
@@ -1242,6 +1427,18 @@ export function serializeToCarve(doc, options = {}) {
         if (!content) return '';
         let result = '';
         let resumeDelimitedBold = false;
+        let laterSets = null;
+        const laterDelimiters = (index) => {
+            if (!laterSets) {
+                laterSets = [];
+                let found = new Set();
+                for (let at = content.length - 1; at >= 0; at--) {
+                    laterSets[at] = found;
+                    found = delimitersIn(content[at], new Set(found));
+                }
+            }
+            return laterSets[index];
+        };
 
         const referenceLinkAt = (index) => {
             const candidate = content[index];
@@ -1267,9 +1464,9 @@ export function serializeToCarve(doc, options = {}) {
             if (node.type === 'carveInlineNote') {
                 // A note's content recognizes NO note (carve corpus 309), so a
                 // `[^label]` inside the body is literal text there and the
-                // structural escaper's `\\[^` is not only unnecessary but
+                // structural escaper's `\\[^` and `\\^[` are not only unnecessary but
                 // wrong - it re-spells text the author wrote plain.
-                const body = serializeInline(node.content, false).replace(/\\\[(?=\^)/g, '[');
+                const body = serializeInline(node.content, false).replace(/\\\[(?=\^)/g, '[').replace(/\\\^(?=\[)/g, '^');
                 result += '^[' + body + ']' + serializeAttributes(node.attrs, []);
                 return;
             }
@@ -1448,6 +1645,20 @@ export function serializeToCarve(doc, options = {}) {
                     && (autoRaw === autoTarget || 'mailto:' + autoRaw === autoTarget)
                     // `>` would close the form early and whitespace ends it.
                     && autoRaw !== '' && !/[>\s]/.test(autoRaw);
+                const previous = result.slice(-1);
+                const beforePrevious = result.slice(-2, -1);
+                // A marked neighbor starts with its own delimiter or bracket.
+                const next = content[idx + 1];
+                const following = next?.type === 'text' && !(next.marks || []).length ? (next.text || '')[0] || '' : '';
+                const glued = (delim) => WORD_CHARACTER.test(previous) || previous === delim
+                    || ((delim === '/' || delim === '_') && (previous === '/' || previous === '_')
+                        && beforePrevious !== '' && !/\s/.test(beforePrevious))
+                    || WORD_CHARACTER.test(following);
+                // `/*a*/`: the combined delimiter the author wrote, where the
+                // neighbors let it open and close.
+                const boldItalic = hasBold && hasItalic
+                    && marks.find(m => m.type === 'bold')?.attrs?.carveBoldItalic
+                    && !node.carveOpenRun && !glued('*') && !glued('/');
                 let t;
                 if (writeAutolink) {
                     t = '<' + autoRaw + '>';
@@ -1488,7 +1699,15 @@ export function serializeToCarve(doc, options = {}) {
                     // (Bare `=x=` IS a single-char delimiter at a word
                     // boundary; a bare `^` / `,` is literal text - sup/sub are
                     // the braced `{^ ^}` / `{, ,}` forms only.)
-                    t = escapeStructural(text).replace(/[*/_~^]/g, '\\$&');
+                    // Skip a delimiter escapeStructural already escaped (`\^[`).
+                    // Inside `/*...*/` a doubled delimiter is literal and needs no
+                    // escape, unless it touches the run's edge, where it would
+                    // merge with the mark's own delimiter.
+                    const escaped = escapeStructural(text);
+                    t = escaped.replace(/(?<!(?:^|[^\\])(?:\\\\)*\\)([*/_~^])\1*/g, (run, _char, at) => (
+                        boldItalic && run.length > 1 && at > 0 && at + run.length < escaped.length
+                            ? run
+                            : run.replace(/./g, '\\$&')));
                 } else {
                     // Plain text: structural + pair-aware emphasis-opener escaping.
                     // More inline content after this run means a trailing
@@ -1498,7 +1717,12 @@ export function serializeToCarve(doc, options = {}) {
                     // one in an adjacent inline node across the mark boundary
                     // (`*` + linked `bold` + `*` -> `*[bold](u)*`). Escape an
                     // unescaped, non-doubled edge delimiter when a sibling abuts it.
-                    if (idx < content.length - 1) t = escapeTrailingDelimiter(t);
+                    if (idx < content.length - 1) {
+                        t = escapeTrailingDelimiter(t);
+                        // A lone opener away from the edge pairs with a later
+                        // sibling's delimiter too (`~a *x ~>y~}` opens at `~a`).
+                        t = escapeCrossRunOpeners(t, laterDelimiters(idx));
+                    }
                     if (idx > 0) t = escapeLeadingDelimiter(t);
                 }
                 // If this run will be wrapped in a bracket label (link / span /
@@ -1519,7 +1743,7 @@ export function serializeToCarve(doc, options = {}) {
                 // such dilemma - the engines skip code spans when scanning for
                 // a label's closing bracket, and skipping editorial comments
                 // the same way is the real fix (markup-carve/carve#403).
-                if ((link || carveSpan || abbr) && !hasCode && !hasCriticComment && !writeAutolink) {
+                if ((link || carveSpan || abbr) && !hasCode && !hasCriticComment && !writeAutolink && !node.carveVerbatim) {
                     t = t.replace(/]/g, '\\]');
                 }
                 const bareable = (delim) => {
@@ -1562,15 +1786,6 @@ export function serializeToCarve(doc, options = {}) {
                 // only the forced form keeps the mark.
                 const outermost = link || carveSpan || abbr ? null
                     : hasBold ? '*' : hasItalic ? '/' : hasUnderline ? '_' : hasStrike && !hasDelete ? '~' : null;
-                const previous = result.slice(-1);
-                const beforePrevious = result.slice(-2, -1);
-                // A marked neighbor starts with its own delimiter or bracket.
-                const next = content[idx + 1];
-                const following = next?.type === 'text' && !(next.marks || []).length ? (next.text || '')[0] || '' : '';
-                const glued = (delim) => WORD_CHARACTER.test(previous) || previous === delim
-                    || ((delim === '/' || delim === '_') && (previous === '/' || previous === '_')
-                        && beforePrevious !== '' && !/\s/.test(beforePrevious))
-                    || WORD_CHARACTER.test(following);
                 const wrap = (delim) => {
                     const forced = runOpen || (delim === outermost && glued(delim));
                     runOpen = false;
@@ -1583,8 +1798,12 @@ export function serializeToCarve(doc, options = {}) {
                     t = forced ? '{=' + t + '=}' : '=' + t + '=';
                 }
                 if (hasUnderline) t = wrap('_');
-                if (hasItalic) t = wrap('/');
-                if (hasBold) t = wrap('*');
+                if (boldItalic) {
+                    t = '/*' + t + '*/';
+                } else {
+                    if (hasItalic) t = wrap('/');
+                    if (hasBold) t = wrap('*');
+                }
                 if (resumeDelimitedBold && hasBold && t.startsWith('*')) {
                     t = t.slice(1);
                     resumeDelimitedBold = false;
@@ -1688,6 +1907,13 @@ export function serializeToCarve(doc, options = {}) {
                     t = '[' + t + ']' + serializeAttributes(attrs, ['title', 'resolved'], true);
                 }
 
+                // A literal `{` ahead of a delimiter-led run spells a braced
+                // opener with it (`{` + `*x*` is a forced strong run).
+                const before = content[idx - 1];
+                if (/^[*/_~=^,+\-#%]/.test(t) && /(?:^|[^\\])(?:\\\\)*\{$/.test(result)
+                    && before?.type === 'text' && !(before.marks || []).length && !before.carveVerbatim) {
+                    result = result.slice(0, -1) + '\\{';
+                }
                 result += t;
             } else if (node.type === 'hardBreak') {
                 result += '\\\n';
@@ -1716,7 +1942,7 @@ export function serializeToCarve(doc, options = {}) {
                     result += node.attrs.carveSource;
                 } else {
                     const label = node.attrs?.label || 'note';
-                    result += '[^' + label + ']';
+                    result += '[^' + label + ']' + serializeAttributes(node.attrs, ['label']);
                 }
             } else if (node.type === 'carveMath') {
                 // Math source is raw; widen the backtick fence past any internal
@@ -1753,14 +1979,18 @@ export function serializeToCarve(doc, options = {}) {
     return result;
 }
 
-function mergeAuthoredSource(authored, baseline, edited) {
+function mergeAuthoredSource(authored, baseline, edited, appendable = null) {
     // Appending and prepending blocks are the most common editor operations.
     // Handle them without diff alignment: repeated punctuation can otherwise
     // make a character diff align an untouched delimiter with the new text and
     // needlessly replace the author's spelling in the original document.
     const appended = edited.startsWith(baseline) ? edited.slice(baseline.length) : null;
     const baselineClose = baseline.match(/(?:^|\n)([ \t]*(?:`{3,}|~{3,}|:{3,}))$/)?.[1];
-    const authoredHasClose = !baselineClose || authored.trimEnd().endsWith(baselineClose);
+    // The loader measured this against the engine when it could; the closing
+    // fence comparison is the fallback for a document built without it.
+    const authoredHasClose = typeof appendable === 'boolean'
+        ? appendable
+        : !baselineClose || authored.trimEnd().endsWith(baselineClose);
     if (appended?.startsWith('\n\n') && authoredHasClose) return authored.trimEnd() + appended;
     if (edited.endsWith(baseline)) return edited.slice(0, -baseline.length) + authored;
 
@@ -1793,11 +2023,16 @@ function mergeAuthoredSource(authored, baseline, edited) {
  *   emoji `:name:` (not modeled by CarveKit)
  */
 function escapeStructural(text, trailingSafe = false) {
+    let subscripts;
     return resolvedSpaces(text, trailingSafe)
         // A backslash that would otherwise escape a following escapable char.
         .replace(/\\(?=[\\`*_/~^=,{}[\]()<>@#%!|.+-])/g, '\\\\')
         .replace(/`/g, '\\`')
         .replace(/\[(?=\^)/g, '\\[')
+        // `^[note]` is an inline note anywhere, intraword too; `^[]` stays text.
+        .replace(/\^(?=\[\s*[^\s\]][^\n]*\])/g, '\\^')
+        // `%%` after whitespace or at a line start comments out the rest of the line.
+        .replace(/(^|[ \t\n])%%/g, '$1\\%%')
         .replace(/\[(?=[^\]\n]*\][([{:])/g, '\\[')
         // An EMPTY doubled pair is text since carve-js 0.1.5, so escaping the
         // brace there does not protect a construct - it creates a difference.
@@ -1809,6 +2044,7 @@ function escapeStructural(text, trailingSafe = false) {
         // `%` is NOT among them: `{%%}` is an empty COMMENT and renders to
         // nothing, so its brace still has a construct to protect.
         .replace(/\{(?!([+\-~#=])\1\})(?=[+\-~#=%])/g, '\\{')
+        .replace(/\{(?=,)/g, (brace, at, all) => ((subscripts ??= subscriptOpeners(all)).has(at) ? '\\{' : brace))
         .replace(/(^|[^\w.])@(?=[A-Za-z0-9_])/g, '$1\\@')
         .replace(/(^|[^\w])#(?=[A-Za-z0-9_])/g, '$1\\#')
         // A `:name:` symbol only opens at a word boundary, and its name starts
@@ -1836,9 +2072,94 @@ function escapeEmphasisOpeners(text) {
     return text
         .replace(/(?<!\*)\*(?=[^*\s\n](?:[^*\n]*[^*\s\n])?\*(?!\*))/g, '\\*')
         .replace(/(?<!~)~(?=[^~\s\n](?:[^~\n]*[^~\s\n])?~(?!~))/g, '\\~')
-        .replace(/(?<!\^)\^(?=[^^\s\n](?:[^^\n]*[^^\s\n])?\^(?!\^))/g, '\\^')
+        .replace(/(?<![\^\\])\^(?=[^^\s\n](?:[^^\n]*[^^\s\n])?\^(?!\^))/g, '\\^')
         .replace(/(^|[\s([{<"'])(?<!\/)\/(?=[^/\s\n](?:[^/\n]*[^/\s\n])?\/(?!\/))/g, '$1\\/')
-        .replace(/(^|[\s([{<"'])(?<!_)_(?=[^_\s\n](?:[^_\n]*[^_\s\n])?_(?!_))/g, '$1\\_');
+        .replace(/(^|[\s([{<"'])(?<!_)_(?=[^_\s\n](?:[^_\n]*[^_\s\n])?_(?!_))/g, '$1\\_')
+        // `=>` and `<=` are arrows and comparisons, never a highlight edge.
+        .replace(/(?<![A-Za-z0-9_=\\])=(?=[^=\s>](?:[^=\n]*[^=\s<])?=(?![=A-Za-z0-9]))/g, '\\=');
+}
+
+/**
+ * The offsets of every `{,` that opens a subscript: a `,}` closes it later in
+ * the run, after some content and without leaving a bracket run it sits in
+ * (`[{,a],}` is text). `{,,}` is text too. One pass: each opener waits at its
+ * bracket depth for the first `,}` or enclosing `]` at that depth.
+ */
+function subscriptOpeners(text) {
+    const opens = new Set();
+    const waiting = new Map();
+    let depth = 0;
+    const park = (at) => {
+        if (!waiting.has(depth)) waiting.set(depth, []);
+        waiting.get(depth).push(at);
+    };
+    const settle = (level, at, closes) => {
+        const queue = waiting.get(level);
+        if (!queue) return;
+        // An opener sees only events from two past its own `{`.
+        const keep = queue.filter((open) => at < open + 2);
+        for (const open of queue) if (at >= open + 2 && closes(open)) opens.add(open);
+        if (keep.length) waiting.set(level, keep);
+        else waiting.delete(level);
+    };
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (ch === '{' && text[i + 1] === ',') park(i);
+        if (ch === '\\') {
+            if (text[i + 1] === '{' && text[i + 2] === ',') park(i + 1);
+            i++;
+            continue;
+        }
+        if (ch === '[') depth++;
+        else if (ch === ']' && depth > 0) {
+            settle(depth, i, () => false);
+            depth--;
+        } else if (ch === ',' && text[i + 1] === '}') settle(depth, i, (open) => i > open + 2);
+    }
+    return opens;
+}
+
+const MARK_DELIMITERS = { bold: '*', italic: '/', underline: '_', strike: '~', highlight: '=' };
+
+/** Collect the emphasis delimiters an inline node, or anything inside it, can write. */
+function delimitersIn(value, found) {
+    if (Array.isArray(value)) {
+        for (const item of value) delimitersIn(item, found);
+        return found;
+    }
+    if (!value || typeof value !== 'object') return found;
+    // Code content is literal, so its delimiters close nothing outside it.
+    const literal = (value.marks || []).some((mark) => mark.type === 'code' || mark.type === 'carveCriticComment');
+    if (typeof value.text === 'string' && !literal) {
+        for (const ch of value.text) if ('*/_~='.includes(ch)) found.add(ch);
+    }
+    for (const mark of value.marks || []) if (MARK_DELIMITERS[mark.type]) found.add(MARK_DELIMITERS[mark.type]);
+    if (value.type === 'carveSubstitution') found.add('~');
+    delimitersIn(value.content, found);
+    delimitersIn(value.attrs?.old, found);
+    delimitersIn(value.attrs?.new, found);
+    return found;
+}
+
+const UNESCAPED = String.raw`(?<!(?:^|[^\\])(?:\\\\)*\\)`;
+const CROSS_RUN_OPENERS = {
+    '*': new RegExp(UNESCAPED + String.raw`(?<!\*)\*(?=[^*\s])`, 'g'),
+    '~': new RegExp(UNESCAPED + String.raw`(?<!~)~(?=[^~\s])`, 'g'),
+    '/': /(?<=^|[\s([{<"'])(?<!\/)\/(?=[^/\s])/g,
+    '_': /(?<=^|[\s([{<"'])(?<!_)_(?=[^_\s])/g,
+    '=': /(?<![A-Za-z0-9_=\\])=(?=[^=\s>])/g,
+};
+
+/**
+ * Escape each still-bare delimiter in a run that could OPEN a span whose closer
+ * a later sibling writes. `later` holds the delimiters the rest of the
+ * paragraph can write; a delimiter none of them repeats stays bare.
+ */
+function escapeCrossRunOpeners(s, later) {
+    for (const [delimiter, pattern] of Object.entries(CROSS_RUN_OPENERS)) {
+        if (later.has(delimiter)) s = s.replace(pattern, '\\$&');
+    }
+    return s;
 }
 
 /** Escape a lone emphasis delimiter at the start of a run (cross-node closer). */

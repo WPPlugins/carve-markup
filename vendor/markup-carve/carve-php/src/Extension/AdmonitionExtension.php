@@ -179,8 +179,9 @@ class AdmonitionExtension implements ExtensionInterface
      */
     protected function getAdmonitionType(Div $node): ?string
     {
-        foreach ($node->getClassList() as $class) {
-            if (in_array($class, $this->types, true)) {
+        $types = array_fill_keys($this->types, true);
+        foreach ($node->getClassEntries() as $class) {
+            if (isset($types[$class])) {
                 return $class;
             }
         }
@@ -201,9 +202,12 @@ class AdmonitionExtension implements ExtensionInterface
 
         // Build class list
         $classes = [$this->containerClass, $type];
-        foreach ($node->getClassList() as $class) {
-            if (!in_array($class, $classes, true) && !in_array($class, $this->types, true)) {
+        $seen = array_fill_keys($classes, true);
+        $types = array_fill_keys($this->types, true);
+        foreach ($node->getClassEntries() as $class) {
+            if (!isset($seen[$class]) && !isset($types[$class])) {
                 $classes[] = $class;
+                $seen[$class] = true;
             }
         }
         $classAttr = implode(' ', $classes);
@@ -213,10 +217,10 @@ class AdmonitionExtension implements ExtensionInterface
 
         // Add round-trip data attributes
         if ($renderer->isRoundTripMode()) {
-            $extraAttrs .= ' data-djot-admonition-type="' . StringUtil::escapeHtml($type) . '"';
+            $extraAttrs .= ' data-carve-admonition-type="' . StringUtil::escapeHtmlAttribute($type) . '"';
             // Store custom title if provided (null means auto-generated)
             if ($customTitle !== null) {
-                $extraAttrs .= ' data-djot-admonition-title="' . StringUtil::escapeHtml($customTitle) . '"';
+                $extraAttrs .= ' data-carve-admonition-title="' . StringUtil::escapeHtmlAttribute($customTitle) . '"';
             }
         }
 

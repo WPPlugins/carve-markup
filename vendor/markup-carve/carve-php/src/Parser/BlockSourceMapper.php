@@ -26,6 +26,7 @@ use MarkupCarve\Carve\Node\Inline\SoftBreak;
 use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\Utility\IndentationHelper;
+use WeakMap;
 
 /**
  * Maps block and inline source spans.
@@ -34,6 +35,11 @@ use MarkupCarve\Carve\Parser\Utility\IndentationHelper;
  */
 final class BlockSourceMapper
 {
+    /**
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Node, int>
+     */
+    private WeakMap $ownedFenceEnds;
+
     /**
      * @param \MarkupCarve\Carve\Parser\BlockParserState $state
      * @param \Closure(): \MarkupCarve\Carve\Parser\Block\TableParser $getTableParser
@@ -44,6 +50,7 @@ final class BlockSourceMapper
         private Closure $getTableParser,
         private Closure $positionSourceCallback,
     ) {
+        $this->ownedFenceEnds = new WeakMap();
     }
 
     /**
@@ -119,8 +126,10 @@ final class BlockSourceMapper
 
         // Both ends must actually be found in the lines they claim, or the span
         // would cover bytes belonging to something else.
-        $firstFound = $firstText === '' ? $firstColumn : strpos($this->state->source->sourceLines[$firstLine] ?? '', $firstText);
-        $lastFound = $lastText === '' ? $lastColumn : strpos($this->state->source->sourceLines[$lastLine] ?? '', $lastText);
+        $firstRaw = $this->state->source->sourceLines[$firstLine] ?? '';
+        $lastRaw = $this->state->source->sourceLines[$lastLine] ?? '';
+        $firstFound = $firstText === '' ? $firstColumn : strpos($firstRaw, $firstText, $this->footnoteBodyStart($firstRaw, $firstText));
+        $lastFound = $lastText === '' ? $lastColumn : strpos($lastRaw, $lastText, $this->footnoteBodyStart($lastRaw, $lastText));
         if ($firstFound === false || $lastFound === false) {
             return null;
         }
@@ -200,7 +209,7 @@ final class BlockSourceMapper
         $index = 0;
         foreach ($contentLines as [$sourceLine, $column, $length, $lineText]) {
             $rawLine = $this->state->source->sourceLines[$sourceLine] ?? '';
-            $searchFrom = $index === 0 ? min($firstLineSearchFrom, strlen($rawLine)) : 0;
+            $searchFrom = max($index === 0 ? min($firstLineSearchFrom, strlen($rawLine)) : 0, $this->footnoteBodyStart($rawLine, $lineText));
             $index++;
             $lineStart = $this->state->source->lineStartOffsets[$sourceLine] ?? null;
             // Nested content arrives already re-indented, so the column measured
@@ -228,6 +237,16 @@ final class BlockSourceMapper
         }
 
         return $any ? $map->withSource($this->positionSource(), $this->state->source->positionIndex) : null;
+    }
+
+    private function footnoteBodyStart(string $rawLine, string $bodyLine): int
+    {
+        if (preg_match('/\[\^[^\]]+\]: +/', $rawLine, $match, PREG_OFFSET_CAPTURE) !== 1) {
+            return 0;
+        }
+        $bodyStart = $match[0][1] + strlen($match[0][0]);
+
+        return str_starts_with(substr($rawLine, $bodyStart), $bodyLine) ? $bodyStart : 0;
     }
 
     /**
@@ -815,6 +834,40 @@ final class BlockSourceMapper
         );
     }
 
+    /**
+     * The source byte a `cell_wrap` stands on: the `+` of its continuation
+     * line, or, for a later join from the same line, the pipe before its
+     * fragment (CARVE-P12-069).
+     */
+    public function cellWrapSpan(int $sourceLine, int $fragmentColumn, bool $atPipe): ?SourceSpan
+    {
+        if (!$this->state->source->trackPositions) {
+            return null;
+        }
+        $lineStart = $this->state->source->lineStartOffsets[$sourceLine] ?? null;
+        $line = $this->state->source->sourceLines[$sourceLine] ?? null;
+        if ($lineStart === null || $line === null) {
+            return null;
+        }
+        if ($atPipe) {
+            $at = strrpos(substr($line, 0, $fragmentColumn), '|');
+        } else {
+            $at = preg_match('/^[ \t>]*\+/', $line, $m) === 1 ? strlen($m[0]) - 1 : false;
+        }
+        if ($at === false) {
+            return null;
+        }
+
+        return $this->state->source->positionIndex?->span(
+            $lineStart + $at,
+            $lineStart + $at + 1,
+            $sourceLine + 1,
+            $sourceLine + 1,
+            $lineStart,
+            $lineStart,
+        );
+    }
+
     public function tableLineSpan(int $index): ?SourceSpan
     {
         if (!$this->state->source->trackPositions) {
@@ -1273,6 +1326,8 @@ final class BlockSourceMapper
      */
     public function stampBlockSpan(Node $node, int $startLine, int $endLine, ?int $endBytesOnEndLine = null): void
     {
+        $ownedEnd = $this->ownedFenceEnd($node);
+        $endLine = max($endLine, $ownedEnd ?? $endLine);
         if ($node->getPos() !== null) {
             return;
         }
@@ -1282,7 +1337,7 @@ final class BlockSourceMapper
         // own content: a fence that ends with the container rather than with a
         // closer holds that line, and trimming it reported the SAME extent for
         // two documents whose content differs (carve-php#1183).
-        if (!$this->endsWithVerbatimBlankLine($node)) {
+        if ($ownedEnd !== $endLine && !$this->endsWithVerbatimBlankLine($node)) {
             while ($endLine > $startLine && $this->isBlankAtContentColumn($endLine)) {
                 $endLine--;
             }
@@ -1299,6 +1354,19 @@ final class BlockSourceMapper
         // PART 12 §4: begin at the markup that opens THIS block, not at the
         // container prefix that carried its line (carve#913).
         $opening = $start + ($this->state->frame->currentContentColumns[$startLine] ?? 0);
+        if ($node instanceof CodeBlock) {
+            $sourceLine = $this->state->source->sourceLines[$startLine] ?? '';
+            if (preg_match('/^[ \t]*[`~]{3,}/', substr($sourceLine, $opening - $start), $fence) === 1) {
+                $opening += strspn($fence[0], " \t");
+            }
+        }
+        if ($node instanceof ListBlock) {
+            $sourceLine = $this->state->source->sourceLines[$startLine] ?? '';
+            $prefix = substr($sourceLine, 0, $opening - $start);
+            if (str_contains($prefix, '>')) {
+                $opening += strspn($sourceLine, " \t", $opening - $start);
+            }
+        }
         $node->setPos($this->state->source->positionIndex?->span(
             min($opening, $endOffset),
             $endOffset,
@@ -1307,6 +1375,66 @@ final class BlockSourceMapper
             $start,
             $end,
         ));
+    }
+
+    public function resetOwnedFenceEnds(): void
+    {
+        $this->ownedFenceEnds = new WeakMap();
+    }
+
+    /**
+     * The collector owns this final blank line even when it contributes no LF.
+     * Keep that geometry internal; the literal payload cannot encode its prefix.
+     */
+    public function recordOwnedFenceEnd(Node $node, int $endLine): void
+    {
+        if ($this->state->source->trackPositions) {
+            $this->ownedFenceEnds[$node] = $endLine;
+        }
+    }
+
+    private function ownedFenceEnd(Node $node): ?int
+    {
+        if (count($this->ownedFenceEnds) === 0) {
+            return null;
+        }
+
+        $endLine = $this->ownedFenceEnds[$node] ?? null;
+        if ($endLine === null) {
+            $children = $node->getChildren();
+            $last = $children === [] ? null : $children[array_key_last($children)];
+            $endLine = $last instanceof Node ? $this->ownedFenceEnd($last) : null;
+        }
+        if ($endLine === null) {
+            return null;
+        }
+
+        $this->ownedFenceEnds[$node] = $endLine;
+        $pos = $node->getPos();
+        $end = $this->state->source->lineStartOffsets[$endLine] ?? null;
+        if ($pos !== null && $end !== null) {
+            $ending = $this->state->source->positionIndex?->span(
+                $end,
+                $end + strlen($this->state->source->sourceLines[$endLine] ?? ''),
+                $endLine + 1,
+                $endLine + 1,
+                $end,
+                $end,
+            );
+            if ($ending !== null && $pos->endOffset < $ending->endOffset) {
+                $node->setPos(new SourceSpan(
+                    $pos->startLine,
+                    $ending->endLine,
+                    $pos->startColumn,
+                    $ending->endColumn,
+                    $pos->startOffset,
+                    $ending->endOffset,
+                    $pos->file,
+                ));
+            }
+        }
+
+        return $endLine;
     }
 
     /**

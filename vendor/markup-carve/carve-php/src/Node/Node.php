@@ -7,7 +7,9 @@ namespace MarkupCarve\Carve\Node;
 use InvalidArgumentException;
 use MarkupCarve\Carve\Ast\SourceSpan;
 use OutOfBoundsException;
+use ReflectionClass;
 use ReflectionMethod;
+use WeakMap;
 
 /**
  * Base class for all AST nodes.
@@ -24,6 +26,16 @@ abstract class Node
      * @var array<\MarkupCarve\Carve\Node\Node>
      */
     protected array $children = [];
+
+    /**
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Node, array<int, int>>|null
+     */
+    private static ?WeakMap $childIndices = null;
+
+    /**
+     * @var array<class-string, bool>
+     */
+    private static array $nativeChildLookup = [];
 
     /**
      * @var array<string, string>
@@ -107,6 +119,7 @@ abstract class Node
         $child->parent?->removeChild($child);
         $child->parent = $this;
         $this->children[] = $child;
+        self::$childIndices?->offsetUnset($this);
     }
 
     public function prependChild(Node $child): void
@@ -115,6 +128,7 @@ abstract class Node
         $child->parent?->removeChild($child);
         $child->parent = $this;
         array_unshift($this->children, $child);
+        self::$childIndices?->offsetUnset($this);
     }
 
     /**
@@ -142,6 +156,7 @@ abstract class Node
             $child->parent = $this;
         }
         $this->children = array_values($children);
+        self::$childIndices?->offsetUnset($this);
     }
 
     /**
@@ -190,6 +205,7 @@ abstract class Node
         }
         // Remove moved children in one pass per old parent.
         foreach ($parents as $parent) {
+            self::$childIndices?->offsetUnset($parent);
             $parent->children = array_values(array_filter(
                 $parent->children,
                 static fn (Node $child): bool => !isset($incoming[spl_object_id($child)]),
@@ -215,6 +231,39 @@ abstract class Node
     public function getParent(): ?Node
     {
         return $this->parent;
+    }
+
+    /**
+     * Read the preceding child in the current tree.
+     */
+    public function getPreviousSibling(): ?Node
+    {
+        $parent = $this->parent;
+        if ($parent === null) {
+            return null;
+        }
+        $native = self::$nativeChildLookup[$parent::class] ??= str_starts_with(
+            (string)(new ReflectionClass($parent))->getFileName(),
+            __DIR__ . DIRECTORY_SEPARATOR,
+        );
+        if (!$native) {
+            $children = array_values($parent->getChildren());
+            $index = array_search($this, $children, true);
+
+            return $index !== false && $index > 0 ? $children[$index - 1] : null;
+        }
+        self::$childIndices ??= new WeakMap();
+        if (!isset(self::$childIndices[$parent])) {
+            $indices = [];
+            $index = 0;
+            foreach ($parent->children as $child) {
+                $indices[spl_object_id($child)] = $index++;
+            }
+            self::$childIndices[$parent] = $indices;
+        }
+        $index = self::$childIndices[$parent][spl_object_id($this)] ?? 0;
+
+        return $index > 0 ? $parent->children[$index - 1] : null;
     }
 
     public function hasChildren(): bool
@@ -244,6 +293,7 @@ abstract class Node
             $child->parent?->removeChild($child);
         }
         $this->children[$index] = $child;
+        self::$childIndices?->offsetUnset($this);
         $oldChild->parent = null;
         $child->parent = $this;
     }
@@ -292,6 +342,7 @@ abstract class Node
                 $child->parent = $this;
             }
             array_splice($this->children, (int)$index, 1, $newChildren);
+            self::$childIndices?->offsetUnset($this);
             $oldChild->parent = null;
 
             return true;
@@ -320,6 +371,7 @@ abstract class Node
         }
 
         array_splice($this->children, (int)$index, 1);
+        self::$childIndices?->offsetUnset($this);
         $child->parent = null;
 
         return true;
@@ -336,6 +388,7 @@ abstract class Node
 
         $child = $this->children[$index];
         array_splice($this->children, $index, 1);
+        self::$childIndices?->offsetUnset($this);
         $child->parent = null;
 
         return $child;
@@ -616,7 +669,7 @@ abstract class Node
     }
 
     /**
-     * Check if the node has a specific CSS class
+     * Check whether `$class` is one of the names `getClassList()` returns.
      */
     public function hasClass(string $class): bool
     {
@@ -624,11 +677,37 @@ abstract class Node
     }
 
     /**
-     * Get authored class entries, including internal whitespace and empty values.
+     * Whole-entry match, which built-in extensions use for parity with carve-js and carve-rs.
+     */
+    public function hasClassEntry(string $entry): bool
+    {
+        return in_array($entry, $this->classEntries, true);
+    }
+
+    /**
+     * Class names: every entry split on HTML whitespace, empty names dropped,
+     * duplicates and source order kept.
      *
      * @return list<string>
      */
     public function getClassList(): array
+    {
+        $names = [];
+        foreach ($this->classEntries as $entry) {
+            foreach (preg_split('/[ \t\n\f\r]+/', $entry, flags: PREG_SPLIT_NO_EMPTY) ?: [] as $name) {
+                $names[] = $name;
+            }
+        }
+
+        return $names;
+    }
+
+    /**
+     * Authored class entries, including internal whitespace and empty values.
+     *
+     * @return list<string>
+     */
+    public function getClassEntries(): array
     {
         return $this->classEntries;
     }

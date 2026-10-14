@@ -28,6 +28,7 @@ use MarkupCarve\Carve\Node\Block\TableRow;
 use MarkupCarve\Carve\Node\Block\ThematicBreak;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Node\Inline\Abbreviation;
+use MarkupCarve\Carve\Node\Inline\CellWrap;
 use MarkupCarve\Carve\Node\Inline\CitationGroup;
 use MarkupCarve\Carve\Node\Inline\Code;
 use MarkupCarve\Carve\Node\Inline\CriticComment;
@@ -317,6 +318,9 @@ class ProseMirrorRenderer
         $rows = [];
         foreach ($tableRows as $index => $row) {
             $this->noteUnrepresentableState($row);
+            if ($row->getContinuationLines() > 0) {
+                $this->degraded['table_row'] = 'the editor has no continuation line, so the `+` lines join their cells';
+            }
             $rowOut = ['type' => 'tableRow'];
             // A row's own attributes. `renderTableRows` builds the row node
             // directly rather than going through the generic block path, which
@@ -328,16 +332,32 @@ class ProseMirrorRenderer
                 $rowOut['attrs'] = $rowAttrs;
             }
             $cells = [];
-            foreach ($grid[$index] as $entry) {
+            foreach ($grid[$index] as $column => $entry) {
                 $this->noteUnrepresentableState($entry['cell']);
                 if ($entry['skip']) {
                     continue;
                 }
-                $cells[] = $this->renderResolvedTableCell(
+                $rendered = $this->renderResolvedTableCell(
                     $entry['cell'],
                     $entry['rowspan'],
                     $entry['colspan'],
                 );
+                if ($entry['rowspan'] > 1 && $entry['colspan'] > 1) {
+                    $coveredRows = [];
+                    for ($offset = 1; $offset < $entry['rowspan']; $offset++) {
+                        $markers = [];
+                        for ($covered = 0; $covered < $entry['colspan']; $covered++) {
+                            $markers[] = isset($grid[$index + $offset][$column + $covered])
+                                ? $grid[$index + $offset][$column + $covered]['cell']->getSpanMarker()
+                                : null;
+                        }
+                        $coveredRows[] = $markers;
+                    }
+                    if (is_array($rendered['attrs'])) {
+                        $rendered['attrs']['carveCoveredRowMarkers'] = $coveredRows;
+                    }
+                }
+                $cells[] = $rendered;
             }
             if ($cells !== []) {
                 $rowOut['content'] = $cells;
@@ -373,9 +393,11 @@ class ProseMirrorRenderer
         }
         if ($cell->hasExplicitVerticalAlignment() && $cell->getVerticalAlignment() !== TableCell::VALIGN_DEFAULT) {
             $attrs['verticalAlign'] = $cell->getVerticalAlignment();
+        } elseif ($cell->getVerticalAlignment() !== TableCell::VALIGN_DEFAULT) {
+            $attrs['carveInheritedVerticalAlign'] = $cell->getVerticalAlignment();
         }
         $marker = $cell->getSpanMarker();
-        if ($marker !== null && $marker !== '') {
+        if ($marker !== null && $marker !== '' && $cell->getChildren() === []) {
             $attrs['carveSpanMarker'] = $marker;
         }
         $out['attrs'] = $attrs;
@@ -645,6 +667,7 @@ class ProseMirrorRenderer
         return match (true) {
             $node instanceof NonBreakingSpace => "\u{00A0}",
                 $node instanceof SoftBreak => "\n",
+            $node instanceof CellWrap => $node->visibleText(),
             $node instanceof EscapedText => $node->getContent(),
             $node instanceof RawText => $node->getContent(),
             $node instanceof SmartPunctuation => $node->getGlyph(),
@@ -750,6 +773,13 @@ class ProseMirrorRenderer
             $attrs['carveFenced'] = true;
         } elseif ($node instanceof ThematicBreak) {
             $attrs['carveMarker'] = $node->char;
+        } elseif ($node instanceof Table && $node->getSeparatorWidths() !== null) {
+            // An author-choice field, so it rides a prefixed attribute the way
+            // `carveMarker` does. Without it the bridge is not identity on a
+            // table the author wrote with a separator row: the widths are gone
+            // and, worse, so is the PRESENCE, so the writer comes back with the
+            // `|=` header form (markup-carve/carve#2894).
+            $attrs['carveSeparatorWidths'] = $node->getSeparatorWidths();
         } elseif ($node instanceof CodeBlock) {
             $this->appendCodeBlockAttributes($node, $attrs);
         } elseif ($node instanceof ListBlock) {
@@ -908,7 +938,7 @@ class ProseMirrorRenderer
         // out would make it the real one.
         $authored = $this->authoredAttributesFor($node);
         if ($node instanceof Div && $node->directiveKind() !== null) {
-            $classes = $node->getClassList();
+            $classes = $node->getClassEntries();
             array_shift($classes);
             if ($classes === []) {
                 unset($authored['class']);
@@ -1139,7 +1169,7 @@ class ProseMirrorRenderer
             if ($node instanceof Span && $key === 'abbr') {
                 $attrs['title'] = $value;
             } elseif ($key === 'id' || $key === 'class') {
-                $attrs[$key] = $key === 'class' ? $node->getClassList() : $value;
+                $attrs[$key] = $key === 'class' ? $node->getClassEntries() : $value;
             } else {
                 $keyValues[$key] = $value;
             }
@@ -1238,7 +1268,7 @@ class ProseMirrorRenderer
             if ($key === 'id') {
                 $parts[] = '#' . $value;
             } elseif ($key === 'class') {
-                foreach ($node->getClassList() as $class) {
+                foreach ($node->getClassEntries() as $class) {
                     $parts[] = preg_match('/^[A-Za-z0-9_][\w-]*$/D', $class) === 1
                         ? '.' . $class
                         : 'class="' . QuotedSlotEscaper::escape($class) . '"';

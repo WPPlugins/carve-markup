@@ -8,6 +8,7 @@ use Closure;
 use MarkupCarve\Carve\Node\Block\Heading;
 use MarkupCarve\Carve\Node\Inline\Abbreviation;
 use MarkupCarve\Carve\Node\Inline\CaptionNumber;
+use MarkupCarve\Carve\Node\Inline\CellWrap;
 use MarkupCarve\Carve\Node\Inline\CitationGroup;
 use MarkupCarve\Carve\Node\Inline\Code;
 use MarkupCarve\Carve\Node\Inline\EscapedText;
@@ -222,10 +223,10 @@ class HeadingIdTracker
      */
     public function getTextForId(string $id, SmartTypographyMode $mode = SmartTypographyMode::Glyph): ?string
     {
-        if ($mode === SmartTypographyMode::Source && isset($this->nodesById[$id])) {
+        if ($mode !== SmartTypographyMode::Glyph && isset($this->nodesById[$id])) {
             $text = '';
             foreach ($this->nodesById[$id] as $child) {
-                $text .= $this->extractPlainTextFrom($child, true);
+                $text .= $this->extractPlainTextFrom($child, $mode);
             }
 
             return $text;
@@ -395,8 +396,12 @@ class HeadingIdTracker
      * the original text is preserved even if extensions later modify
      * the heading's children (e.g., appending a permalink symbol).
      */
-    public function getPlainText(Node $node): string
+    public function getPlainText(Node $node, SmartTypographyMode $mode = SmartTypographyMode::Glyph): string
     {
+        if ($mode !== SmartTypographyMode::Glyph) {
+            return $this->extractPlainText($node, $mode);
+        }
+
         if ($node instanceof Heading) {
             $objectId = spl_object_id($node);
             if (isset($this->resolvedTexts[$objectId])) {
@@ -412,28 +417,41 @@ class HeadingIdTracker
         return $this->extractPlainText($node);
     }
 
-    public function getDisplayText(Node $node): string
+    public function getMarkdownHeadingText(Heading $node, SmartTypographyMode $mode): string
     {
-        return $this->extractPlainText($node, false, true);
+        $id = $this->getIdForHeading($node);
+        $text = '';
+        foreach ($this->nodesById[$id] ?? array_values($node->getChildren()) as $child) {
+            $text .= $this->extractPlainTextFrom($child, $mode, false, '');
+        }
+
+        return $text;
+    }
+
+    public function getDisplayText(Node $node, SmartTypographyMode $mode = SmartTypographyMode::Glyph): string
+    {
+        return $this->extractPlainText($node, $mode, true);
     }
 
     /**
      * Recursively extract plain text from a node tree
      *
      * @param \MarkupCarve\Carve\Node\Node $node
-     * @param bool $sourceRuns Read a smart-typography node's SOURCE RUN instead
+     * @param \MarkupCarve\Carve\Renderer\SmartTypographyMode|bool $sourceRuns Read a smart-typography node's SOURCE RUN instead
      * @param bool $includeSymbols
+     * @param string $hardBreakText
      *   of its glyph. Only ever true for a cross-reference LABEL: a heading id
      *   is slugged from the glyph and must not move (see the branch below).
      */
     protected function extractPlainText(
         Node $node,
-        bool $sourceRuns = false,
+        SmartTypographyMode|bool $sourceRuns = false,
         bool $includeSymbols = false,
+        string $hardBreakText = ' ',
     ): string {
         $text = '';
         foreach ($node->getChildren() as $child) {
-            $text .= $this->extractPlainTextFrom($child, $sourceRuns, $includeSymbols);
+            $text .= $this->extractPlainTextFrom($child, $sourceRuns, $includeSymbols, $hardBreakText);
         }
 
         return $text;
@@ -449,23 +467,25 @@ class HeadingIdTracker
      * second spelling of every branch here.
      *
      * @param \MarkupCarve\Carve\Node\Node $child
-     * @param bool $sourceRuns See extractPlainText().
+     * @param \MarkupCarve\Carve\Renderer\SmartTypographyMode|bool $sourceRuns See extractPlainText().
      * @param bool $includeSymbols
+     * @param string $hardBreakText
      */
     protected function extractPlainTextFrom(
         Node $child,
-        bool $sourceRuns = false,
+        SmartTypographyMode|bool $sourceRuns = false,
         bool $includeSymbols = false,
+        string $hardBreakText = ' ',
     ): string {
         if ($child instanceof Ruby) {
             $text = '';
             foreach ($child->getPairs() as $pair) {
                 foreach ($pair['base'] as $base) {
-                    $text .= $this->extractPlainTextFrom($base, $sourceRuns, $includeSymbols);
+                    $text .= $this->extractPlainTextFrom($base, $sourceRuns, $includeSymbols, $hardBreakText);
                 }
                 $text .= '(';
                 foreach ($pair['annotation'] as $annotation) {
-                    $text .= $this->extractPlainTextFrom($annotation, $sourceRuns, $includeSymbols);
+                    $text .= $this->extractPlainTextFrom($annotation, $sourceRuns, $includeSymbols, $hardBreakText);
                 }
                 $text .= ')';
             }
@@ -473,8 +493,8 @@ class HeadingIdTracker
             return $text;
         }
 
-        return $this->inlineTextLeaf($child, $sourceRuns, $includeSymbols)
-            ?? $this->extractPlainText($child, $sourceRuns, $includeSymbols);
+        return $this->inlineTextLeaf($child, $sourceRuns, $includeSymbols, $hardBreakText)
+            ?? $this->extractPlainText($child, $sourceRuns, $includeSymbols, $hardBreakText);
     }
 
     /**
@@ -487,13 +507,15 @@ class HeadingIdTracker
      * `:index[]` marker count".
      *
      * @param \MarkupCarve\Carve\Node\Node $child
-     * @param bool $sourceRuns See extractPlainText().
+     * @param \MarkupCarve\Carve\Renderer\SmartTypographyMode|bool $sourceRuns See extractPlainText().
      * @param bool $includeSymbols
+     * @param string $hardBreakText
      */
     protected function inlineTextLeaf(
         Node $child,
-        bool $sourceRuns = false,
+        SmartTypographyMode|bool $sourceRuns = false,
         bool $includeSymbols = false,
+        string $hardBreakText = ' ',
     ): ?string {
         if ($child instanceof InlineExtension && $child->getExtensionType() === 'index') {
             // An `:index[term]` marker is invisible (§8.1): it emits no
@@ -501,7 +523,7 @@ class HeadingIdTracker
             // Matches carve-js / carve-rs.
             return '';
         }
-        if ($child instanceof Span && $child->hasClass('section-number')) {
+        if ($child instanceof Span && $child->hasClassEntry('section-number')) {
             // The HeadingNumbers extension (Tier-3, #198) injects a
             // `<span class="section-number">` into the heading. It is
             // presentational only and must not feed the heading-id slug
@@ -519,7 +541,7 @@ class HeadingIdTracker
             // asks for. A cross-reference LABEL is presentation, not identity,
             // and PART 9R R4 gives it the heading's nodes precisely so the run
             // survives (markup-carve/carve#952).
-            if ($sourceRuns) {
+            if ($sourceRuns === true || ($sourceRuns instanceof SmartTypographyMode && $sourceRuns->usesSource($child->getKind()))) {
                 return $child->getContent();
             }
 
@@ -534,7 +556,10 @@ class HeadingIdTracker
         if ($child instanceof NonBreakingSpace) {
             return "\u{00A0}";
         }
-        if ($child instanceof SoftBreak || $child instanceof HardBreak) {
+        if ($child instanceof HardBreak) {
+            return $hardBreakText;
+        }
+        if ($child instanceof SoftBreak || $child instanceof CellWrap) {
             return ' ';
         }
         if ($child instanceof Code || $child instanceof Math || $child instanceof LiteralInline) {

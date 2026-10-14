@@ -15,9 +15,12 @@ use MarkupCarve\Carve\CarveConverter;
 use MarkupCarve\Carve\CodePayload;
 use MarkupCarve\Carve\Node\Block\Div;
 use MarkupCarve\Carve\Node\Block\Heading;
+use MarkupCarve\Carve\Parser\InlineParser;
+use MarkupCarve\Carve\Parser\LabelKey;
 use MarkupCarve\Carve\Renderer\CarveRenderer;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
 use MarkupCarve\Carve\Renderer\HtmlRenderer;
+use MarkupCarve\Carve\Util\CycleCollection;
 use SplObjectStorage;
 use Throwable;
 
@@ -304,7 +307,7 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @return array<string, string>
+     * @return array<array-key, string>
      */
     private function collectedReferences(): array
     {
@@ -314,7 +317,6 @@ final class HtmlAstBuilder
     /**
      * @param bool $listTableForBlockCells
      * @param string $importMode
-     * @param bool $trustedRoundTrip
      * @param bool $sourceSafe
      * @param array<string, string> $alignmentClasses
      * @param array<string, string> $labels
@@ -328,10 +330,6 @@ final class HtmlAstBuilder
          * @readonly
          */
         private string $importMode = 'safe',
-        /**
-         * @readonly
-         */
-        private bool $trustedRoundTrip = false,
         /**
          * @readonly
          */
@@ -544,17 +542,150 @@ final class HtmlAstBuilder
             return new HtmlAstBuildResult(['type' => 'document', 'srcByteLength' => $sourceByteLength ?? strlen($html), 'children' => []], $this->session, $this->sourceSafe);
         }
 
-        foreach ($root->getElementsByTagName('a') as $anchor) {
-            if (strtolower($anchor->getAttribute('role')) !== 'doc-noteref') {
+        $allEndnoteItems = [];
+        foreach ($root->getElementsByTagName('section') as $section) {
+            if (strtolower($section->getAttribute('role')) !== 'doc-endnotes') {
                 continue;
             }
+            for ($ancestor = $section->parentNode; $ancestor instanceof DOMElement; $ancestor = $ancestor->parentNode) {
+                if (in_array(strtolower(HtmlDomLoader::elementName($ancestor)), ['code', 'pre', 'template'], true)) {
+                    continue 2;
+                }
+            }
+            foreach ($this->directEndnoteItems($section) as $item) {
+                $allEndnoteItems[] = $item;
+                $id = $item->getAttribute('id');
+                if ($id !== '' && !isset($this->session->endnoteItems[$id])) {
+                    $this->session->endnoteItems[$id] = $item;
+                }
+            }
+        }
+        $supReferences = [];
+        foreach ($root->getElementsByTagName('sup') as $reference) {
+            for ($ancestor = $reference->parentNode; $ancestor instanceof DOMElement; $ancestor = $ancestor->parentNode) {
+                if (in_array(strtolower(HtmlDomLoader::elementName($ancestor)), ['code', 'pre', 'template'], true)) {
+                    continue 2;
+                }
+            }
+            // An authored id can replace fnref{n} (PART 9 §16), so a backlink's target decides, not the spelling.
+            if ($reference->getAttribute('id') !== '') {
+                $supReferences[$reference->getAttribute('id')] = $reference;
+            }
+        }
+        foreach ($allEndnoteItems as $item) {
+            $target = $item->getAttribute('id');
+            if ($target === '') {
+                continue;
+            }
+            foreach ($item->getElementsByTagName('a') as $backlink) {
+                if ($backlink->getAttribute('role') !== 'doc-backlink') {
+                    continue;
+                }
+                $reference = $supReferences[substr($backlink->getAttribute('href'), 1)] ?? null;
+                if ($reference !== null) {
+                    $this->session->supFootnoteTargets[$reference] = '#' . $target;
+                    $this->session->footnoteTargets[$target] = true;
+                }
+            }
+        }
+        $footnoteAnchors = [];
+        foreach ($root->getElementsByTagName('a') as $anchor) {
+            if (
+                strtolower($anchor->getAttribute('role')) !== 'doc-noteref'
+                && !self::isValidFootnoteCarrierLabel(HtmlCarrierNames::consumeAttribute($anchor, 'data-carve-footnote-label'))
+            ) {
+                continue;
+            }
+            for ($ancestor = $anchor->parentNode; $ancestor instanceof DOMElement; $ancestor = $ancestor->parentNode) {
+                if (in_array(strtolower(HtmlDomLoader::elementName($ancestor)), ['code', 'pre'], true)) {
+                    continue 2;
+                }
+            }
+            $footnoteAnchors[] = $anchor;
             $href = $anchor->getAttribute('href');
             if (str_starts_with($href, '#') && strlen($href) > 1) {
                 $this->session->footnoteTargets[substr($href, 1)] = true;
             }
         }
+        $reservedLabels = [];
+        foreach ($allEndnoteItems as $item) {
+            $label = HtmlCarrierNames::consumeAttribute($item, 'data-carve-footnote-label');
+            if (!self::isValidFootnoteCarrierLabel($label) || self::hasConflictingEndnoteCarriers($item)) {
+                continue;
+            }
+            $key = 'label:' . LabelKey::normalize($label);
+            if (isset($reservedLabels[$key])) {
+                $this->session->droppedFootnoteLabelCarriers[$item] = true;
+
+                continue;
+            }
+            $reservedLabels[$key] = true;
+            $this->session->endnoteItemLabels[$item] = $label;
+        }
+        $itemsByLabel = [];
+        foreach ($allEndnoteItems as $item) {
+            if (HtmlCarrierNames::consumePresence($item, 'data-carve-inline-footnote') && !self::hasConflictingEndnoteCarriers($item)) {
+                continue;
+            }
+            $label = $this->session->endnoteItemLabels[$item] ?? $this->footnoteLabel($item->getAttribute('id'));
+            if ($label !== '') {
+                $itemsByLabel['label:' . $label] ??= $item;
+            }
+        }
+        $targetItems = [];
+        foreach ($this->session->footnoteTargets as $target => $_) {
+            $target = (string)$target;
+            $item = $this->session->endnoteItems[$target] ?? $itemsByLabel['label:' . $this->footnoteLabel($target)] ?? null;
+            if ($item !== null) {
+                $targetItems[$target] = $item;
+                $this->session->referencedEndnoteItems[$item] = true;
+            } else {
+                $reservedLabels['label:' . LabelKey::normalize($this->footnoteLabel($target))] = true;
+            }
+        }
+        foreach ($footnoteAnchors as $anchor) {
+            $label = HtmlCarrierNames::consumeAttribute($anchor, 'data-carve-footnote-label');
+            if (!self::isValidFootnoteCarrierLabel($label)) {
+                continue;
+            }
+            $target = substr($anchor->getAttribute('href'), 1);
+            $item = $this->session->endnoteItems[$target] ?? null;
+            if ($item !== null && (self::hasConflictingEndnoteCarriers($item) || isset($this->session->droppedFootnoteLabelCarriers[$item]))) {
+                continue;
+            }
+            $reservedLabels['label:' . LabelKey::normalize($label)] = true;
+        }
+        $nextLabel = 1;
+        foreach ($allEndnoteItems as $item) {
+            if (HtmlCarrierNames::consumePresence($item, 'data-carve-inline-footnote') && !self::hasConflictingEndnoteCarriers($item)) {
+                continue;
+            }
+            $id = $item->getAttribute('id');
+            if (!isset($this->session->endnoteItemLabels[$item])) {
+                if ($id === '' && !isset($this->session->droppedFootnoteLabelCarriers[$item])) {
+                    continue;
+                }
+                $label = $this->footnoteLabel($id);
+                if ($label === '' || isset($reservedLabels['label:' . LabelKey::normalize($label)])) {
+                    while (isset($reservedLabels['label:' . $nextLabel])) {
+                        $nextLabel++;
+                    }
+                    $label = (string)$nextLabel++;
+                }
+                $reservedLabels['label:' . LabelKey::normalize($label)] = true;
+                $this->session->endnoteItemLabels[$item] = $label;
+            }
+            if ($id !== '' && ($this->session->endnoteItems[$id] ?? null) === $item) {
+                $this->session->endnoteLabels[$id] = $this->session->endnoteItemLabels[$item];
+            }
+        }
+        foreach ($targetItems as $target => $item) {
+            if (isset($this->session->endnoteItemLabels[$item])) {
+                $this->session->endnoteLabels[$target] = $this->session->endnoteItemLabels[$item];
+            }
+        }
         foreach ($root->getElementsByTagName('template') as $template) {
-            if (!$template->hasAttribute('data-djot-abbreviations')) {
+            if (!HtmlCarrierNames::consumePresence($template, 'data-carve-abbreviations')) {
                 continue;
             }
             if (preg_match_all('/^\*\[([^\]\n]+)\]: +(.+)$/m', $template->textContent, $matches, PREG_SET_ORDER) === false) {
@@ -568,7 +699,7 @@ final class HtmlAstBuilder
         foreach (array_reverse($this->session->abbreviationDefinitions, true) as $abbr => $expansion) {
             $definition = [
                 'type' => 'abbreviation_def',
-                'abbr' => $abbr,
+                'abbr' => (string)$abbr,
                 'expansion' => $expansion,
             ];
             $this->addHint($definition, "\0carve-compact-definition");
@@ -578,11 +709,15 @@ final class HtmlAstBuilder
             $children[] = $definition;
         }
         foreach ($this->collectedReferences() as $label => $href) {
-            $children[] = [
+            $definition = [
                 'type' => 'link_reference_definition',
-                'label' => $label,
+                'label' => (string)$label,
                 'href' => $href,
             ];
+            if (isset($this->session->referenceTitles[$label])) {
+                $definition['title'] = $this->session->referenceTitles[$label];
+            }
+            $children[] = $definition;
         }
 
         $tree = [
@@ -601,7 +736,7 @@ final class HtmlAstBuilder
 
         $tree['children'] = self::nodeList($tree['children']);
 
-        return new HtmlAstBuildResult($tree, $this->session, $this->sourceSafe);
+        return new HtmlAstBuildResult($tree, $this->session, $this->sourceSafe, !$this->sourceSafe);
     }
 
     /**
@@ -648,6 +783,28 @@ final class HtmlAstBuilder
         }
         foreach ($node as &$value) {
             if (!is_array($value)) {
+                continue;
+            }
+            $arrayIsListFunction = function (array $array): bool {
+                if (function_exists('array_is_list')) {
+                    return array_is_list($array);
+                }
+                if ($array === []) {
+                    return true;
+                }
+                $current_key = 0;
+                foreach ($array as $key => $noop) {
+                    if ($key !== $current_key) {
+                        return false;
+                    }
+                    ++$current_key;
+                }
+                return true;
+            };
+            // A LIST-VALUED FIELD IS NOT ALWAYS A CHILD LIST. `separatorWidths`
+            // holds integers, so the walk has to ask what is in the list rather
+            // than assume a node (carve#2894).
+            if ($arrayIsListFunction($value) && $value !== [] && !is_array($value[0])) {
                 continue;
             }
             $arrayIsListFunction = function (array $array): bool {
@@ -898,9 +1055,21 @@ final class HtmlAstBuilder
 
             return $children === [] ? [] : [HtmlImportNodes::paragraph($children)];
         }
-        $roundTripBlocks = $this->roundTripBlocks($node);
-        if ($roundTripBlocks !== null) {
-            return $roundTripBlocks;
+        $extension = $this->extensionBlock($node);
+        if ($extension !== null) {
+            HtmlCarrierNames::consumeAttribute($node, 'data-carve-ext');
+            if ($extension['type'] === 'code_block' && HtmlCarrierNames::consumePresence($node, 'data-carve-fence-language')) {
+                $this->session->consumedExtensionElements[$node] = true;
+                $parent = $node->parentNode;
+                if (
+                    $parent instanceof DOMElement && strtolower(HtmlDomLoader::elementName($parent)) === 'figure'
+                    && $parent->getAttribute('class') !== '' && $this->extensionElements($parent) === [$node]
+                ) {
+                    $this->session->consumedExtensionElements[$parent] = false;
+                }
+            }
+
+            return [$extension];
         }
         if ($tag === 'p') {
             $children = $this->blockInlines($node);
@@ -935,29 +1104,32 @@ final class HtmlAstBuilder
                 'children' => $children,
                 self::SLUG_KEY => (new HeadingIdTracker())->normalizeId(trim($node->textContent)),
             ];
-            $skip = ['data-djot-source-level', 'data-djot-explicit-id'];
+            $skip = ['data-carve-source-level', 'data-carve-explicit-id'];
             if ($this->headingIdWasGenerated($node)) {
                 $skip[] = 'id';
             }
-            $this->attachAttrsInElementOrder($heading, $node, $skip);
+            $headingAttrs = $this->attrsInElementOrder($node, $skip);
+            if ($node->hasAttribute('id')) {
+                HtmlCarrierNames::consumePresence($node, 'data-carve-explicit-id');
+            }
+            if ($headingAttrs !== []) {
+                $heading['attrs'] = $headingAttrs;
+            }
 
             return [$heading];
         }
         if ($tag === 'hr') {
             $break = ['type' => 'thematic_break'];
-            if ($this->importMode === 'roundtrip' && in_array($node->getAttribute('data-char'), ['*', '_'], true)) {
+            if (in_array($node->getAttribute('data-char'), ['*', '_'], true)) {
                 $break['marker'] = $node->getAttribute('data-char');
             }
-            $this->attachAttrs($break, $node, $this->importMode === 'roundtrip' ? ['data-char'] : []);
+            $this->attachAttrs($break, $node, ['data-char']);
 
             return [$break];
         }
         if ($tag === 'blockquote') {
             $quote = ['type' => 'block_quote', 'children' => $this->blocks($this->children($node))];
             $this->attachAttrs($quote, $node);
-            if (($quote['children'][0]['type'] ?? null) === 'list') {
-                $this->addHint($quote, "\0carve-leading-blank");
-            }
 
             return self::nodeList([$quote]);
         }
@@ -1084,6 +1256,9 @@ final class HtmlAstBuilder
     private function section(DOMElement $node): array
     {
         $blocks = $this->blocks($this->children($node));
+        if ($node->hasAttribute('id')) {
+            HtmlCarrierNames::consumeAttribute($node, 'data-carve-explicit-id');
+        }
         // Only the id is the renderer's: it moves a heading's id onto the section
         // it opens (CARVE-P9-019). Anything else on a section has no carrier.
         $heading = $this->firstElementChild($node);
@@ -1095,13 +1270,35 @@ final class HtmlAstBuilder
         ) {
             return $blocks;
         }
+        if (
+            !self::hasConflictingIdCarriers($node)
+            && (HtmlCarrierNames::consumePresence($node, 'data-carve-explicit-id') || HtmlCarrierNames::consumePresence($node, 'data-carve-generated-id'))
+        ) {
+            $this->session->consumedExtensionElements[$node] = false;
+        }
         foreach ($blocks as &$block) {
             if ($block['type'] === 'heading') {
                 $headingAttrs = self::attrsValue($block['attrs'] ?? null);
                 $headingAttrs['id'] = $node->getAttribute('id');
-                $headingAttrs['order'] = array_merge(['#id'], array_values(array_diff($headingAttrs['order'] ?? [], ['#id'])));
+                $order = array_values(array_diff($headingAttrs['order'] ?? [], ['#id']));
+                $explicit = HtmlCarrierNames::consumePresence($node, 'data-carve-explicit-id') && !self::hasConflictingIdCarriers($node);
+                $idSlot = HtmlCarrierNames::peekAttribute($node, 'data-carve-id-slot');
+                $validSlot = $explicit && ctype_digit($idSlot) && (float)$idSlot <= count($order);
+                if ($validSlot) {
+                    HtmlCarrierNames::consumeAttribute($node, 'data-carve-id-slot');
+                }
+                $position = $validSlot ? (int)$idSlot : 0;
+                array_splice($order, $position, 0, ['#id']);
+                if ($explicit) {
+                    $headingAttrs['order'] = $order;
+                } else {
+                    unset($headingAttrs['order']);
+                }
+                if (!self::hasConflictingIdCarriers($node) && HtmlCarrierNames::consumePresence($node, 'data-carve-generated-id')) {
+                    unset($headingAttrs['id']);
+                }
                 $block['attrs'] = $headingAttrs;
-                if (!$node->hasAttribute('data-djot-explicit-id')) {
+                if (!$explicit) {
                     $block[self::SECTION_ID_KEY] = true;
                 }
 
@@ -1142,6 +1339,7 @@ final class HtmlAstBuilder
             return;
         }
         $slugs = $this->renderedHeadingSlugs($tree);
+        CycleCollection::collectAfterTree($tree['srcByteLength']);
         $kept = [];
         foreach ($headings as $index => $heading) {
             if ($slugs === null && $heading['candidate']) {
@@ -1319,32 +1517,25 @@ final class HtmlAstBuilder
         unset($child);
     }
 
+    public static function hasConflictingIdCarriers(DOMElement $node): bool
+    {
+        return HtmlCarrierNames::peekPresence($node, 'data-carve-explicit-id')
+            && HtmlCarrierNames::peekPresence($node, 'data-carve-generated-id');
+    }
+
+    public static function hasConflictingTextCarriers(DOMElement $node): bool
+    {
+        return HtmlCarrierNames::peekPresence($node, 'data-carve-escaped')
+            && count(preg_split('//u', $node->textContent, -1, PREG_SPLIT_NO_EMPTY) ?: []) === 1
+            && HtmlCarrierNames::peekPresence($node, 'data-carve-raw')
+            && self::isValidRawCarrierFormat(HtmlCarrierNames::peekAttribute($node, 'data-carve-raw'));
+    }
+
     private function headingIdWasGenerated(DOMElement $node): bool
     {
-        if ($this->importMode !== 'roundtrip' || !$node->hasAttribute('id') || $node->hasAttribute('data-djot-explicit-id')) {
-            return false;
-        }
-        $names = [];
-        foreach ($node->attributes as $attribute) {
-            $names[] = strtolower(HtmlDomLoader::attributeName($attribute));
-        }
-        while ($names !== [] && end($names) === 'data-source-line') {
-            array_pop($names);
-        }
-        if ($names === [] || end($names) !== 'id') {
-            return false;
-        }
-        $base = (new HeadingIdTracker())->normalizeId(trim($node->textContent));
-        $id = $node->getAttribute('id');
-        if ($id === $base) {
-            return true;
-        }
-        $tail = str_starts_with($id, $base . '-') ? substr($id, strlen($base) + 1) : '';
-
-        return $tail !== ''
-            && $tail !== '1'
-            && !str_starts_with($tail, '0')
-            && preg_match('/^[0-9]+$/D', $tail) === 1;
+        return $node->hasAttribute('id')
+            && !self::hasConflictingIdCarriers($node)
+            && HtmlCarrierNames::consumePresence($node, 'data-carve-generated-id');
     }
 
     /**
@@ -1414,6 +1605,8 @@ final class HtmlAstBuilder
             'children' => [HtmlImportNodes::paragraph($inlines)],
         ]);
         $source = trim((new CarveRenderer())->render($document));
+        unset($document);
+        CycleCollection::checkpoint();
         if ($source === '' || str_contains($source, '"') || str_contains($source, "\n")) {
             return false;
         }
@@ -1467,6 +1660,8 @@ final class HtmlAstBuilder
             'children' => [HtmlImportNodes::paragraph($this->blockInlines($paragraph))],
         ]);
         $source = trim((new CarveRenderer())->render($document));
+        unset($document);
+        CycleCollection::checkpoint();
         if ($source === '' || str_contains($source, ']') || str_contains($source, "\n")) {
             return null;
         }
@@ -1636,6 +1831,422 @@ final class HtmlAstBuilder
     }
 
     /**
+     * @return list<\DOMElement>|null
+     */
+    private function extensionElements(DOMElement $node): ?array
+    {
+        $elements = [];
+        foreach ($node->childNodes as $child) {
+            if ($child instanceof DOMElement) {
+                $elements[] = $child;
+            } elseif (!$child instanceof DOMText || trim($child->textContent) !== '') {
+                return null;
+            }
+        }
+
+        return $elements;
+    }
+
+    private function calloutCodeText(DOMNode $node): string
+    {
+        if (
+            $node instanceof DOMElement && strtolower(HtmlDomLoader::elementName($node)) === 'b'
+            && $node->getAttribute('class') === 'callout'
+            && preg_match('/^[0-9]+$/D', $node->getAttribute('data-callout')) === 1
+            && $node->textContent === $node->getAttribute('data-callout')
+            && $node->childNodes->length === 1 && $node->firstChild instanceof DOMText
+            && $node->parentNode instanceof DOMElement && strtolower(HtmlDomLoader::elementName($node->parentNode)) === 'code'
+            && ($node->nextSibling === null || ($node->nextSibling instanceof DOMText && str_starts_with($node->nextSibling->textContent, "\n")))
+        ) {
+            $this->session->consumedExtensionElements[$node] = true;
+
+            return '<' . $node->textContent . '>';
+        }
+        if ($node instanceof DOMText) {
+            return $node->textContent;
+        }
+        if ($node instanceof DOMElement && in_array(strtolower(HtmlDomLoader::elementName($node)), ['script', 'style', 'template', 'noscript'], true)) {
+            return '';
+        }
+        $text = '';
+        foreach ($node->childNodes as $child) {
+            $text .= $this->calloutCodeText($child);
+        }
+
+        return $text;
+    }
+
+    /**
+     * @return Attrs
+     */
+    private function fencedExtensionAttrs(DOMElement $node): array
+    {
+        $base = $this->codeLanguageClasses($node)[0] ?? '';
+        $skip = ['role'];
+        if ($node->getAttribute('aria-label') === $base) {
+            $skip[] = 'aria-label';
+        }
+        if (HtmlCarrierNames::consumePresence($node, 'data-carve-fence-generated')) {
+            $skip = array_values(array_intersect(explode(' ', HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-generated')), ['role', 'aria-label']));
+        }
+        $attrs = $this->attrs($node, $skip);
+        $classes = $attrs['classes'] ?? [];
+        array_shift($classes);
+        if ($classes === []) {
+            unset($attrs['classes']);
+            $attrs['order'] = array_values(array_filter($attrs['order'] ?? [], static fn (string $slot): bool => $slot !== '.class'));
+            if ($attrs['order'] === []) {
+                unset($attrs['order']);
+            }
+        } else {
+            $attrs['classes'] = $classes;
+        }
+
+        return $attrs;
+    }
+
+    /**
+     * @return ImportedNode|null
+     */
+    private function extensionBlock(DOMElement $node): ?array
+    {
+        $tag = strtolower(HtmlDomLoader::elementName($node));
+        $classes = $this->codeLanguageClasses($node);
+        if (HtmlCarrierNames::peekAttribute($node, 'data-carve-ext') === 'code-block') {
+            $content = HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-content');
+            if (
+                !HtmlCarrierNames::consumePresence($node, 'data-carve-fence-content') || preg_match('//u', $content) !== 1
+                || preg_match('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', $content) !== 0
+            ) {
+                return null;
+            }
+            HtmlCarrierNames::consumeAttribute($node, 'data-carve-ext');
+            $block = ['type' => 'code_block', 'content' => $content];
+            $attrs = $this->attrs($node, []);
+            if ($attrs !== []) {
+                $block['attrs'] = $attrs;
+            }
+            foreach ($node->getElementsByTagName('*') as $generated) {
+                $this->session->consumedExtensionElements[$generated] = true;
+            }
+            $language = HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-language');
+            if ($this->validCodeLanguage($language)) {
+                $block['lang'] = $language;
+            }
+            if (HtmlCarrierNames::consumePresence($node, 'data-carve-label') && self::isValidCodeLabel(HtmlCarrierNames::consumeAttribute($node, 'data-carve-label'))) {
+                $block['label'] = HtmlCarrierNames::consumeAttribute($node, 'data-carve-label');
+            }
+
+            return $block;
+        }
+        if (
+            $this->hasFencedExtensionBody($node)
+            && HtmlCarrierNames::consumePresence($node, 'data-carve-fence-content')
+            && $this->validCodeLanguage(HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-language'))
+            && preg_match('//u', HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-content')) === 1
+            && preg_match('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-content')) === 0
+        ) {
+            $block = ['type' => 'code_block', 'lang' => HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-language'), 'content' => HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-content')];
+            $attrs = $this->fencedExtensionAttrs($node);
+            if ($attrs !== []) {
+                $block['attrs'] = $attrs;
+            }
+            if (HtmlCarrierNames::consumePresence($node, 'data-carve-label') && self::isValidCodeLabel(HtmlCarrierNames::consumeAttribute($node, 'data-carve-label'))) {
+                $block['label'] = HtmlCarrierNames::consumeAttribute($node, 'data-carve-label');
+            }
+            foreach ($node->getElementsByTagName('*') as $generated) {
+                $this->session->consumedExtensionElements[$generated] = true;
+            }
+
+            return $block;
+        }
+        if ($tag === 'figure') {
+            $elements = $this->extensionElements($node);
+            if ($elements !== null && count($elements) === 1 && HtmlCarrierNames::consumePresence($elements[0], 'data-carve-fence-language')) {
+                $block = $this->extensionBlock($elements[0]);
+                if (($block['type'] ?? null) === 'code_block') {
+                    $this->session->consumedExtensionElements[$node] = false;
+                    $this->session->consumedExtensionElements[$elements[0]] = true;
+
+                    return $block;
+                }
+            }
+        }
+
+        if ($tag === 'pre' && $this->validCodeLanguage(HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-language'))) {
+            $elements = $this->extensionElements($node);
+            if (
+                $elements !== null && count($elements) === 1
+                && strtolower(HtmlDomLoader::elementName($elements[0])) === 'code'
+                && self::every(iterator_to_array($elements[0]->childNodes), static fn (DOMNode $child): bool => $child instanceof DOMText)
+            ) {
+                $block = $this->codeBlock($node);
+                $block['lang'] = HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-language');
+                if (HtmlCarrierNames::consumePresence($node, 'data-carve-fence-content')) {
+                    $block['content'] = HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-content');
+                }
+                $attrs = $this->fencedExtensionAttrs($node);
+                unset($block['attrs']);
+                if ($attrs !== []) {
+                    $block['attrs'] = $attrs;
+                }
+
+                return $block;
+            }
+        }
+        if (
+            in_array($tag, ['pre', 'div'], true)
+            && $this->validCodeLanguage(HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-language'))
+        ) {
+            $elements = $this->extensionElements($node);
+            $textOnly = self::every(iterator_to_array($node->childNodes), static fn (DOMNode $child): bool => $child instanceof DOMText);
+            $json = $elements !== null && count($elements) === 1
+                && strtolower(HtmlDomLoader::elementName($elements[0])) === 'script'
+                && $elements[0]->getAttribute('type') === 'application/json'
+                && self::every(iterator_to_array($elements[0]->childNodes), static fn (DOMNode $child): bool => $child instanceof DOMText);
+            if ($textOnly || $json) {
+                $content = $json ? $elements[0]->textContent : $node->textContent;
+                $block = ['type' => 'code_block', 'lang' => HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-language'), 'content' => CodePayload::contentFromCodeText($content)];
+                if (
+                    HtmlCarrierNames::consumePresence($node, 'data-carve-fence-content')
+                    && preg_match('//u', HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-content')) === 1
+                    && preg_match('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-content')) === 0
+                ) {
+                    $block['content'] = HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-content');
+                }
+                if (HtmlCarrierNames::consumePresence($node, 'data-carve-label') && self::isValidCodeLabel(HtmlCarrierNames::consumeAttribute($node, 'data-carve-label'))) {
+                    $block['label'] = HtmlCarrierNames::consumeAttribute($node, 'data-carve-label');
+                }
+                $attrs = $this->fencedExtensionAttrs($node);
+                if ($attrs !== []) {
+                    $block['attrs'] = $attrs;
+                }
+
+                return $block;
+            }
+        }
+        $carrier = $tag === 'div' ? HtmlCarrierNames::consumeAttribute($node, 'data-carve-ext', static fn (string $value): bool => in_array($value, ['tabs', 'code-group'], true)) : '';
+        $marked = in_array($carrier, ['tabs', 'code-group'], true);
+        $tabs = $marked ? $carrier === 'tabs' : in_array('tabs', $classes, true);
+        $kind = $tabs ? 'tabs' : 'code-group';
+        if ($tag !== 'div') {
+            return null;
+        }
+        if (
+            !$marked && (
+                !in_array($kind, $classes, true)
+                || (!HtmlCarrierNames::consumePresence($node, 'data-carve-group-generated') && !in_array($node->getAttribute('role'), ['group', 'tablist'], true))
+                || $node->getAttribute('aria-label') === ''
+            )
+        ) {
+            return null;
+        }
+        $elements = $this->extensionElements($node);
+        if ($elements === null || $elements === []) {
+            return null;
+        }
+        $static = $marked && strtolower(HtmlDomLoader::elementName($elements[0])) === 'section';
+        $aria = $marked ? strtolower(HtmlDomLoader::elementName($elements[0])) === 'button' : $node->getAttribute('role') === 'tablist';
+        $controls = [];
+        $index = 0;
+        $name = null;
+        while (isset($elements[$index]) && strtolower(HtmlDomLoader::elementName($elements[$index])) === ($aria ? 'button' : 'input')) {
+            $control = $elements[$index++];
+            $id = $control->getAttribute('id');
+            if ($id === '' || isset($controls[$id])) {
+                return null;
+            }
+            if ($aria) {
+                if (
+                    (!$marked && $control->getAttribute('class') !== $kind . '-label') || (!$marked && $control->getAttribute('type') !== 'button') || (!$marked && $control->getAttribute('role') !== 'tab')
+                    || !in_array($control->getAttribute('aria-selected'), ['true', 'false'], true) || (!$marked && $control->getAttribute('aria-controls') === '')
+                ) {
+                    return null;
+                }
+                $label = $control;
+            } else {
+                $label = $elements[$index++] ?? null;
+                $name ??= $control->getAttribute('name');
+                if (
+                    (!$marked && $control->getAttribute('class') !== $kind . '-radio') || (!$marked && ($control->getAttribute('type') !== 'radio' || $name === '' || $control->getAttribute('name') !== $name))
+                    || $label === null || strtolower(HtmlDomLoader::elementName($label)) !== 'label' || (!$marked && $label->getAttribute('class') !== $kind . '-label') || ((!$marked || $label->hasAttribute('for')) && $label->getAttribute('for') !== $id)
+                ) {
+                    return null;
+                }
+            }
+            $controls[$id] = ['control' => $control, 'label' => $label];
+        }
+        if ($static) {
+            foreach ($elements as $position => $panel) {
+                $children = $this->extensionElements($panel);
+                if (strtolower(HtmlDomLoader::elementName($panel)) !== 'section' || $children === null || $children === [] || strtolower(HtmlDomLoader::elementName($children[0])) !== 'h3') {
+                    return null;
+                }
+                $controls[(string)$position] = ['control' => $panel, 'label' => $children[0]];
+            }
+        }
+        if ($controls === [] || (!$static && count($elements) - $index !== count($controls))) {
+            return null;
+        }
+        $selectedCount = 0;
+        foreach ($controls as $entry) {
+            $selectedCount += (int)($static ? HtmlCarrierNames::consumePresence($entry['control'], 'data-carve-selected') : ($aria ? $entry['control']->getAttribute('aria-selected') === 'true' : $entry['control']->hasAttribute('checked')));
+        }
+        if ($selectedCount !== 1) {
+            return null;
+        }
+        foreach ($controls as $id => $entry) {
+            $panel = $elements[$index++];
+            if (
+                strtolower(HtmlDomLoader::elementName($panel)) !== ($static ? 'section' : 'div') || (!$marked && !$this->hasClass($panel, $kind . '-panel'))
+                || (!$marked && (!HtmlCarrierNames::consumePresence($panel, 'data-carve-group-generated') || in_array('role', explode(' ', HtmlCarrierNames::consumeAttribute($panel, 'data-carve-group-generated')), true)) && $panel->getAttribute('role') !== ($aria ? 'tabpanel' : 'group'))
+                || (!$marked && ($aria ? ($panel->getAttribute('aria-labelledby') !== $id || $panel->getAttribute('id') !== $entry['control']->getAttribute('aria-controls')) : (!HtmlCarrierNames::consumePresence($panel, 'data-carve-group-generated') && $panel->getAttribute('aria-label') !== $entry['label']->textContent)))
+            ) {
+                return null;
+            }
+            if (!self::every(iterator_to_array($entry['label']->childNodes), static fn (DOMNode $child): bool => $child instanceof DOMText)) {
+                return null;
+            }
+            if ($tabs) {
+                $titleHeading = false;
+                foreach ($panel->childNodes as $child) {
+                    if (!$child instanceof DOMElement || !HtmlCarrierNames::consumePresence($child, 'data-carve-tab-title')) {
+                        continue;
+                    }
+                    if ($titleHeading || !$child->hasAttribute('hidden') || preg_match('/^h[1-6]$/D', strtolower(HtmlDomLoader::elementName($child))) !== 1 || HtmlCarrierNames::consumePresence($panel, 'data-carve-label')) {
+                        return null;
+                    }
+                    $titleHeading = true;
+                }
+            }
+        }
+        $index -= count($controls);
+        $blocks = [];
+        foreach ($controls as $id => $entry) {
+            $panel = $elements[$index++];
+            if ($tabs) {
+                $title = [];
+                $titleNode = null;
+                foreach ($panel->childNodes as $child) {
+                    if (!$child instanceof DOMElement) {
+                        continue;
+                    }
+                    if (HtmlCarrierNames::consumePresence($child, 'data-carve-tab-title')) {
+                        if (HtmlCarrierNames::consumeAttribute($child, 'data-carve-tab-title') !== 'authored-hidden') {
+                            $child->removeAttribute('hidden');
+                        }
+                        if (HtmlCarrierNames::consumePresence($child, 'data-carve-generated-id') || !HtmlCarrierNames::consumePresence($child, 'data-carve-explicit-id')) {
+                            $child->removeAttribute('id');
+                        }
+                    }
+                    if ($titleNode === null && strtolower(HtmlDomLoader::elementName($child)) === 'p' && $this->hasClass($child, 'admonition-title')) {
+                        HtmlCarrierNames::consumePresence($child, 'data-carve-generated-id');
+                        $title = $this->blockInlines($child);
+                        $this->stripOpenerTitleQuotes($title);
+                        $titleNode = $child;
+                    }
+                }
+                $content = array_values(array_filter($this->children($panel), static fn (DOMNode $child): bool => $child !== $titleNode && (!$static || $child !== $entry['label'])));
+                $block = ['type' => 'admonition', 'kind' => 'tab', 'children' => $this->blocks($content)];
+                if ($title !== []) {
+                    $block['title'] = $title;
+                }
+                $attrs = $this->attrs($panel, HtmlCarrierNames::consumePresence($panel, 'data-carve-group-generated') ? explode(' ', HtmlCarrierNames::consumeAttribute($panel, 'data-carve-group-generated')) : array_merge(['role', 'aria-label', 'aria-labelledby'], $aria ? ['hidden'] : []));
+                if (!HtmlCarrierNames::consumePresence($panel, 'data-carve-explicit-id')) {
+                    unset($attrs['id']);
+                    $attrs['order'] = array_values(array_filter($attrs['order'] ?? [], static fn (string $slot): bool => $slot !== '#id'));
+                }
+                $attrs['classes'] = array_values(array_filter($attrs['classes'] ?? [], static fn (string $class): bool => $class !== ($marked ? (preg_split('/\s+/', trim($panel->getAttribute('class')))[0] ?? '') : 'tabs-panel')));
+                if ($attrs['classes'] === []) {
+                    $attrs['order'] = array_values(array_filter($attrs['order'] ?? [], static fn (string $slot): bool => $slot !== '.class'));
+                }
+                $attrs = array_filter($attrs, static fn (array|string $value): bool => $value !== []);
+                if ($attrs !== []) {
+                    $block['attrs'] = $attrs;
+                }
+                if (HtmlCarrierNames::consumePresence($panel, 'data-carve-label') && self::isValidCodeLabel(HtmlCarrierNames::consumeAttribute($panel, 'data-carve-label'))) {
+                    $block['label'] = HtmlCarrierNames::consumeAttribute($panel, 'data-carve-label');
+                }
+            } else {
+                $children = $this->extensionElements($panel);
+                if ($static && $children !== null) {
+                    array_shift($children);
+                }
+                if ($children === null || count($children) !== 1 || (strtolower(HtmlDomLoader::elementName($children[0])) !== 'pre' && HtmlCarrierNames::consumeAttribute($children[0], 'data-carve-ext') !== 'code-block' && !HtmlCarrierNames::consumePresence($children[0], 'data-carve-fence-language') && strtolower(HtmlDomLoader::elementName($children[0])) !== 'figure')) {
+                    return null;
+                }
+                $fence = $this->extensionBlock($children[0]);
+                if (($fence['type'] ?? null) === 'code_block') {
+                    $block = $fence;
+                    $this->session->consumedExtensionElements[$children[0]] = true;
+                } else {
+                    $code = $this->extensionElements($children[0]);
+                    if ($code === null || count($code) !== 1 || strtolower(HtmlDomLoader::elementName($code[0])) !== 'code') {
+                        return null;
+                    }
+                    $block = $this->codeBlock($children[0]);
+                }
+            }
+            $selected = $static ? HtmlCarrierNames::consumePresence($entry['control'], 'data-carve-selected') : ($aria ? $entry['control']->getAttribute('aria-selected') === 'true' : $entry['control']->hasAttribute('checked'));
+            if ($selected && $blocks !== []) {
+                $block['attrs']['keyValues']['selected'] = '';
+                $block['attrs']['order'][] = 'selected';
+            }
+            $blocks[] = $block;
+        }
+        $group = ['type' => 'admonition', 'kind' => $kind, 'children' => $blocks];
+        $attrs = $this->attrs($node, HtmlCarrierNames::consumePresence($node, 'data-carve-group-generated') ? explode(' ', HtmlCarrierNames::consumeAttribute($node, 'data-carve-group-generated')) : ['role', 'aria-label']);
+        $classes = array_values(array_filter($attrs['classes'] ?? [], static fn (string $class): bool => $class !== ($marked ? ($classes[0] ?? '') : $kind)));
+        if ($classes === []) {
+            unset($attrs['classes']);
+            $attrs['order'] = array_values(array_filter($attrs['order'] ?? [], static fn (string $slot): bool => $slot !== '.class'));
+            if ($attrs['order'] === []) {
+                unset($attrs['order']);
+            }
+        } else {
+            $attrs['classes'] = $classes;
+        }
+        if ($attrs !== []) {
+            $group['attrs'] = $attrs;
+        }
+
+        $this->session->consumedExtensionElements[$node] = false;
+        foreach ($controls as $entry) {
+            $this->session->consumedExtensionElements[$entry['control']] = !$static;
+            $this->session->consumedExtensionElements[$entry['label']] = true;
+        }
+        foreach (array_slice($elements, count($elements) - count($controls)) as $panel) {
+            $this->session->consumedExtensionElements[$panel] = false;
+            foreach ($panel->childNodes as $child) {
+                if ($child instanceof DOMElement && HtmlCarrierNames::consumePresence($child, 'data-carve-tab-title')) {
+                    $this->session->consumedExtensionElements[$child] = false;
+                }
+            }
+        }
+
+        return $group;
+    }
+
+    private function hasFencedExtensionBody(DOMElement $node): bool
+    {
+        if (!in_array(strtolower(HtmlDomLoader::elementName($node)), ['pre', 'div'], true)) {
+            return false;
+        }
+        if (self::every(iterator_to_array($node->childNodes), static fn (DOMNode $child): bool => $child instanceof DOMText)) {
+            return true;
+        }
+        $elements = $this->extensionElements($node);
+
+        return $elements !== null && count($elements) === 1
+            && in_array(strtolower(HtmlDomLoader::elementName($elements[0])), ['code', 'script', 'svg', 'img'], true);
+    }
+
+    public static function isValidCodeLabel(string $value): bool
+    {
+        return strpbrk($value, "]\r\n") === false;
+    }
+
+    /**
      * @return CodeBlockNode
      */
     private function codeBlock(DOMElement $node): array
@@ -1649,8 +2260,8 @@ final class HtmlAstBuilder
             }
         }
         $source = $code ?? $node;
-        $content = $source->textContent;
-        if (!HtmlDomLoader::usesHtml5() && $source === $node && $node->firstChild instanceof DOMText && str_starts_with($node->firstChild->data, "\n")) {
+        $content = $this->calloutCodeText($node);
+        if (!HtmlDomLoader::usesHtml5() && $node->firstChild instanceof DOMText && str_starts_with($node->firstChild->data, "\n")) {
             $content = substr($content, 1);
         }
         // The newline before `</code>` TERMINATES the last payload line rather
@@ -1659,8 +2270,12 @@ final class HtmlAstBuilder
         // every all-blank payload, this engine's own output included
         // (carve-php#2726).
         $block = ['type' => 'code_block', 'content' => CodePayload::contentFromCodeText($content)];
+        if ($code !== null && HtmlCarrierNames::consumePresence($node, 'data-carve-label') && self::isValidCodeLabel(HtmlCarrierNames::consumeAttribute($node, 'data-carve-label'))) {
+            $block['label'] = HtmlCarrierNames::consumeAttribute($node, 'data-carve-label');
+        }
         $class = $source->getAttribute('class');
         $language = $this->codeLanguage($node, $code);
+        $this->session->nativeCodeBlocks[$node] = ['code' => $code, 'lang' => $language];
         if ($language !== null) {
             $block['lang'] = $language;
         }
@@ -1707,8 +2322,8 @@ final class HtmlAstBuilder
                 || strtolower($child->getAttribute('data-checked')) === 'true'
             );
             $consumesTaskState = $task !== null
-                && in_array($taskState, ['', '-', 'x', 'X', ' '], true)
-                && (!in_array($taskState, ['x', 'X'], true) || $checkboxChecked);
+                && in_array($taskState, ['', ' ', '-', '_', '>', '?', 'x', 'X'], true)
+                && ($taskState === '' || ($checkboxChecked === in_array($taskState, ['x', 'X'], true)));
             // An ORDERED task item has no Carve spelling: `task_marker` hangs off
             // `unordered_item` alone (PART 3). The writer keeps the characters
             // the box was read from and loses the task-item semantics, which the
@@ -1758,6 +2373,9 @@ final class HtmlAstBuilder
                 break;
             }
         }
+        if (HtmlCarrierNames::consumePresence($node, 'data-carve-tight')) {
+            $tight = true;
+        }
         $list = ['type' => 'list', 'ordered' => $ordered, 'tight' => $tight, 'items' => $items];
         if ($node->hasAttribute('data-marker')) {
             $marker = $node->getAttribute('data-marker');
@@ -1774,21 +2392,33 @@ final class HtmlAstBuilder
         $olType = $ordered ? $node->getAttribute('type') : '';
         $fallbackTypeAttribute = false;
         if (in_array($olType, ['a', 'A', 'i', 'I'], true)) {
-            $list['olType'] = $olType;
-            if (strtolower($olType) === 'a') {
-                $start = (int)($list['start'] ?? 1);
-                $last = $start + count($items) - 1;
-                $letter = $start >= 1 && $start <= 26 ? chr(96 + $start) : '';
-                $fallbackTypeAttribute = $last > 26
-                    || (count($items) === 1 && str_contains('ivxlcdm', $letter));
+            $start = (int)($list['start'] ?? 1);
+            $last = $start + max(count($items), 1) - 1;
+            $alphabetic = strtolower($olType) === 'a';
+            $fallbackTypeAttribute = $this->sourceSafe && ($alphabetic
+                ? $start < 1 || $last > 26 || (count($items) === 1 && $start === 9)
+                : $start < 1 || $last > 3999 || (count($items) === 1 && in_array($start, [5, 10, 50, 100, 500, 1000], true)));
+            if (!$fallbackTypeAttribute) {
+                $list['olType'] = $olType;
+            } else {
+                $this->session->retainedListTypes[$node] = true;
             }
         }
+        // PART 10 section 12, the only place the delimiter survives a render:
+        // `1)` and `1.` rendered the same bytes before that clause.
+        $consumesDelim = $ordered && $node->getAttribute('data-delim') === ')';
+        if ($consumesDelim) {
+            $list['delim'] = ')';
+        }
         $skipListAttrs = ['start', 'reversed', 'data-type', 'data-marker'];
+        if ($consumesDelim) {
+            $skipListAttrs[] = 'data-delim';
+        }
         if (!$fallbackTypeAttribute) {
             $skipListAttrs[] = 'type';
         }
         $this->attachAttrs($list, $node, $skipListAttrs);
-        if ($this->hasClass($node, 'task-list')) {
+        if (!$ordered && $items !== [] && count(array_filter($items, static fn (array $item): bool => isset($item['checked']))) === count($items) && $this->hasClass($node, 'task-list')) {
             $this->removeStructuralClass($list, 'task-list');
         }
 
@@ -1828,25 +2458,16 @@ final class HtmlAstBuilder
         $unreferenced = [];
         foreach ($this->directEndnoteItems($section) as $item) {
             $id = $item->getAttribute('id');
-            if ($item->hasAttribute('data-djot-inline-footnote')) {
+            if (HtmlCarrierNames::consumePresence($item, 'data-carve-inline-footnote') && !self::hasConflictingEndnoteCarriers($item)) {
                 $found = true;
 
                 continue;
             }
-            $label = $item->getAttribute('data-djot-footnote-label');
-            if ($label === '') {
+            $label = $this->session->endnoteItemLabels[$item] ?? '';
+            if (!self::isValidFootnoteCarrierLabel($label)) {
                 $label = $this->footnoteLabel($id);
             }
-            $referenced = $id !== '' && isset($this->session->footnoteTargets[$id]);
-            if (!$referenced && $label !== '') {
-                foreach (array_keys($this->session->footnoteTargets) as $target) {
-                    if ($this->footnoteLabel($target) === $label) {
-                        $referenced = true;
-
-                        break;
-                    }
-                }
-            }
+            $referenced = ($id !== '' && isset($this->session->footnoteTargets[$id])) || isset($this->session->referencedEndnoteItems[$item]);
             if (!$referenced) {
                 $unreferenced[] = [
                     'type' => 'list_item',
@@ -1912,6 +2533,24 @@ final class HtmlAstBuilder
         return $items;
     }
 
+    public static function isReferenceCarrierLabel(string $label): bool
+    {
+        return preg_match('/\A[^\]@^\r\n][^\]\r\n]*\z/u', $label) === 1;
+    }
+
+    public static function hasConflictingEndnoteCarriers(DOMElement $node): bool
+    {
+        $list = $node->parentNode;
+        $section = $list?->parentNode;
+
+        return strtolower(HtmlDomLoader::elementName($node)) === 'li'
+            && $list instanceof DOMElement && strtolower(HtmlDomLoader::elementName($list)) === 'ol'
+            && $section instanceof DOMElement && strtolower(HtmlDomLoader::elementName($section)) === 'section'
+            && strtolower($section->getAttribute('role')) === 'doc-endnotes'
+            && self::isValidFootnoteCarrierLabel(HtmlCarrierNames::consumeAttribute($node, 'data-carve-footnote-label'))
+            && HtmlCarrierNames::consumePresence($node, 'data-carve-inline-footnote');
+    }
+
     private function hasFollowingContent(DOMElement $node): bool
     {
         for ($current = $node; $current instanceof DOMElement; $current = $current->parentNode) {
@@ -1945,6 +2584,16 @@ final class HtmlAstBuilder
         }
 
         return false;
+    }
+
+    public static function isValidFootnoteCarrierLabel(string $label): bool
+    {
+        return preg_match('/\A[^\]\r\n]+\z/', $label) === 1;
+    }
+
+    public static function isValidRawCarrierFormat(string $format): bool
+    {
+        return preg_match('/\A[a-zA-Z0-9-]+\z/', $format) === 1;
     }
 
     private function footnoteLabel(string $fragment): string
@@ -2054,6 +2703,7 @@ final class HtmlAstBuilder
      */
     private function table(DOMElement $node): ?array
     {
+        $separatorWidths = self::separatorWidths(HtmlCarrierNames::consumeAttribute($node, 'data-carve-col-widths'));
         $rows = [];
         $listForm = $this->listTableForBlockCells && $this->tableHasBlockCell($node);
         /** @var list<list<list<ImportedNode>|null>> $cellBlockGrid */
@@ -2110,6 +2760,8 @@ final class HtmlAstBuilder
                         break;
                     }
                 }
+                $previousPipeCellDepth = $this->session->pipeCellDepth;
+                $this->session->pipeCellDepth = $listForm ? $previousPipeCellDepth : $previousPipeCellDepth + 1;
                 $previousProjection = $this->session->inInlineProjection;
                 $this->session->inInlineProjection = $previousProjection || !$listForm;
                 $previousCellContext = $this->session->tableCellAllowsEmptyCode;
@@ -2118,6 +2770,7 @@ final class HtmlAstBuilder
                     $blocks = $this->blocks($this->children($cellElement));
                     $children = $listForm ? [] : $this->flattenBlocks($blocks);
                 } finally {
+                    $this->session->pipeCellDepth = $previousPipeCellDepth;
                     $this->session->tableCellAllowsEmptyCode = $previousCellContext;
                     $this->session->inInlineProjection = $previousProjection;
                 }
@@ -2172,16 +2825,6 @@ final class HtmlAstBuilder
                 ++$column;
             }
             if ($cells !== []) {
-                // A list table spells a row of empty cells, so only the pipe form drops it.
-                $blank = !$listForm && self::every(
-                    $cells,
-                    static fn (array $cell): bool => self::cellWritesBlank($cell),
-                );
-                if ($blank && $this->sourceSafe) {
-                    $this->session->droppedBlankTableRows[$rowElement] = null;
-
-                    continue;
-                }
                 $row = HtmlImportNodes::tableRow($cells);
                 if (!$listForm) {
                     $this->attachAttrs($row, $rowElement);
@@ -2374,14 +3017,17 @@ final class HtmlAstBuilder
                 break;
             }
         }
-        $this->attachAttrs($table, $node, ['data-djot-col-widths']);
+        $this->attachAttrs($table, $node, ['data-carve-col-widths']);
+        // NOT gated on `sourceSafe`: the widths are a PUBLISHED field now, so
+        // the public AST carries them as well as the writer's tree.
         if (
-            $this->sourceSafe
-            && $headerRows > 0
-            && $node->hasAttribute('data-djot-col-widths')
-            && !$node->hasAttribute('data-djot-src')
+            $headerRows > 0
+            && HtmlCarrierNames::consumePresence($node, 'data-carve-col-widths')
         ) {
-            $this->setPrivateAttribute($table, "\0carve-col-widths", $node->getAttribute('data-djot-col-widths'));
+            $widths = $separatorWidths;
+            if ($widths !== []) {
+                $table['separatorWidths'] = $widths;
+            }
         }
         if ($this->sourceSafe && $headerRows > 0 && HtmlTableStructure::importedTableNeedsDelimiter($rows)) {
             $this->addHint($table, "\0carve-delimiter-row");
@@ -2391,26 +3037,58 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @phpstan-param TableCellNode $cell
+     * The widest separator cell the CARRIER may state (PART 10 §13a).
      *
-     * @param array $cell
+     * The bound is the carrier's alone. A parse records what the author typed
+     * and nothing amplifies there, so neither the field nor the schema caps a
+     * width; the carrier is a number an importer reads off HTML it does not
+     * control, and the writer spells one dash per unit, so six characters of
+     * attribute would otherwise buy a megabyte of separator row.
+     *
+     * @var int
      */
-    private static function cellWritesBlank(array $cell): bool
+    private const MAX_CARRIER_WIDTH = 1000;
+
+    /**
+     * The `data-carve-ext` values this engine writes: the core section wrapper
+     * and the bundled extensions' own. Any other value is not a carrier.
+     *
+     * @var list<string>
+     */
+    public const EXTENSION_CARRIER_VALUES = ['tabs', 'code-group', 'code-block'];
+
+    public static function isValidSeparatorWidthCarrier(string $carrier): bool
     {
-        if (isset($cell['span']) || isset($cell['align']) || isset($cell['valign']) || ($cell['attrs'] ?? []) !== []) {
-            return false;
-        }
-        foreach ($cell['children'] as $child) {
-            $type = $child['type'];
-            if ($type === 'hard_break' || $type === 'soft_break') {
-                continue;
+        return self::separatorWidths($carrier) !== [];
+    }
+
+    /**
+     * The `data-carve-col-widths` carrier read back as the published field.
+     *
+     * PART 10 §13a: a reader REFUSES THE WHOLE CARRIER, writing no field at all
+     * and so leaving the `|=` form, where any entry is not a run of decimal
+     * digits, is not positive, or exceeds 1000. Not a clamp: clamping keeps a
+     * separator row whose widths nobody wrote, which is the same objection that
+     * makes whole-carrier refusal right for a non-numeric entry. A carrier one
+     * reader cannot take is not evidence about the entries it could.
+     *
+     * @return array<int, int>
+     */
+    private static function separatorWidths(string $carrier): array
+    {
+        $widths = [];
+        foreach (explode(',', $carrier) as $raw) {
+            if (preg_match('/\A[0-9]+\z/', $raw) !== 1) {
+                return [];
             }
-            if ($type !== 'text' || trim(self::stringValue($child['value'] ?? null)) !== '') {
-                return false;
+            $width = (int)$raw;
+            if ($width < 1 || $width > self::MAX_CARRIER_WIDTH) {
+                return [];
             }
+            $widths[] = $width;
         }
 
-        return true;
+        return $widths;
     }
 
     private function tableHasBlockCell(DOMElement $table): bool
@@ -2512,7 +3190,8 @@ final class HtmlAstBuilder
                 }
                 $children = $cellBlockGrid[$r][$c] ?? [];
                 if (
-                    count($children) === 1
+                    $this->sourceSafe
+                    && count($children) === 1
                     && $children[0]['type'] === 'paragraph'
                     && !isset($children[0]['attrs'])
                     && count(self::nodeList($children[0]['children'] ?? null)) === 1
@@ -2580,7 +3259,7 @@ final class HtmlAstBuilder
                 break;
             }
         }
-        $attrs = $this->attrs($node, ['data-djot-col-widths']);
+        $attrs = $this->attrs($node, ['data-carve-col-widths']);
         foreach (['header-rows' => $headerRows, 'header-cols' => $headerCols] as $key => $count) {
             if ($count > 0) {
                 $attrs['keyValues'][$key] = (string)$count;
@@ -2987,8 +3666,8 @@ final class HtmlAstBuilder
             && (
                 trim($titleNode->textContent) === $this->derivedAriaLabel($node)
                 || (
-                    $node->hasAttribute('data-djot-admonition-type')
-                    && trim($titleNode->textContent) === ucfirst($node->getAttribute('data-djot-admonition-type'))
+                    HtmlCarrierNames::consumePresence($node, 'data-carve-admonition-type')
+                    && trim($titleNode->textContent) === ucfirst(HtmlCarrierNames::consumeAttribute($node, 'data-carve-admonition-type'))
                 )
             )
         ) {
@@ -3042,22 +3721,25 @@ final class HtmlAstBuilder
         }
         $attrs = $this->attrs($node, $skipAttrs);
         $classes = $attrs['classes'] ?? [];
-        $structuralKind = trim($node->getAttribute('data-djot-admonition-type'));
+        $structuralKind = trim(HtmlCarrierNames::consumeAttribute($node, 'data-carve-admonition-type'));
         $tag = strtolower(HtmlDomLoader::elementName($node));
+        // PART 10 §13a presence carriers: a line block is read from its carrier,
+        // never from `class="line-block"` alone, which the admonition renders too.
+        $carriedLineBlock = $tag === 'div' && HtmlCarrierNames::consumePresence($node, 'data-carve-line-block');
+        $carriedDiv = $tag === 'div' && !$carriedLineBlock && HtmlCarrierNames::consumePresence($node, 'data-carve-div');
         $kindIndex = $tag === 'aside' && ($classes[0] ?? null) === 'admonition' && isset($classes[1]) ? 1 : 0;
-        $lineBlockIndex = array_search('line-block', $classes, true);
+        $lineBlockIndex = $carriedLineBlock ? array_search('line-block', $classes, true) : false;
         if ($lineBlockIndex !== false) {
             $kindIndex = $lineBlockIndex;
         }
-        $classKind = $classes[$kindIndex] ?? '';
+        $classKind = $carriedLineBlock && $lineBlockIndex === false ? '' : ($classes[$kindIndex] ?? '');
         // explicit_identifier, which admonition_type resolves through, admits an
         // ASCII digit first so an imported HTML-valid class survives.
-        $classKindIsSpellable = $classKind === 'line-block'
-            || preg_match('/^\w[\w-]*$/D', $classKind) === 1;
-        if ($structuralKind !== '' || $classKindIsSpellable) {
-            $kind = $structuralKind !== '' ? $structuralKind : ($classKind === 'line-block' ? '|' : $classKind);
+        $classKindIsSpellable = preg_match('/^\w[\w-]*$/D', $classKind) === 1;
+        if ($carriedLineBlock || (!$carriedDiv && ($structuralKind !== '' || $classKindIsSpellable))) {
+            $kind = $carriedLineBlock ? '|' : ($structuralKind !== '' ? $structuralKind : $classKind);
             $container = $kind === '|'
-                ? ['type' => 'line_block', 'children' => $children]
+                ? ['type' => 'line_block', 'children' => $this->lineBlockPadding($children)]
                 : $this->namedContainer($kind, $children);
             if ($classKind !== '') {
                 unset($classes[$kindIndex]);
@@ -3096,7 +3778,7 @@ final class HtmlAstBuilder
 
             return [$container];
         }
-        if ($attrs === [] && $label === null) {
+        if ($attrs === [] && $label === null && !$carriedDiv) {
             return $children;
         }
         $container = ['type' => 'div', 'children' => $children, 'attrs' => $attrs];
@@ -3150,6 +3832,38 @@ final class HtmlAstBuilder
         unset($node);
     }
 
+    /**
+     * A substitution carrier holding one bare `<del>` then one bare `<ins>` and
+     * nothing else (PART 10 §13a); any other shape keeps both halves as written.
+     *
+     * @return ImportedNode|null
+     */
+    private function carriedSubstitution(DOMElement $node): ?array
+    {
+        foreach ($node->attributes as $attribute) {
+            if (HtmlCarrierNames::canonicalName(HtmlDomLoader::attributeName($attribute)) !== 'data-carve-substitution') {
+                return null;
+            }
+        }
+        $halves = [];
+        foreach ($node->childNodes as $child) {
+            if (!$child instanceof DOMElement || $child->attributes->length !== 0) {
+                return null;
+            }
+            $halves[] = strtolower(HtmlDomLoader::elementName($child));
+        }
+        if ($halves !== ['del', 'ins']) {
+            return null;
+        }
+        $children = $this->inlines($this->children($node));
+        if (count($children) !== 2 || $children[0]['type'] !== 'delete' || $children[1]['type'] !== 'insert') {
+            return null;
+        }
+        HtmlCarrierNames::consumePresence($node, 'data-carve-substitution');
+
+        return ['type' => 'substitution', 'old' => $children[0]['children'] ?? [], 'new' => $children[1]['children'] ?? []];
+    }
+
     private function isBareDjotContentWrapper(DOMElement $node): bool
     {
         if ((preg_split('/\s+/', trim($node->getAttribute('class'))) ?: []) !== ['djot-content']) {
@@ -3170,6 +3884,9 @@ final class HtmlAstBuilder
 
     public static function isDerivedRole(DOMElement $node, string $value): bool
     {
+        if (HtmlCarrierNames::consumePresence($node, 'data-carve-fence-generated')) {
+            return in_array('role', explode(' ', HtmlCarrierNames::consumeAttribute($node, 'data-carve-fence-generated')), true);
+        }
         $tag = strtolower(HtmlDomLoader::elementName($node));
         $role = strtolower(trim($value));
         $classes = preg_split('/\s+/', trim($node->getAttribute('class')), -1, PREG_SPLIT_NO_EMPTY) ?: [];
@@ -3190,7 +3907,7 @@ final class HtmlAstBuilder
         if (array_intersect($classes, ['tabs-panel', 'code-group-panel']) !== []) {
             return in_array($role, ['group', 'tabpanel'], true);
         }
-        $kind = trim($node->getAttribute('data-djot-admonition-type'));
+        $kind = trim(HtmlCarrierNames::consumeAttribute($node, 'data-carve-admonition-type'));
         if ($kind === '' && ($classes[0] ?? null) === 'admonition') {
             $kind = $classes[1] ?? '';
         }
@@ -3456,7 +4173,7 @@ final class HtmlAstBuilder
     private function trimInlineTrailing(array &$node): void
     {
         if ($node['type'] === 'text') {
-            $node['value'] = preg_replace('/[ \t]+$/', '', self::stringValue($node['value'] ?? null)) ?? self::stringValue($node['value'] ?? null);
+            $node['value'] = self::trimInlinePaddingEnd(self::stringValue($node['value'] ?? null));
 
             return;
         }
@@ -3566,8 +4283,7 @@ final class HtmlAstBuilder
      */
     private function hoistedRun(array $nodes): array
     {
-        // A trusted round trip reads its own Carve source back, spaces included.
-        $keep = $this->session->preserveInlineWhitespace || $this->trustedRoundTrip;
+        $keep = $this->session->preserveInlineWhitespace;
 
         return $this->coalesceText($keep ? $nodes : $this->hoistEdgeSpace($nodes));
     }
@@ -3634,7 +4350,7 @@ final class HtmlAstBuilder
                 $last = array_key_last($children);
                 if ($last !== null && $endsBlank($children[$last])) {
                     $trail = true;
-                    $children[$last]['value'] = preg_replace('/[ \t]+$/', '', self::stringValue($children[$last]['value'] ?? null)) ?? '';
+                    $children[$last]['value'] = self::trimInlinePaddingEnd(self::stringValue($children[$last]['value'] ?? null));
                     if ($children[$last]['value'] === '') {
                         array_pop($children);
                     }
@@ -3670,7 +4386,7 @@ final class HtmlAstBuilder
         if ($node instanceof DOMText) {
             $value = $this->session->preserveInlineWhitespace
                 ? $node->textContent
-                : (preg_replace('/[ \t\n\f\r]+/', ' ', $node->textContent) ?? $node->textContent);
+                : (preg_replace('/[ \t]*[\n\f\r][ \t\n\f\r]*| +/', ' ', $node->textContent) ?? $node->textContent);
 
             return $value === '' ? [] : [HtmlImportNodes::text($value)];
         }
@@ -3698,29 +4414,71 @@ final class HtmlAstBuilder
         }
 
         $tag = strtolower(HtmlDomLoader::elementName($node));
+        if ($tag === 'sup' && isset($this->session->supFootnoteTargets[$node])) {
+            return $this->inlineSupFootnote($node);
+        }
+
         if (in_array($tag, ['script', 'style', 'template', 'noscript'], true)) {
             return [];
+        }
+        if ($tag === 'span' && HtmlCarrierNames::peekPresence($node, 'data-carve-caption-number')) {
+            $bare = true;
+            foreach ($node->attributes as $attribute) {
+                $bare = $bare && HtmlCarrierNames::canonicalName($attribute->name) === 'data-carve-caption-number';
+            }
+            foreach ($node->childNodes as $child) {
+                $bare = $bare && $child instanceof DOMText;
+            }
+            if ($bare) {
+                HtmlCarrierNames::consumePresence($node, 'data-carve-caption-number');
+
+                return [['type' => 'caption_number']];
+            }
+        }
+        if ($tag === 'span' && HtmlCarrierNames::peekPresence($node, 'data-carve-substitution')) {
+            $substitution = $this->carriedSubstitution($node);
+            if ($substitution !== null) {
+                return [$substitution];
+            }
         }
         if ($tag === 'img' && self::isDroppedFormulaImage($node)) {
             return [];
         }
-        if ($this->importMode === 'roundtrip' && $node->hasAttribute('data-djot-escaped')) {
-            return array_map(
-                static fn (string $char): array => ['type' => 'escaped_text', 'value' => $char],
-                preg_split('//u', $node->textContent, -1, PREG_SPLIT_NO_EMPTY) ?: [],
-            );
+        if (!self::hasConflictingTextCarriers($node) && HtmlCarrierNames::consumePresence($node, 'data-carve-escaped', static fn (string $value): bool => count(preg_split('//u', $node->textContent, -1, PREG_SPLIT_NO_EMPTY) ?: []) === 1)) {
+            // ONE ESCAPE PER ELEMENT (PART 10 section 13a). Splitting a longer
+            // value into one escaped_text per character wrote `\a\b\c`, which
+            // is not Carve, so a span carrying more than one character is
+            // malformed and its content is text.
+            $characters = preg_split('//u', $node->textContent, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+            if (count($characters) === 1) {
+                return [['type' => 'escaped_text', 'value' => $characters[0]]];
+            }
         }
-        if ($this->importMode === 'roundtrip' && $node->hasAttribute('data-djot-raw')) {
+        $rawFormat = self::hasConflictingTextCarriers($node) ? '' : HtmlCarrierNames::consumeAttribute($node, 'data-carve-raw', fn (string $value): bool => self::isValidRawCarrierFormat($value) && ($this->importMode === 'roundtrip' || strcasecmp($value, 'html') !== 0));
+        // Only HTML payloads require roundtrip mode; other formats are inert in HTML output.
+        if (
+            self::isValidRawCarrierFormat($rawFormat)
+            && ($this->importMode === 'roundtrip' || strcasecmp($rawFormat, 'html') !== 0)
+        ) {
+            // A text payload is entity-decoded; element children are the payload's own markup (as carve-js reads it).
             $content = '';
+            $holdsElements = false;
             foreach ($node->childNodes as $child) {
-                $content .= HtmlDomLoader::serialize($child);
+                $holdsElements = $holdsElements || $child instanceof DOMElement;
+            }
+            if ($holdsElements) {
+                foreach ($node->childNodes as $child) {
+                    $content .= HtmlDomLoader::serialize($child);
+                }
+            } else {
+                $content = $node->textContent;
             }
 
             return [
                 [
                     'type' => 'raw_inline',
                     'content' => $content,
-                    'format' => $node->getAttribute('data-djot-raw'),
+                    'format' => $rawFormat,
                 ],
             ];
         }
@@ -3795,14 +4553,20 @@ final class HtmlAstBuilder
             return $this->inlineLink($node);
         }
         if ($tag === 'code') {
-            if ($node->textContent === '') {
+            $this->session->nativeCodeSpans[$node] = null;
+            $value = self::codeSpanText($node);
+            if ($value === '') {
                 if (!$this->emptyCodeRunEndsAt($node)) {
                     return [];
                 }
 
                 return [['type' => 'code', 'value' => '']];
             }
-            $code = ['type' => 'code', 'value' => $node->textContent];
+            if ($this->sourceSafe && $this->session->pipeCellDepth > 0 && strpbrk($value, "\r\n") !== false) {
+                $this->session->foldedCodeSpans[$node] = null;
+                $value = str_replace(["\r\n", "\r", "\n"], ' ', $value);
+            }
+            $code = ['type' => 'code', 'value' => $value];
             $this->attachAttrs($code, $node);
 
             return [$code];
@@ -3812,7 +4576,9 @@ final class HtmlAstBuilder
             $closing = $this->session->quoteDepth % 2 === 0 ? '”' : '’';
             ++$this->session->quoteDepth;
             try {
-                $quoted = $this->inlines($this->children($node));
+                $quoted = $node->hasAttribute('cite')
+                    ? $this->bracketedChildren($node)
+                    : $this->inlines($this->children($node));
             } finally {
                 --$this->session->quoteDepth;
             }
@@ -3861,13 +4627,24 @@ final class HtmlAstBuilder
                 ? null
                 : $this->session->inlineTypeStack[count($this->session->inlineTypeStack) - 1];
             $nestedSameKind = $lastType === $type;
+            $editorialUnwrapped = $this->sourceSafe && $nestedSameKind && in_array($type, ['insert', 'delete'], true);
+            $overBudget = $this->sourceSafe && $this->session->nativeInlineDepth >= InlineParser::MAX_INLINE_DEPTH - 1;
+            $kept = !$editorialUnwrapped && !$overBudget;
+            if ($kept) {
+                $this->session->nativeInlineDepth++;
+            }
             $this->session->inlineTypeStack[] = $type;
             try {
                 $children = $this->inlines($this->children($node));
             } finally {
                 array_pop($this->session->inlineTypeStack);
+                if ($kept) {
+                    $this->session->nativeInlineDepth--;
+                }
             }
-            if ($this->sourceSafe && $nestedSameKind) {
+            if (!$kept) {
+                $this->session->unwrappedSameKindSpans[$node] = $overBudget ? 'native-depth' : null;
+
                 return $children;
             }
             $span = ['type' => $type];
@@ -3890,7 +4667,6 @@ final class HtmlAstBuilder
         }
 
         if ($tag === 'span' || in_array($tag, ['abbr', 'time', 'samp', 'var', 'kbd', 'cite', 'dfn'], true)) {
-            $span = ['type' => 'span', 'children' => $this->inlines($this->children($node))];
             $skip = [];
             $attrs = $this->attrs($node, $skip);
             if ($tag !== 'span') {
@@ -3908,11 +4684,34 @@ final class HtmlAstBuilder
                     $attrs['keyValues'][$tag] = $node->hasAttribute($source) ? $node->getAttribute($source) : '';
                 }
             }
+            $children = $attrs !== []
+                ? $this->bracketedChildren($node)
+                : $this->inlines($this->children($node));
+            $span = ['type' => 'span', 'children' => $children];
             if ($attrs !== []) {
                 $span['attrs'] = $attrs;
             }
 
+            if (
+                $tag === 'span' && $attrs === [] && $node->attributes->length > 0
+                && !self::hasConflictingTextCarriers($node)
+                && !HtmlCarrierNames::peekPresence($node, 'data-carve-raw')
+                && !HtmlCarrierNames::peekPresence($node, 'data-carve-escaped')
+                && $this->importMode === 'roundtrip' && !self::holdsADeniedDestination($node)
+            ) {
+                $this->keepRaw($node);
+
+                return [['type' => 'raw_inline', 'content' => rtrim(HtmlDomLoader::serialize($node), "\n"), 'format' => 'html']];
+            }
             if ($tag === 'span' && $attrs === []) {
+                if (
+                    $span['children'] !== [] && $node->attributes->length > 0
+                    && !self::hasConflictingTextCarriers($node)
+                    && !HtmlCarrierNames::peekPresence($node, 'data-carve-raw')
+                    && !HtmlCarrierNames::peekPresence($node, 'data-carve-escaped')
+                ) {
+                    $this->session->unwrappedBareSpans[$node] = null;
+                }
                 if ($span['children'] === []) {
                     $this->session->droppedEmptyElements[$node] = null;
                 }
@@ -3940,6 +4739,47 @@ final class HtmlAstBuilder
         }
 
         return $this->inlines($this->children($node));
+    }
+
+    /**
+     * @phpstan-param list<ImportedNode> $children
+     *
+     * @phpstan-return list<ImportedNode>
+     */
+    private function lineBlockPadding(array $children): array
+    {
+        foreach ($children as &$paragraph) {
+            if ($paragraph['type'] !== 'paragraph') {
+                continue;
+            }
+            $out = [];
+            $leading = true;
+            foreach (self::nodeList($paragraph['children'] ?? []) as $inline) {
+                if (
+                    $leading && $inline['type'] === 'text'
+                    && preg_match('/^\x{00a0}+/u', self::stringValue($inline['value'] ?? null), $match) === 1
+                ) {
+                    for ($i = 0, $count = strlen($match[0]) / 2; $i < $count; $i++) {
+                        $out[] = ['type' => 'non_breaking_space'];
+                    }
+                    $rest = substr(self::stringValue($inline['value'] ?? null), strlen($match[0]));
+                    if ($rest !== '') {
+                        $out[] = HtmlImportNodes::text($rest);
+                        $leading = false;
+                    }
+
+                    continue;
+                }
+                $out[] = $inline;
+                if ($inline['type'] !== 'comment') {
+                    $leading = $inline['type'] === 'hard_break';
+                }
+            }
+            $paragraph['children'] = $out;
+        }
+        unset($paragraph);
+
+        return $children;
     }
 
     /**
@@ -4025,20 +4865,128 @@ final class HtmlAstBuilder
         if ($node->hasAttribute('title')) {
             $image['title'] = $node->getAttribute('title');
         }
-        if ($this->importMode === 'roundtrip' && $this->sourceSafe && $node->hasAttribute('data-djot-ref')) {
-            $ref = $node->getAttribute('data-djot-ref');
-            $image['ref'] = $ref;
-            $image['rawRef'] = '![' . $node->getAttribute('alt') . ']'
-                . ($ref === $node->getAttribute('alt') ? '[]' : '[' . $ref . ']');
-            $this->session->referenceDefinitions[$ref] = $node->getAttribute('src');
+        if (HtmlCarrierNames::consumePresence($node, 'data-carve-ref')) {
+            $alt = $node->getAttribute('alt');
+            $ref = HtmlCarrierNames::consumeAttribute($node, 'data-carve-ref');
+            if ($ref === '') {
+                $ref = trim($alt);
+            }
+            if (
+                $ref !== '' && !str_contains($alt, ']') && strpbrk($ref, "]\r\n") === false
+                && $this->claimReference($node, $ref, $node->getAttribute('src'), $node->hasAttribute('title') ? $node->getAttribute('title') : null)
+            ) {
+                $image['ref'] = $ref;
+                if ($this->sourceSafe) {
+                    $image['rawRef'] = '![' . $alt . ']'
+                        . ($ref === $alt ? '[]' : '[' . $ref . ']');
+                }
+            }
         }
-        $skip = ['src', 'alt', 'title'];
-        if ($this->importMode === 'roundtrip') {
-            $skip[] = 'data-djot-ref';
+        if (HtmlCarrierNames::consumePresence($node, 'data-carve-ref') && !isset($image['ref'])) {
+            $this->session->droppedReferenceCarriers[$node] = null;
         }
-        $this->attachAttrs($image, $node, $skip);
+        $this->attachAttrs($image, $node, ['src', 'alt', 'title', 'data-carve-ref']);
 
         return [$image];
+    }
+
+    /**
+     * @param \DOMElement $node
+     * @param string $label
+     * @param string $href
+     * @param string|null $title
+     *
+     * @return bool
+     */
+    private function claimReference(DOMElement $node, string $label, string $href, ?string $title): bool
+    {
+        if (
+            !self::isReferenceCarrierLabel($label)
+            || ($title !== null && strpbrk($title, "\r\n") !== false)
+            || preg_match('/[\s<>]/u', $href) === 1
+            || ($this->isInsideTableCell($node) && str_contains($label, '|'))
+        ) {
+            $this->session->droppedReferenceCarriers[$node] = null;
+
+            return false;
+        }
+        $key = 'label:' . LabelKey::normalize($label);
+        $existing = $this->session->referenceClaims[$key] ?? null;
+        if ($existing !== null) {
+            $matches = $existing['href'] === $href && $existing['title'] === $title;
+            if (!$matches) {
+                $this->session->droppedReferenceCarriers[$node] = null;
+            }
+
+            return $matches;
+        }
+        $this->session->referenceClaims[$key] = ['href' => $href, 'title' => $title];
+        $this->session->referenceDefinitions[$label] = $href;
+        if ($title !== null) {
+            $this->session->referenceTitles[$label] = $title;
+        }
+
+        return true;
+    }
+
+    /**
+     * @return list<ImportedNode>
+     */
+    private function bracketedChildren(DOMElement $node): array
+    {
+        $outerKinds = $this->session->inlineTypeStack;
+        $this->session->inlineTypeStack = [];
+        $this->session->nativeInlineDepth++;
+        try {
+            return $this->inlines($this->children($node));
+        } finally {
+            $this->session->inlineTypeStack = $outerKinds;
+            $this->session->nativeInlineDepth--;
+        }
+    }
+
+    /**
+     * @return list<ImportedNode>
+     */
+    private function inlineSupFootnote(DOMElement $node): array
+    {
+        $fragment = substr($this->session->supFootnoteTargets[$node], 1);
+        $endnote = $this->session->endnoteItems[$fragment] ?? null;
+        HtmlCarrierNames::consumeAttribute($node, 'id');
+        $label = HtmlCarrierNames::consumeAttribute($node, 'data-carve-footnote-label');
+        if (self::isValidFootnoteCarrierLabel($label)) {
+            $reference = ['type' => 'footnote_ref', 'label' => $label];
+            $this->attachAttrs($reference, $node, ['id']);
+
+            return [$reference];
+        }
+        if (
+            $endnote !== null && HtmlCarrierNames::consumePresence($endnote, 'data-carve-inline-footnote')
+            && !isset($this->session->activeInlineFootnotes[$fragment])
+        ) {
+            $this->session->activeInlineFootnotes[$fragment] = true;
+            $previous = $this->session->inFootnoteDefinition;
+            $this->session->inFootnoteDefinition = true;
+            try {
+                $inline = [];
+                foreach ($this->blocks($this->children($endnote)) as $block) {
+                    array_push($inline, ...$this->projectToInlines($block));
+                }
+            } finally {
+                $this->session->inFootnoteDefinition = $previous;
+                unset($this->session->activeInlineFootnotes[$fragment]);
+            }
+
+            $reference = ['type' => 'inline_footnote', 'inline' => $inline];
+            $this->attachAttrs($reference, $node, ['id']);
+
+            return [$reference];
+        }
+
+        $reference = ['type' => 'footnote_ref', 'label' => $this->session->endnoteLabels[$fragment] ?? $this->footnoteLabel($fragment)];
+        $this->attachAttrs($reference, $node, ['id']);
+
+        return [$reference];
     }
 
     /**
@@ -4046,6 +4994,47 @@ final class HtmlAstBuilder
      */
     private function inlineLink(DOMElement $node): array
     {
+        $href = $node->getAttribute('href');
+        if (HtmlCarrierNames::peekPresence($node, 'data-carve-xref') && preg_match('/^#[^> \n\r]+$/D', $href) === 1) {
+            HtmlCarrierNames::consumePresence($node, 'data-carve-xref');
+            $contradiction = self::isReferenceCarrierLabel(HtmlCarrierNames::consumeAttribute($node, 'data-carve-ref'))
+                || HtmlCarrierNames::consumePresence($node, 'data-carve-autolink')
+                || self::isValidFootnoteCarrierLabel(HtmlCarrierNames::consumeAttribute($node, 'data-carve-footnote-label'));
+            if ($contradiction) {
+                $this->session->contradictoryLinkCarriers[$node] = null;
+                $link = ['type' => 'link', 'href' => $href, 'children' => $this->inlines($this->children($node))];
+                if ($node->hasAttribute('title')) {
+                    $link['title'] = $node->getAttribute('title');
+                }
+                $this->attachAttrs($link, $node, ['href', 'title']);
+
+                return [$link];
+            }
+            $reference = ['type' => 'heading_ref', 'target' => substr($href, 1)];
+            $attrs = $this->attrs($node, ['href']);
+            if ($attrs !== []) {
+                $reference['attrs'] = $attrs;
+            }
+            HtmlCarrierNames::consumeAttribute($node, 'href');
+            foreach ($node->attributes as $attribute) {
+                $name = strtolower(HtmlDomLoader::attributeName($attribute));
+                if (
+                    ($name === 'id' && isset($attrs['id'])) || ($name === 'class' && isset($attrs['classes']))
+                    || array_key_exists($name, $attrs['keyValues'] ?? [])
+                ) {
+                    HtmlCarrierNames::consumeAttribute($node, $name);
+                }
+            }
+
+            return [$reference];
+        }
+        $fragment = str_starts_with($href, '#') ? substr($href, 1) : '';
+        $markedReference = strtolower($node->getAttribute('role')) === 'doc-noteref'
+            || self::isValidFootnoteCarrierLabel(HtmlCarrierNames::consumeAttribute($node, 'data-carve-footnote-label'));
+        $endnote = $markedReference ? ($this->session->endnoteItems[$fragment] ?? null) : null;
+        if ($endnote !== null && (self::hasConflictingEndnoteCarriers($endnote) || isset($this->session->droppedFootnoteLabelCarriers[$endnote]))) {
+            return [['type' => 'footnote_ref', 'label' => $this->session->endnoteLabels[$fragment] ?? $this->footnoteLabel($fragment)]];
+        }
         // Raw HTML would write a denied destination the report says was dropped.
         if ($this->importMode === 'roundtrip' && !self::holdsADeniedDestination($node)) {
             foreach ($node->getElementsByTagName('img') as $image) {
@@ -4063,32 +5052,27 @@ final class HtmlAstBuilder
                 }
             }
         }
-        $outerKinds = $this->session->inlineTypeStack;
-        if (!self::carriesNoDestination($node->getAttribute('href'))) {
-            $this->session->inlineTypeStack = [];
-        }
-        try {
-            $children = $this->inlines($this->children($node));
-        } finally {
-            $this->session->inlineTypeStack = $outerKinds;
-        }
         if (self::carriesNoDestination($node->getAttribute('href'))) {
             $skip = ['href'];
             foreach ($node->attributes as $attribute) {
-                if (str_starts_with(strtolower(HtmlDomLoader::attributeName($attribute)), 'data-djot-')) {
+                if (HtmlCarrierNames::isReserved(HtmlDomLoader::attributeName($attribute)) || HtmlCarrierNames::isStoredSourceMarker(HtmlDomLoader::attributeName($attribute))) {
                     $skip[] = strtolower(HtmlDomLoader::attributeName($attribute));
                 }
             }
             $attrs = $this->attrs($node, $skip);
+            $children = $attrs !== []
+                ? $this->bracketedChildren($node)
+                : $this->inlines($this->children($node));
             if ($attrs !== []) {
                 return [['type' => 'span', 'children' => $children, 'attrs' => $attrs]];
             }
 
             return $children;
         }
-        if ($node->hasAttribute('data-djot-inline-footnote-html')) {
-            $content = $this->inlineHtml($node->getAttribute('data-djot-inline-footnote-html'));
-            $class = $node->getAttribute('data-djot-inline-footnote-class');
+        $children = $this->bracketedChildren($node);
+        if (HtmlCarrierNames::consumePresence($node, 'data-carve-inline-footnote-html')) {
+            $content = $this->inlineHtml(HtmlCarrierNames::consumeAttribute($node, 'data-carve-inline-footnote-html'));
+            $class = HtmlCarrierNames::consumeAttribute($node, 'data-carve-inline-footnote-class');
 
             return [
                 [
@@ -4101,59 +5085,109 @@ final class HtmlAstBuilder
                 ],
             ];
         }
-        if ($node->hasAttribute('data-djot-footnote-label')) {
+        if (
+            HtmlCarrierNames::consumePresence($node, 'data-carve-footnote-label')
+            && self::isValidFootnoteCarrierLabel(HtmlCarrierNames::consumeAttribute($node, 'data-carve-footnote-label'))
+        ) {
             return [
                 [
                     'type' => 'footnote_ref',
-                    'label' => $node->getAttribute('data-djot-footnote-label'),
+                    'label' => HtmlCarrierNames::consumeAttribute($node, 'data-carve-footnote-label'),
                 ],
             ];
+        }
+        if (
+            $endnote !== null && HtmlCarrierNames::consumePresence($endnote, 'data-carve-inline-footnote')
+            && !isset($this->session->activeInlineFootnotes[$fragment])
+        ) {
+            $this->session->activeInlineFootnotes[$fragment] = true;
+            $previous = $this->session->inFootnoteDefinition;
+            $this->session->inFootnoteDefinition = true;
+            try {
+                $inline = [];
+                foreach ($this->blocks($this->children($endnote)) as $block) {
+                    foreach ($this->projectToInlines($block) as $child) {
+                        $inline[] = $child;
+                    }
+                }
+            } finally {
+                $this->session->inFootnoteDefinition = $previous;
+                unset($this->session->activeInlineFootnotes[$fragment]);
+            }
+
+            return [['type' => 'inline_footnote', 'inline' => $inline]];
+        }
+
+        if ($endnote !== null && self::isValidFootnoteCarrierLabel(HtmlCarrierNames::consumeAttribute($endnote, 'data-carve-footnote-label'))) {
+            return [['type' => 'footnote_ref', 'label' => $this->session->endnoteLabels[$fragment]]];
         }
         if (strtolower($node->getAttribute('role')) === 'doc-noteref') {
             $href = $node->getAttribute('href');
             $fragment = str_starts_with($href, '#') ? substr($href, 1) : trim($node->textContent);
 
-            return [['type' => 'footnote_ref', 'label' => $this->footnoteLabel($fragment)]];
+            return [['type' => 'footnote_ref', 'label' => $this->session->endnoteLabels[$fragment] ?? $this->footnoteLabel($fragment)]];
         }
-        if ($this->session->inFootnoteDefinition && str_starts_with($node->getAttribute('href'), '#fnref')) {
+        if (
+            $this->session->inFootnoteDefinition
+            && (str_starts_with($node->getAttribute('href'), '#fnref') || strtolower($node->getAttribute('role')) === 'doc-backlink')
+        ) {
             return [];
         }
-        if ($node->hasAttribute('data-djot-autolink')) {
+        $labelText = '';
+        $ref = '';
+        if (HtmlCarrierNames::consumePresence($node, 'data-carve-ref')) {
+            $labelText = $this->plainInlineText(self::nodeList($children));
+            $ref = HtmlCarrierNames::consumeAttribute($node, 'data-carve-ref');
+            if ($ref === '') {
+                $ref = trim($labelText);
+            }
+        }
+        // An invalid label is not a carrier and contradicts nothing (PART 10 section 13d).
+        $contradictory = HtmlCarrierNames::consumePresence($node, 'data-carve-autolink') && HtmlCarrierNames::consumePresence($node, 'data-carve-ref')
+            && self::isReferenceCarrierLabel($ref);
+        if ($contradictory) {
+            $this->session->contradictoryLinkCarriers[$node] = null;
+        } elseif (HtmlCarrierNames::consumePresence($node, 'data-carve-autolink')) {
             $autolink = [
                 'type' => 'autolink',
                 'href' => $node->getAttribute('href'),
                 'text' => trim($node->textContent),
             ];
-            $this->attachAttrs($autolink, $node, ['href', 'data-djot-autolink']);
+            if (HtmlCarrierNames::consumePresence($node, 'data-carve-ref')) {
+                $this->session->droppedReferenceCarriers[$node] = null;
+            }
+            $this->attachAttrs($autolink, $node, ['href', 'data-carve-autolink', 'data-carve-ref']);
 
             return [$autolink];
         }
+        /** @var ImportedNode $link */
         $link = ['type' => 'link', 'href' => $node->getAttribute('href'), 'children' => $children];
-        if ($this->importMode === 'roundtrip' && $node->hasAttribute('data-djot-ref')) {
-            $labelText = $this->plainInlineText(self::nodeList($children));
-            $ref = $node->getAttribute('data-djot-ref');
-            if ($ref === '') {
-                $ref = trim($labelText);
-            }
-            if ($ref !== '' && !str_contains($labelText, ']') && !str_contains($ref, ']')) {
+        if (HtmlCarrierNames::consumePresence($node, 'data-carve-ref') && !$contradictory) {
+            if (
+                $ref !== '' && !str_contains($labelText, ']') && !str_contains($ref, ']')
+                && $this->claimReference($node, $ref, $node->getAttribute('href'), $node->hasAttribute('title') ? $node->getAttribute('title') : null)
+            ) {
                 $link['ref'] = $ref;
-                $collapsed = $labelText === $ref;
-                $link['rawRef'] = '[' . $labelText . ']'
-                    . ($collapsed ? '[]' : '[' . $ref . ']');
-                $this->session->referenceDefinitions[$ref] = $node->getAttribute('href');
+                if (self::every($children, static fn (array $child): bool => $child['type'] === 'text')) {
+                    $collapsed = $labelText === $ref;
+                    $link['rawRef'] = '[' . $labelText . ']'
+                        . ($collapsed ? '[]' : '[' . $ref . ']');
+                }
+            } else {
+                $this->session->droppedReferenceCarriers[$node] = null;
             }
         }
         if ($node->hasAttribute('title')) {
             $link['title'] = $node->getAttribute('title');
         }
-        $skip = ['href', 'title', 'data-djot-autolink', 'data-djot-footnote-label'];
-        if ($this->importMode === 'roundtrip') {
-            $skip[] = 'data-djot-ref';
-        }
+        $skip = ['href', 'title', 'data-carve-autolink', 'data-carve-footnote-label', 'data-carve-ref'];
         if ($this->hasClass($node, 'index-backref')) {
             $skip[] = 'aria-label';
         }
         $this->attachAttrs($link, $node, $skip);
+        if (($link['attrs'] ?? []) !== []) {
+            unset($link['rawRef']);
+        }
 
         return [$link];
     }
@@ -4190,7 +5224,9 @@ final class HtmlAstBuilder
         $run = [];
         $base = [];
         $explicitBases = [];
+        $explicitBaseIndex = 0;
         $associated = false;
+        $whitespaceEnd = 0;
         foreach ($input as $index => $child) {
             if (is_array($child)) {
                 $explicitBases[] = $this->inlines($this->children($child['rb']));
@@ -4205,8 +5241,8 @@ final class HtmlAstBuilder
             }
             if ($child instanceof DOMElement && strtolower(HtmlDomLoader::elementName($child)) === 'rt') {
                 $annotation = $this->inlines($this->children($child));
-                if ($base === [] && isset($explicitBases[0])) {
-                    $base = array_shift($explicitBases);
+                if ($base === [] && isset($explicitBases[$explicitBaseIndex])) {
+                    $base = $explicitBases[$explicitBaseIndex++];
                     $associated = false;
                 }
                 if ($associated || $base === []) {
@@ -4223,10 +5259,11 @@ final class HtmlAstBuilder
                 continue;
             }
             if ($associated && $child instanceof DOMText && trim($child->textContent) === '') {
-                $next = $index + 1;
+                $next = max($index + 1, $whitespaceEnd);
                 while (isset($input[$next]) && $input[$next] instanceof DOMText && trim($input[$next]->textContent) === '') {
                     $next++;
                 }
+                $whitespaceEnd = $next;
                 if (!isset($input[$next]) || ($input[$next] instanceof DOMElement && in_array(strtolower(HtmlDomLoader::elementName($input[$next])), ['rt', 'rp'], true))) {
                     continue;
                 }
@@ -4238,7 +5275,8 @@ final class HtmlAstBuilder
             self::flushRubyRun($run, $output);
             array_push($output, ...$base);
         }
-        foreach ($explicitBases as $unpaired) {
+        for (; isset($explicitBases[$explicitBaseIndex]); $explicitBaseIndex++) {
+            $unpaired = $explicitBases[$explicitBaseIndex];
             self::flushRubyRun($run, $output);
             array_push($output, ...$unpaired);
         }
@@ -4290,7 +5328,8 @@ final class HtmlAstBuilder
         foreach ($clone->attributes as $attribute) {
             $name = strtolower(HtmlDomLoader::attributeName($attribute));
             if (
-                str_starts_with($name, 'data-djot-')
+                HtmlCarrierNames::isReserved($name)
+                || HtmlCarrierNames::isStoredSourceMarker($name)
                 || str_starts_with($name, 'on')
             ) {
                 $remove[] = $attribute->nodeName;
@@ -4304,40 +5343,22 @@ final class HtmlAstBuilder
         return rtrim($html, "\n");
     }
 
-    /**
-     * @return list<ImportedNode>|null
-     */
-    private function roundTripBlocks(DOMElement $node): ?array
+    public static function codeSpanText(DOMNode $node): string
     {
-        if (
-            !$this->trustedRoundTrip
-            || $this->importMode !== 'roundtrip'
-            || $this->session->inCaption
-            || !$node->hasAttribute('data-djot-src')
-        ) {
-            return null;
-        }
-        $source = html_entity_decode(
-            $node->getAttribute('data-djot-src'),
-            ENT_QUOTES | ENT_HTML5,
-            'UTF-8',
-        );
-        $tree = (new AstCodec())->encode(CarveConverter::create()->parse($source));
-        $children = self::nodeList($tree['children']);
-
-        if (
-            isset($children[0])
-            && !preg_match('/`<(?:th|td|dt|dd)\b/i', $source)
-        ) {
-            if (!$this->sourceSafe) {
-                return $children;
+        $value = '';
+        $pending = [$node];
+        while ($pending !== []) {
+            $current = array_pop($pending);
+            if ($current instanceof DOMText) {
+                $value .= $current->textContent;
+            } elseif (!$current instanceof DOMElement || !in_array(strtolower(HtmlDomLoader::elementName($current)), ['script', 'style', 'template', 'noscript'], true)) {
+                foreach (array_reverse(iterator_to_array($current->childNodes)) as $child) {
+                    $pending[] = $child;
+                }
             }
-            $this->setPrivateAttribute($children[0], "\0carve-stored-source", $source);
-
-            return self::nodeList([$children[0]]);
         }
 
-        return $children;
+        return $value;
     }
 
     private function isSupportedInlineTag(string $tag): bool
@@ -4600,14 +5621,16 @@ final class HtmlAstBuilder
             $attrs['classes'] = array_values($classes);
             $available = array_fill_keys(array_merge($attrs['order'] ?? [], ['.class']), true);
             $order = [];
+            $seen = [];
             foreach ($node->attributes as $attribute) {
                 $slot = match (strtolower(HtmlDomLoader::attributeName($attribute))) {
                     'id' => '#id',
                     'class' => '.class',
                     default => strtolower(HtmlDomLoader::attributeName($attribute)),
                 };
-                if (isset($available[$slot]) && !in_array($slot, $order, true)) {
+                if (isset($available[$slot]) && !isset($seen[$slot])) {
                     $order[] = $slot;
+                    $seen[$slot] = true;
                 }
             }
             $attrs['order'] = $order;
@@ -4693,6 +5716,54 @@ final class HtmlAstBuilder
     }
 
     /**
+     * @var array<string, bool>
+     */
+    private const INLINE_PROJECTION_TYPES = [
+        'abbreviation' => true,
+        'citation' => true,
+        'citation_group' => true,
+        'critic_comment' => true,
+        'escaped_text' => true,
+        'heading_ref' => true,
+        'inline_extension' => true,
+        'inline_footnote' => true,
+        'literal_inline' => true,
+        'mention' => true,
+        'non_breaking_space' => true,
+        'raw_text' => true,
+        'small_caps' => true,
+        'smart_punctuation' => true,
+        'substitution' => true,
+        'substitution_half' => true,
+        'autolink' => true,
+        'caption_number' => true,
+        'code' => true,
+        'comment' => true,
+        'delete' => true,
+        'emphasis' => true,
+        'emoji' => true,
+        'footnote_ref' => true,
+        'hard_break' => true,
+        'highlight' => true,
+        'image' => true,
+        'insert' => true,
+        'link' => true,
+        'math' => true,
+        'raw_inline' => true,
+        'soft_break' => true,
+        'span' => true,
+        'strike' => true,
+        'strong' => true,
+        'subscript' => true,
+        'superscript' => true,
+        'symbol' => true,
+        'ruby' => true,
+        'tag' => true,
+        'text' => true,
+        'underline' => true,
+    ];
+
+    /**
      * @phpstan-param ImportedNode $node
      *
      * @param array $node
@@ -4701,34 +5772,6 @@ final class HtmlAstBuilder
      */
     private function projectToInlines(array $node): array
     {
-        static $inlineTypes = [
-            'autolink' => true,
-            'caption_number' => true,
-            'code' => true,
-            'comment' => true,
-            'delete' => true,
-            'emphasis' => true,
-            'emoji' => true,
-            'footnote_ref' => true,
-            'hard_break' => true,
-            'highlight' => true,
-            'image' => true,
-            'insert' => true,
-            'link' => true,
-            'math' => true,
-            'raw_inline' => true,
-            'soft_break' => true,
-            'span' => true,
-            'strike' => true,
-            'strong' => true,
-            'subscript' => true,
-            'superscript' => true,
-            'symbol' => true,
-            'ruby' => true,
-            'tag' => true,
-            'text' => true,
-            'underline' => true,
-        ];
         $type = $node['type'];
         // A block comment reaching an inline-only slot is spelled inline: a
         // line comment there would swallow the rest of the row.
@@ -4740,7 +5783,7 @@ final class HtmlAstBuilder
 
             return [['type' => 'comment', 'content' => $content, 'delimited' => true, 'block' => false]];
         }
-        if (isset($inlineTypes[$type])) {
+        if (isset(self::INLINE_PROJECTION_TYPES[$type])) {
             return [$node];
         }
         // A code block reaching an inline-only slot becomes a code SPAN, which is
@@ -4817,6 +5860,12 @@ final class HtmlAstBuilder
         }
 
         $out = [];
+        if (is_array($node['target'] ?? null)) {
+            $out = $this->projectToInlines(self::importedNode($node['target']));
+            if ($out !== [] && self::nodeList($node['caption'] ?? null) !== []) {
+                $out[] = HtmlImportNodes::text(' ');
+            }
+        }
         // `title` leads, because it is a node's first visible text: an
         // admonition built from a `<details>` carries its `<summary>` there, and
         // walking only `children` left the summary out of the caption it reached
@@ -4827,7 +5876,7 @@ final class HtmlAstBuilder
                 if (
                     $out !== []
                     && $projected !== []
-                    && !isset($inlineTypes[$child['type']])
+                    && !isset(self::INLINE_PROJECTION_TYPES[$child['type']])
                     && !$this->inlineEndsWithSpace(self::importedNode($out[count($out) - 1]))
                     && !$this->inlineStartsWithSpace($projected[0])
                 ) {
@@ -4860,28 +5909,24 @@ final class HtmlAstBuilder
     }
 
     /**
-     * @phpstan-param T $target
-     *
-     * @template T of array<string, mixed>
-     *
-     * @param array<string, mixed> $target
      * @param \DOMElement $node
      * @param list<string> $skip
+     *
+     * @return Attrs
      */
-    private function attachAttrsInElementOrder(array &$target, DOMElement $node, array $skip = []): void
+    private function attrsInElementOrder(DOMElement $node, array $skip = []): array
     {
         $attrs = $this->attrs($node, $skip);
         if ($attrs === []) {
-            return;
+            return [];
         }
         $available = array_fill_keys($attrs['order'] ?? [], true);
         // Only an id's place is observable; without one the order stays canonical.
         if (!isset($available['#id'])) {
-            $target['attrs'] = $attrs;
-
-            return;
+            return $attrs;
         }
         $order = [];
+        $seen = [];
         foreach ($node->attributes as $attribute) {
             $slot = match (strtolower(HtmlDomLoader::attributeName($attribute))) {
                 'id' => '#id',
@@ -4890,15 +5935,18 @@ final class HtmlAstBuilder
             };
             if (isset($available[$slot])) {
                 $order[] = $slot;
+                $seen[$slot] = true;
             }
         }
         foreach (array_keys($available) as $slot) {
-            if (!in_array($slot, $order, true)) {
+            if (!isset($seen[$slot])) {
                 $order[] = $slot;
+                $seen[$slot] = true;
             }
         }
         $attrs['order'] = $order;
-        $target['attrs'] = $attrs;
+
+        return $attrs;
     }
 
     /**
@@ -4924,6 +5972,15 @@ final class HtmlAstBuilder
         return $result->attrs;
     }
 
+    private static function trimInlinePaddingEnd(string $value): string
+    {
+        if (str_ends_with($value, "\n")) {
+            return rtrim(substr($value, 0, -1), " \t") . "\n";
+        }
+
+        return rtrim($value, " \t");
+    }
+
     /**
      * @param list<ImportedNode> $nodes
      *
@@ -4932,14 +5989,30 @@ final class HtmlAstBuilder
     private function coalesceText(array $nodes): array
     {
         $out = [];
+        $textNode = null;
+        $parts = [];
         foreach ($nodes as $node) {
-            $last = array_key_last($out);
-            if ($last !== null && $node['type'] === 'text' && $out[$last]['type'] === 'text') {
-                $out[$last]['value'] = self::stringValue($out[$last]['value'] ?? null)
-                    . self::stringValue($node['value'] ?? null);
-            } else {
-                $out[] = $node;
+            if ($node['type'] === 'text') {
+                $textNode ??= $node;
+                $parts[] = $node['value'] ?? null;
+
+                continue;
             }
+            if ($textNode !== null) {
+                if (count($parts) > 1) {
+                    $textNode['value'] = implode('', array_map(\Closure::fromCallable([self::class, 'stringValue']), $parts));
+                }
+                $out[] = $textNode;
+                $textNode = null;
+                $parts = [];
+            }
+            $out[] = $node;
+        }
+        if ($textNode !== null) {
+            if (count($parts) > 1) {
+                $textNode['value'] = implode('', array_map(\Closure::fromCallable([self::class, 'stringValue']), $parts));
+            }
+            $out[] = $textNode;
         }
 
         return $out;
@@ -4968,7 +6041,7 @@ final class HtmlAstBuilder
                 break;
             }
             $value = self::stringValue($nodes[$last]['value'] ?? null);
-            $nodes[$last]['value'] = preg_replace('/[ \t]+$/', '', $value) ?? $value;
+            $nodes[$last]['value'] = self::trimInlinePaddingEnd($value);
             if ($nodes[$last]['value'] !== '') {
                 break;
             }

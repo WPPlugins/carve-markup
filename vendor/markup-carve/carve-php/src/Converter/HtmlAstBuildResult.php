@@ -34,6 +34,7 @@ final class HtmlAstBuildResult
      * @param array $tree
      * @param \MarkupCarve\Carve\Converter\HtmlImportSession $session
      * @param bool $sourceSafe
+     * @param bool $retainCarrierEscapes
      */
     public function __construct(
         /**
@@ -48,6 +49,10 @@ final class HtmlAstBuildResult
          * @readonly
          */
         private bool $sourceSafe,
+        /**
+         * @readonly
+         */
+        private bool $retainCarrierEscapes = false,
     ) {
     }
 
@@ -63,7 +68,7 @@ final class HtmlAstBuildResult
         }
         $tree = $this->tree;
         foreach ($tree as $key => $value) {
-            $tree[$key] = self::asPublished($value);
+            $tree[$key] = self::asPublished($value, $this->retainCarrierEscapes);
         }
 
         return $tree;
@@ -79,10 +84,11 @@ final class HtmlAstBuildResult
      * same lines that reach a paragraph.
      *
      * @param mixed $value
+     * @param bool $retainCarrierEscapes
      *
      * @return mixed
      */
-    private static function asPublished(mixed $value): mixed
+    private static function asPublished(mixed $value, bool $retainCarrierEscapes): mixed
     {
         if (!is_array($value)) {
             return $value;
@@ -105,37 +111,36 @@ final class HtmlAstBuildResult
         };
         if ($arrayIsListFunction($value)) {
             $out = [];
+            $textNode = null;
+            $textParts = [];
             foreach ($value as $entry) {
-                $entry = self::asPublished($entry);
-                if (is_array($entry) && ($entry['type'] ?? null) === 'escaped_text') {
+                $entry = self::asPublished($entry, $retainCarrierEscapes);
+                if (!$retainCarrierEscapes && is_array($entry) && ($entry['type'] ?? null) === 'escaped_text') {
                     $escaped = $entry['value'] ?? '';
                     $entry = ['type' => 'text', 'value' => is_string($escaped) ? $escaped : ''];
                 }
-                $last = $out === [] ? null : array_key_last($out);
-                $previous = $last === null ? null : $out[$last];
-                if (
-                    $last !== null
-                    && is_array($entry)
-                    && ($entry['type'] ?? null) === 'text'
-                    && is_array($previous)
-                    && ($previous['type'] ?? null) === 'text'
-                ) {
-                    $head = $previous['value'] ?? '';
-                    $tail = $entry['value'] ?? '';
-                    $out[$last] = [
-                        'type' => 'text',
-                        'value' => (is_string($head) ? $head : '') . (is_string($tail) ? $tail : ''),
-                    ];
+                if (is_array($entry) && ($entry['type'] ?? null) === 'text') {
+                    $textNode ??= $entry;
+                    $text = $entry['value'] ?? '';
+                    $textParts[] = is_string($text) ? $text : '';
 
                     continue;
                 }
+                if ($textNode !== null) {
+                    $out[] = count($textParts) === 1 ? $textNode : ['type' => 'text', 'value' => implode('', $textParts)];
+                    $textNode = null;
+                    $textParts = [];
+                }
                 $out[] = $entry;
+            }
+            if ($textNode !== null) {
+                $out[] = count($textParts) === 1 ? $textNode : ['type' => 'text', 'value' => implode('', $textParts)];
             }
 
             return $out;
         }
         foreach ($value as $key => $inner) {
-            $value[$key] = self::asPublished($inner);
+            $value[$key] = self::asPublished($inner, $retainCarrierEscapes);
         }
 
         return $value;

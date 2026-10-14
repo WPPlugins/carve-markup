@@ -9,6 +9,7 @@ use MarkupCarve\Carve\Event\RenderEvent;
 use MarkupCarve\Carve\Exception\RenderDepthExceededException;
 use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
 use MarkupCarve\Carve\Node\Block\BlockQuote;
+use MarkupCarve\Carve\Node\Block\Caption;
 use MarkupCarve\Carve\Node\Block\CitationDefinition;
 use MarkupCarve\Carve\Node\Block\CodeBlock;
 use MarkupCarve\Carve\Node\Block\Comment;
@@ -21,6 +22,7 @@ use MarkupCarve\Carve\Node\Block\FigureGroup;
 use MarkupCarve\Carve\Node\Block\Footnote;
 use MarkupCarve\Carve\Node\Block\Heading;
 use MarkupCarve\Carve\Node\Block\LineBlock;
+use MarkupCarve\Carve\Node\Block\LinkReferenceDefinition;
 use MarkupCarve\Carve\Node\Block\ListBlock;
 use MarkupCarve\Carve\Node\Block\ListItem;
 use MarkupCarve\Carve\Node\Block\Paragraph;
@@ -33,6 +35,7 @@ use MarkupCarve\Carve\Node\Block\ThematicBreak;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Node\Inline\Abbreviation;
 use MarkupCarve\Carve\Node\Inline\CaptionNumber;
+use MarkupCarve\Carve\Node\Inline\CellWrap;
 use MarkupCarve\Carve\Node\Inline\CitationGroup;
 use MarkupCarve\Carve\Node\Inline\Code;
 use MarkupCarve\Carve\Node\Inline\CriticComment;
@@ -63,8 +66,10 @@ use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Renderer\Utility\AbbreviationBudgetTrait;
 use MarkupCarve\Carve\Renderer\Utility\ConsumedAbbreviationDefinitions;
 use MarkupCarve\Carve\Renderer\Utility\DerivedLabelTrait;
+use MarkupCarve\Carve\Renderer\Utility\DocumentRenderOrder;
 use MarkupCarve\Carve\Renderer\Utility\DocumentSentinels;
 use MarkupCarve\Carve\Renderer\Utility\EventDispatcherTrait;
+use MarkupCarve\Carve\Renderer\Utility\ReferencedLinkDefinitions;
 use MarkupCarve\Carve\Renderer\Utility\TableCellBlockFlattener;
 use MarkupCarve\Carve\Util\StringUtil;
 
@@ -96,7 +101,7 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
      */
     protected function renderSmartPunctuation(SmartPunctuation $node): string
     {
-        if ($this->smartTypography === SmartTypographyMode::Source) {
+        if ($this->smartTypography->usesSource($node->getKind())) {
             return $node->getContent();
         }
 
@@ -146,6 +151,11 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
     protected SoftBreakMode $softBreakMode = SoftBreakMode::Space;
 
     protected HeadingIdTracker $headingIdTracker;
+
+    /**
+     * @var array<string, true>
+     */
+    protected array $referencedLinkDefinitions = [];
 
     protected int $renderDepth = 0;
 
@@ -293,6 +303,7 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
     public function render(Document $document): string
     {
         $this->headingIdTracker->reset();
+        $this->referencedLinkDefinitions = ReferencedLinkDefinitions::labels($document);
         $this->resetExpansionBudgetForDocument($document);
         (new CrossReferenceResolver())->resolve($document, $this->headingIdTracker);
         // PART 11 §10f: a definition line can be written ABOVE the occurrence
@@ -301,11 +312,13 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
         // body has said which expansions it actually emitted.
         $this->emittedAbbreviationExpansions = [];
         $this->deferredAbbreviationDefinitions = [];
-        $this->abbreviationDefinitionSentinel = DocumentSentinels::pick(
-            DocumentSentinels::collectStrings($document),
-            1,
-            self::ABBREVIATION_SENTINEL_FIRST,
-        )[0];
+        $this->abbreviationDefinitionSentinel = ConsumedAbbreviationDefinitions::hasDefinitionNodes($document)
+            ? DocumentSentinels::pickRenderMarkers(
+                DocumentSentinels::collectStrings([$document, $this->listItemPrefix, $this->orderedListItemPrefix, $this->tableCellSeparator, $this->blockQuotePrefix, $this->blockQuoteSuffix]),
+                1,
+                self::ABBREVIATION_SENTINEL_FIRST,
+            )[0]
+            : '';
 
         // The definition renders WHERE IT WAS WRITTEN, from its node, because the
         // dispatch has an arm for it. This used to place the whole set at one end
@@ -389,6 +402,7 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
                 // rendered output moving on a tree change that must not move it
                 // (markup-carve/carve#1276).
                 $node instanceof CitationDefinition => '',
+                $node instanceof LinkReferenceDefinition => $this->renderLinkReferenceDefinition($node),
                 $node instanceof RawBlock => $this->dropRaw($node, 'block'),
                 $node instanceof BlockQuote => $this->renderBlockQuote($node),
                 $node instanceof ListBlock => $this->renderList($node),
@@ -405,7 +419,7 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
                 $node instanceof Text => $this->stripControls($node->getContent()),
                 $node instanceof EscapedText => $this->stripControls($node->getContent()),
                 $node instanceof Code => $this->stripControls($node->getContent()),
-                $node instanceof CriticComment => $this->stripControls($node->getContent()),
+                $node instanceof CriticComment => $this->renderCriticComment($node),
                 $node instanceof Math => $this->stripControls($node->getContent()),
                 $rawReference !== null => $this->stripControls($rawReference),
                 // A BLOCK-position image needs the separator a paragraph would
@@ -436,6 +450,7 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
                 $node instanceof CaptionNumber => $node->getNumber() === null ? '#' : (string)$node->getNumber(),
                 $node instanceof NonBreakingSpace => "\0",
                 $node instanceof SoftBreak => $this->softBreakMode === SoftBreakMode::Space ? ' ' : "\n",
+                $node instanceof CellWrap => $node->visibleText(),
                 $node instanceof HardBreak => "\n",
                 $node instanceof RawInline => $this->dropRaw($node, 'inline'),
                 // §27: always emitted (unlike raw passthrough above), as plain prose.
@@ -570,11 +585,18 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
     protected function renderChildren(Node $node): string
     {
         $text = '';
-        foreach ($node->getChildren() as $child) {
+        foreach ($node instanceof Document ? DocumentRenderOrder::children($node) : $node->getChildren() as $child) {
             $text .= $this->renderNode($child);
         }
 
         return $text;
+    }
+
+    protected function renderCriticComment(CriticComment $node): string
+    {
+        $this->recordEditorialCommentFlattened($node);
+
+        return $this->stripControls($node->getContent());
     }
 
     protected function renderRuby(Ruby $node): string
@@ -608,6 +630,17 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
         }
 
         return str_replace("\0", ' ', $text);
+    }
+
+    protected function renderLinkReferenceDefinition(LinkReferenceDefinition $node): string
+    {
+        if (isset($this->referencedLinkDefinitions[ReferencedLinkDefinitions::definitionKey($node)])) {
+            return '';
+        }
+
+        $href = $this->stripControls($this->blankDeniedDestination($node->getHref(), self::DESTINATION_SINK_LINK, $node));
+
+        return $this->stripControls(ReferencedLinkDefinitions::line($node, $href));
     }
 
     protected function renderParagraph(Paragraph $node): string
@@ -722,6 +755,9 @@ class PlainTextRenderer implements RendererInterface, RenderLossAwareRendererInt
         return $parent !== null
             && !$parent instanceof Paragraph
             && !$parent instanceof Heading
+            && !$parent instanceof DefinitionTerm
+            && !$parent instanceof Caption
+            && !($parent instanceof TableCell && !$parent->hasBlockContent())
             && !$parent instanceof InlineNode;
     }
 

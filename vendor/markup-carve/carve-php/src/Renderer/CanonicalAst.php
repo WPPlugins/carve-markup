@@ -97,7 +97,10 @@ final class CanonicalAst
                 $property->setAccessible(true);
             }
             $name = $property->getName();
-            if ($name === 'parent' || $name === 'sourceLength' || $name === 'ingestPayloadLength') {
+            // `pos` is where a node was READ, never what it is, and the writer's
+            // own document carries spans its re-parse does not, so comparing
+            // through them answered "different" for every document.
+            if ($name === 'parent' || $name === 'pos' || $name === 'sourceLength' || $name === 'ingestPayloadLength' || $name === 'admittedIncludeLength') {
                 continue;
             }
             $properties[$name] = $property;

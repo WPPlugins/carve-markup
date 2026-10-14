@@ -27,6 +27,8 @@ final class BlockParseFrame
 
     public int $colonFenceBase = 0;
 
+    public bool $hostedColonFences = false;
+
     /**
      * Where THIS level's content begins on each source line, in bytes.
      *
@@ -56,6 +58,13 @@ final class BlockParseFrame
     public ?array $blockQuoteCommentCloserIndex = null;
 
     /**
+     * Next matching comment fence by source indentation, quote depth and line.
+     *
+     * @var array<string, array<int, int>>|null
+     */
+    public ?array $blockQuoteCommentCloserIndexes = null;
+
+    /**
      * Where a closer of each fence shape LAST occurs in the current line set,
      * built once by fenceCloserIndex().
      *
@@ -64,9 +73,9 @@ final class BlockParseFrame
     public ?array $fenceCloserIndexCache = null;
 
     /**
-     * Exact column-zero code closers for literal colon-fence bodies.
+     * Exact column-zero code closers for up to two line sets.
      *
-     * @var array{comment: array<int, int>, colon: array<int, int>, code: array<string, array{runs: array<int, int>, lastAtLeast: array<int, int>}>}|null
+     * @var array<int, array{lines: array<string>, index: array{comment: array<int, int>, colon: array<int, int>, code: array<string, array{runs: array<int, int>, lastAtLeast: array<int, int>}>}|null}>|null
      */
     public ?array $literalFenceCloserIndexCache = null;
 
@@ -77,7 +86,27 @@ final class BlockParseFrame
      */
     public ?array $viewCodeClosers = null;
 
+    public ?IndexedFenceView $itemSourceFenceView = null;
+
+    public ?RangeMaximum $itemSourceBoundaryColumns = null;
+
+    /**
+     * @var array<int, int>
+     */
+    public array $itemSourceBoundaryPositions = [];
+
     public ?IndexedFenceView $descriptionFenceView = null;
+
+    public ?IndexedFenceView $literalSourceFenceView = null;
+
+    public ?LiteralCommentClosers $literalSourceCommentView = null;
+
+    public ?RangeMaximum $literalSourceBoundaryColumns = null;
+
+    /**
+     * @var array<int, int>
+     */
+    public array $literalSourceBoundaryPositions = [];
 
     public ?RangeMaximum $descriptionBoundaryView = null;
 
