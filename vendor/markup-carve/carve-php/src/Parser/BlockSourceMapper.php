@@ -26,6 +26,7 @@ use MarkupCarve\Carve\Node\Inline\SoftBreak;
 use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\Utility\IndentationHelper;
+use MarkupCarve\Carve\Parser\Utility\LayoutWork;
 use WeakMap;
 
 /**
@@ -184,7 +185,7 @@ final class BlockSourceMapper
         $map = new SourceMap();
         $map->add(0, $lineStart + $column, strlen($title), $line + 1, $column + 1);
 
-        return $map;
+        return $map->withSource($this->positionSource(), $this->state->source->positionIndex);
     }
 
     /**
@@ -1351,6 +1352,24 @@ final class BlockSourceMapper
         }
 
         $endOffset = $end + ($endBytesOnEndLine ?? strlen($this->state->source->sourceLines[$endLine] ?? ''));
+        if (LayoutWork::$on && ($node instanceof CodeBlock || $node instanceof RawBlock)) {
+            LayoutWork::$spanStamps++;
+        }
+        $positionEndLine = $endLine + 1;
+        $positionEndLineByte = $end;
+        if (
+            ($node instanceof CodeBlock || $node instanceof RawBlock)
+            && $this->isBlankAtContentColumn($endLine)
+            && $endLine + 1 < count($this->state->source->sourceLines)
+                - (int)str_ends_with($this->state->source->normalizedSource, "\n")
+            && rtrim($this->state->source->sourceLines[$endLine], " \t") === $this->state->source->sourceLines[$endLine]
+            && str_ends_with($node->getContent(), "\n")
+            && ($this->state->source->normalizedSource[$endOffset] ?? null) === "\n"
+        ) {
+            $endOffset++;
+            $positionEndLine++;
+            $positionEndLineByte = $endOffset;
+        }
         // PART 12 §4: begin at the markup that opens THIS block, not at the
         // container prefix that carried its line (carve#913).
         $opening = $start + ($this->state->frame->currentContentColumns[$startLine] ?? 0);
@@ -1360,20 +1379,13 @@ final class BlockSourceMapper
                 $opening += strspn($fence[0], " \t");
             }
         }
-        if ($node instanceof ListBlock) {
-            $sourceLine = $this->state->source->sourceLines[$startLine] ?? '';
-            $prefix = substr($sourceLine, 0, $opening - $start);
-            if (str_contains($prefix, '>')) {
-                $opening += strspn($sourceLine, " \t", $opening - $start);
-            }
-        }
         $node->setPos($this->state->source->positionIndex?->span(
             min($opening, $endOffset),
             $endOffset,
             $startLine + 1,
-            $endLine + 1,
+            $positionEndLine,
             $start,
-            $end,
+            $positionEndLineByte,
         ));
     }
 

@@ -201,6 +201,81 @@ final class AstMerge
         return is_array($value) ? ($arrayIsListFunction($value) ? 'array' : 'object') : get_debug_type($value);
     }
 
+    /**
+     * Keys a node list by its prose: a run of text and soft breaks reads as one string.
+     *
+     * Siblings are compared by their structural ids, so the cost stays with this
+     * list and never walks the subtrees below it.
+     *
+     * @return array<int, int|string>
+     */
+    private static function proseKey(AstIndexedValue $list): array
+    {
+        $out = [];
+        $runIndex = null;
+        /** @var list<array<string, mixed>> $nodes */
+        $nodes = $list->value;
+        foreach ($nodes as $index => $node) {
+            $isText = $node['type'] === 'text' && is_string($node['value'] ?? null);
+            if (!$isText && $node['type'] !== 'soft_break') {
+                $runIndex = null;
+                $out[] = $list->children[$index]->id;
+
+                continue;
+            }
+            $text = $isText ? $node['value'] : ' ';
+            if ($runIndex !== null) {
+                $out[$runIndex] .= $text;
+
+                continue;
+            }
+            // A break after inline markup still renders as a space, so it starts a run.
+            $fields = [];
+            if ($isText) {
+                foreach ($list->children[$index]->children as $key => $child) {
+                    if ($key !== 'type' && $key !== 'value') {
+                        $fields[$key] = $child->id;
+                    }
+                }
+                ksort($fields, SORT_STRING);
+            }
+            $runIndex = count($out);
+            $out[] = json_encode($fields, JSON_THROW_ON_ERROR) . "\0" . $text;
+        }
+
+        return $out;
+    }
+
+    private static function isNodeList(mixed $value): bool
+    {
+        $arrayIsListFunction = function (array $array): bool {
+            if (function_exists('array_is_list')) {
+                return array_is_list($array);
+            }
+            if ($array === []) {
+                return true;
+            }
+            $current_key = 0;
+            foreach ($array as $key => $noop) {
+                if ($key !== $current_key) {
+                    return false;
+                }
+                ++$current_key;
+            }
+            return true;
+        };
+        if (!is_array($value) || !$arrayIsListFunction($value)) {
+            return false;
+        }
+        foreach ($value as $node) {
+            if (!is_array($node) || !is_string($node['type'] ?? null)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static function identityHint(mixed $value): ?string
     {
         $arrayIsListFunction = function (array $array): bool {
@@ -613,6 +688,20 @@ final class AstMerge
         $base = $baseIndex->value;
         $ours = $oursIndex->value;
         $theirs = $theirsIndex->value;
+        if ($path->stripMetadata && self::isNodeList($base) && self::isNodeList($ours) && self::isNodeList($theirs)) {
+            $normalizedBase = self::proseKey($baseIndex);
+            $normalizedOurs = self::proseKey($oursIndex);
+            $normalizedTheirs = self::proseKey($theirsIndex);
+            if ($normalizedOurs === $normalizedTheirs) {
+                return $ours;
+            }
+            if ($normalizedOurs === $normalizedBase) {
+                return $theirs;
+            }
+            if ($normalizedTheirs === $normalizedBase) {
+                return $ours;
+            }
+        }
         if ($oursIndex->id === $theirsIndex->id) {
             return $ours;
         }

@@ -25,6 +25,93 @@
  */
 import { diff3Merge } from 'node-diff3';
 
+const SERIALIZABLE_NODES = new Set([
+    'blockquote', 'bulletList', 'carveAbbreviationDefinition', 'carveBlockExtension',
+    'carveCaption', 'carveCitation', 'carveCitationDefinition', 'carveComment',
+    'carveCommentInline', 'carveCrossref', 'carveDirective', 'carveDiv', 'carveEmbed',
+    'carveEmptyMark', 'carveFigure', 'carveFigureGroup', 'carveFootnote',
+    'carveFootnoteDefinition', 'carveFrontmatter', 'carveInlineExtension',
+    'carveInlineNote', 'carveLineBlock', 'carveLinkRefDef', 'carveLiteral', 'carveMath',
+    'carveMention', 'carveRawBlock', 'carveRawInline', 'carveRuby', 'carveSection',
+    'carveSubstitution', 'carveSymbol', 'carveTab', 'carveTabSet', 'carveTag',
+    'carveUnsupported', 'carveUnsupportedInline', 'codeBlock',
+    'definitionDescription', 'definitionList', 'definitionTerm', 'doc', 'hardBreak',
+    'heading', 'horizontalRule', 'image', 'listItem', 'mention', 'orderedList',
+    'paragraph', 'table', 'tableCell', 'tableHeader', 'tableRow', 'taskItem',
+    'taskList', 'text',
+]);
+const SERIALIZABLE_MARKS = new Set([
+    'bold', 'carveAbbreviation', 'carveCriticComment', 'carveDelete', 'carveInsert',
+    'carveSmallCaps', 'carveSpan', 'code', 'highlight', 'italic', 'link', 'strike',
+    'subscript', 'superscript', 'underline',
+]);
+// Delimiter marks have no Carve attribute run. Their editor defaults are null,
+// while bold's carveBoldItalic flag records the author's combined delimiter.
+const MARKS_WITHOUT_ATTRIBUTE_RUN = new Set([
+    'bold', 'italic', 'highlight', 'strike', 'underline', 'subscript',
+    'superscript', 'carveCriticComment', 'carveSmallCaps',
+]);
+const DOCUMENT_METADATA = new Set([
+    'carveSource', 'carveFingerprint', 'carveSourceLayout',
+    'carveProjectedSource', 'carveSourceAppendable',
+]);
+
+function assertSerializableDocument(doc) {
+    function assertMarkAttributes(type, attrs, path) {
+        if (!MARKS_WITHOUT_ATTRIBUTE_RUN.has(type)) return;
+        for (const [key, value] of Object.entries(attrs || {})) {
+            if (value == null || (type === 'bold' && key === 'carveBoldItalic')) continue;
+            throw new TypeError(`Cannot serialize ProseMirror mark attribute at ${path}.${key}: ${type}`);
+        }
+    }
+    function visit(node, path) {
+        if (!node || !SERIALIZABLE_NODES.has(node.type)) {
+            throw new TypeError(`Cannot serialize ProseMirror node at ${path}: ${String(node?.type)}`);
+        }
+        if (node.type === 'doc') {
+            for (const key of Object.keys(node.attrs || {})) {
+                if (!DOCUMENT_METADATA.has(key)) {
+                    throw new TypeError(`Cannot serialize ProseMirror document attribute: ${key}`);
+                }
+            }
+        }
+        for (const [index, mark] of (node.marks || []).entries()) {
+            if (!mark || !SERIALIZABLE_MARKS.has(mark.type)) {
+                throw new TypeError(`Cannot serialize ProseMirror mark at ${path}.marks[${index}]: ${String(mark?.type)}`);
+            }
+            assertMarkAttributes(mark.type, mark.attrs, `${path}.marks[${index}].attrs`);
+        }
+        if (node.type === 'carveEmptyMark' && !SERIALIZABLE_MARKS.has(node.attrs?.markType)) {
+            throw new TypeError(`Cannot serialize empty mark at ${path}: ${String(node.attrs?.markType)}`);
+        }
+        if (node.type === 'carveEmptyMark') {
+            assertMarkAttributes(node.attrs.markType, node.attrs.markAttrs, `${path}.attrs.markAttrs`);
+            if (node.attrs.markType === 'code') {
+                for (const [key, value] of Object.entries(node.attrs.markAttrs || {})) {
+                    if (value != null) {
+                        throw new TypeError(`Cannot serialize ProseMirror mark attribute at ${path}.attrs.markAttrs.${key}: code`);
+                    }
+                }
+            }
+        }
+        (node.content || []).forEach((child, index) => visit(child, `${path}.content[${index}]`));
+        if (node.type === 'carveSubstitution') {
+            for (const side of ['old', 'new']) {
+                (node.attrs?.[side] || []).forEach((child, index) => visit(child, `${path}.attrs.${side}[${index}]`));
+            }
+        }
+        if (node.type === 'carveRuby') {
+            (node.attrs?.pairs || []).forEach((pair, pairIndex) => {
+                for (const side of ['base', 'annotation']) {
+                    (pair?.[side] || []).forEach((child, index) => visit(child,
+                        `${path}.attrs.pairs[${pairIndex}].${side}[${index}]`));
+                }
+            });
+        }
+    }
+    visit(doc, '$');
+}
+
 /**
  * Serialize a Tiptap/ProseMirror JSON document to Carve markup
  *
@@ -238,9 +325,9 @@ function serializeMention(node, report) {
  * each attribute or node that is gone, `degraded` each name whose text survives
  * as literal text and each field carried in a lesser form.
  */
-export function serializeToCarveWithReport(doc) {
+export function serializeToCarveWithReport(doc, options = {}) {
     const report = {};
-    const source = serializeToCarve(doc, { report });
+    const source = serializeToCarve(doc, { ...options, report });
     return { source, dropped: report.dropped || {}, degraded: report.degraded || {} };
 }
 
@@ -306,6 +393,11 @@ function pruneEmptyListItems(node) {
 }
 
 export function serializeToCarve(doc, options = {}) {
+    const unsupported = options.unsupported ?? 'throw';
+    if (unsupported !== 'throw' && unsupported !== 'omit') {
+        throw new TypeError(`Unsupported serializer policy: ${String(unsupported)}`);
+    }
+    if (unsupported === 'throw') assertSerializableDocument(doc);
     const report = options.report && typeof options.report === 'object' ? options.report : null;
     const preservedSource = doc?.attrs?.carveSource;
     const preservedFingerprint = doc?.attrs?.carveFingerprint;
@@ -1984,6 +2076,7 @@ function mergeAuthoredSource(authored, baseline, edited, appendable = null) {
     // Handle them without diff alignment: repeated punctuation can otherwise
     // make a character diff align an untouched delimiter with the new text and
     // needlessly replace the author's spelling in the original document.
+    if (!baseline && edited && appendable) return authored.trimEnd() + '\n\n' + edited;
     const appended = edited.startsWith(baseline) ? edited.slice(baseline.length) : null;
     const baselineClose = baseline.match(/(?:^|\n)([ \t]*(?:`{3,}|~{3,}|:{3,}))$/)?.[1];
     // The loader measured this against the engine when it could; the closing
@@ -1991,7 +2084,12 @@ function mergeAuthoredSource(authored, baseline, edited, appendable = null) {
     const authoredHasClose = typeof appendable === 'boolean'
         ? appendable
         : !baselineClose || authored.trimEnd().endsWith(baselineClose);
-    if (appended?.startsWith('\n\n') && authoredHasClose) return authored.trimEnd() + appended;
+    const appendedBlocks = appended?.match(/^[ \t]*(\n\n[\s\S]*)$/)?.[1];
+    if (appendedBlocks) {
+        // An unterminated authored fence can absorb the new block. Use the
+        // editor projection so the appended block stays a document sibling.
+        return authoredHasClose ? authored.trimEnd() + appendedBlocks : edited;
+    }
     if (edited.endsWith(baseline)) return edited.slice(0, -baseline.length) + authored;
 
     const characters = Math.max(authored.length, baseline.length, edited.length) <= 20_000;
@@ -2311,7 +2409,7 @@ function escapeTitle(title) {
  */
 function serializeAttributes(attrs, skip = [], placeholderClass = false) {
     if (!attrs) return '';
-    const ignore = new Set(['id', 'class', 'carveKeyValues', 'carveAttrOrder', ...skip]);
+    const ignore = new Set(['id', 'class', 'carveKeyValues', 'carveAttrOrder', 'carvePos', ...skip]);
     // Each entry is [slot, token]: the SLOT is the name `carveAttrOrder` uses
     // (`#id`, `.class`, or the key), the token is what gets written. Collected
     // in canonical order first, then replayed in the authored one where the

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Transform;
 
 use Closure;
+use InvalidArgumentException;
 use MarkupCarve\Carve\Ast\SourceSpan;
 use MarkupCarve\Carve\Ast\TextRunCoalescer;
 use MarkupCarve\Carve\CarveConverter;
@@ -15,6 +16,7 @@ use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
 use MarkupCarve\Carve\Node\Block\BlockNode;
 use MarkupCarve\Carve\Node\Block\Caption;
 use MarkupCarve\Carve\Node\Block\CitationDefinition;
+use MarkupCarve\Carve\Node\Block\CodeBlock;
 use MarkupCarve\Carve\Node\Block\Comment;
 use MarkupCarve\Carve\Node\Block\DefinitionDescription;
 use MarkupCarve\Carve\Node\Block\DefinitionTerm;
@@ -40,6 +42,7 @@ use MarkupCarve\Carve\Node\Inline\Link;
 use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\BlockParser;
+use MarkupCarve\Carve\Parser\DelimitedTable;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
 use MarkupCarve\Carve\Renderer\Utility\DocumentRenderOrder;
 use Throwable;
@@ -122,6 +125,11 @@ class IncludeExpander implements TransformerInterface
     /**
      * @var string
      */
+    public const RULE_REGION_INVALID = 'include-region-invalid';
+
+    /**
+     * @var string
+     */
     public const RULE_BLOCK_IN_INLINE = 'include-block-in-inline';
 
     /**
@@ -148,6 +156,16 @@ class IncludeExpander implements TransformerInterface
      * @var string
      */
     public const RULE_UNKNOWN_OPTION = 'include-unknown-option';
+
+    /**
+     * @var string
+     */
+    public const RULE_DUPLICATE_OPTION = 'include-duplicate-option';
+
+    /**
+     * @var string
+     */
+    public const RULE_LINES_OUT_OF_RANGE = 'include-lines-out-of-range';
 
     /**
      * @var string
@@ -207,6 +225,36 @@ class IncludeExpander implements TransformerInterface
      * the child is actually being walked.
      */
     protected ?string $warningFile = null;
+
+    /**
+     * @var list<array{file: string, line: int, column: int}>
+     */
+    protected array $includeChain = [];
+
+    /**
+     * @var array{line: int, column: int}
+     */
+    protected array $warningSite = ['line' => 1, 'column' => 1];
+
+    /**
+     * @var list<array{file: string, includedBy: list<array{file: string, line: int, column: int}>, source: string, lineBase: int, section: array{start: int, end: int}|null, block: \MarkupCarve\Carve\Node\Block\CodeBlock|\MarkupCarve\Carve\Node\Block\Table|null, payload: string|null}>
+     */
+    protected array $included = [];
+
+    protected bool $collectIncluded = false;
+
+    public function collectIncluded(bool $enabled = true): void
+    {
+        $this->collectIncluded = $enabled;
+    }
+
+    /**
+     * @return list<array{file: string, includedBy: list<array{file: string, line: int, column: int}>, source: string, lineBase: int, section: array{start: int, end: int}|null, block: \MarkupCarve\Carve\Node\Block\CodeBlock|\MarkupCarve\Carve\Node\Block\Table|null, payload: string|null}>
+     */
+    public function getIncluded(): array
+    {
+        return $this->included;
+    }
 
     /**
      * Scope id to file identity, so the collision pass - which runs once over
@@ -309,6 +357,9 @@ class IncludeExpander implements TransformerInterface
         $this->scopeRank = [];
         $this->fileByScope = [];
         $this->warningFile = $this->currentPath;
+        $this->includeChain = [];
+        $this->included = [];
+        $this->warningSite = ['line' => 1, 'column' => 1];
 
         if ($this->resolver === null) {
             return $document;
@@ -440,8 +491,11 @@ class IncludeExpander implements TransformerInterface
         $children = array_values($paragraph->getChildren());
         if ($children !== [] && $this->allTextLike($children)) {
             $content = $this->textLikeContent($children);
+            $pos = $paragraph->getPos();
+            $this->warningSite = ['line' => ($pos === null ? 1 : $pos->startLine), 'column' => ($pos === null ? 1 : $pos->startColumn)];
             $directive = $this->parseDirective($content);
             if ($directive !== null) {
+                $slot = count($this->included);
                 $replacement = $this->resolveDirective($directive, true, $currentPath, $stack, $depth, $budget, $parent, $paragraph);
                 if ($replacement !== null) {
                     $hostOffset = $paragraph->getRenderHint('includeHostOffset');
@@ -451,6 +505,21 @@ class IncludeExpander implements TransformerInterface
                     if ($hostOffset !== null) {
                         foreach ($replacement as $node) {
                             $node->setRenderHint('includeHostOffset', $hostOffset);
+                        }
+                    }
+                    if ($directive['code'] !== null && isset($replacement[0]) && $replacement[0] instanceof CodeBlock) {
+                        $replacement[0]->setAttributesWithOrder($paragraph->getAttributeEntries(), $paragraph->getAttributeOrder());
+                        // `{table}` converts a csv/tsv code include as it does an authored fence (I1c).
+                        $table = DelimitedTable::fromCode($replacement[0]);
+                        if ($table !== null) {
+                            BlockParser::applyTableColumns($table);
+                            if ($hostOffset !== null) {
+                                $table->setRenderHint('includeHostOffset', $hostOffset);
+                            }
+                            $replacement[0] = $table;
+                        }
+                        if ($this->collectIncluded && isset($this->included[$slot])) {
+                            $this->included[$slot]['block'] = $replacement[0];
                         }
                     }
                     $parent->replaceChildWithMany($paragraph, $replacement);
@@ -540,14 +609,37 @@ class IncludeExpander implements TransformerInterface
         if (!str_contains($full, '{{')) {
             return false;
         }
+        $index = new IncludeRun($run);
 
         if (preg_match_all(IncludeDirectiveSyntax::SCAN, $full, $matches, PREG_OFFSET_CAPTURE) === false) {
             return false;
         }
 
         $spans = [];
+        $pos = $this->hostSpan($run);
+        // Match offsets only grow, so the site advances from the last one
+        // instead of rescanning the run's prefix per candidate.
+        $scanned = 0;
+        $lineOffset = 0;
+        $lineChars = 0;
         foreach ($matches[0] as $match) {
             [$literal, $offset] = $match;
+            if ($index->matchIsEscaped($offset, strlen($literal))) {
+                continue;
+            }
+            $segment = substr($full, $scanned, $offset - $scanned);
+            $scanned = $offset;
+            $newlines = substr_count($segment, "\n");
+            if ($newlines > 0) {
+                $lineOffset += $newlines;
+                $lineChars = mb_strlen(substr($segment, (int)strrpos($segment, "\n") + 1), 'UTF-8');
+            } else {
+                $lineChars += mb_strlen($segment, 'UTF-8');
+            }
+            $this->warningSite = [
+                'line' => ($pos === null ? 1 : $pos->startLine) + $lineOffset,
+                'column' => ($lineOffset === 0 ? ($pos === null ? 1 : $pos->startColumn) : 1) + $lineChars,
+            ];
             $directive = $this->parseDirective($literal);
             if ($directive === null) {
                 continue;
@@ -568,11 +660,11 @@ class IncludeExpander implements TransformerInterface
         $nodes = [];
         $cursor = 0;
         foreach ($spans as $span) {
-            $nodes = array_merge($nodes, $this->sliceRun($run, $cursor, $span['start']));
-            $nodes = array_merge($nodes, $span['nodes']);
+            array_push($nodes, ...$this->sliceRun($run, $cursor, $span['start'], $index));
+            array_push($nodes, ...$span['nodes']);
             $cursor = $span['end'];
         }
-        $nodes = array_merge($nodes, $this->sliceRun($run, $cursor, strlen($full)));
+        array_push($nodes, ...$this->sliceRun($run, $cursor, strlen($full), $index));
         $nodes = $this->mergeExpandedRun($nodes, $this->hostSpan($run));
 
         for ($remove = count($run) - 1; $remove >= 1; $remove--) {
@@ -592,19 +684,24 @@ class IncludeExpander implements TransformerInterface
      * @param list<\MarkupCarve\Carve\Node\Node> $run
      * @param int $from
      * @param int $to
+     * @param \MarkupCarve\Carve\Transform\IncludeRun|null $index The run, already indexed.
      *
      * @return list<\MarkupCarve\Carve\Node\Node>
      */
-    protected function sliceRun(array $run, int $from, int $to): array
+    protected function sliceRun(array $run, int $from, int $to, ?IncludeRun $index = null): array
     {
+        $index ??= new IncludeRun($run);
         $out = [];
-        $offset = 0;
-        foreach ($run as $node) {
-            $text = $this->textLikeContent([$node]);
-            $start = $offset;
-            $end = $offset + strlen($text);
-            $offset = $end;
-            if ($end <= $from || $start >= $to) {
+        $count = count($run);
+        for ($i = $index->nodeAt($from); $i < $count; $i++) {
+            $node = $run[$i];
+            $text = $index->piece($i);
+            $start = $index->startOf($i);
+            $end = $start + strlen($text);
+            if ($start >= $to) {
+                break;
+            }
+            if ($end <= $from) {
                 continue;
             }
 
@@ -629,7 +726,7 @@ class IncludeExpander implements TransformerInterface
     }
 
     /**
-     * @param array{literal: string, path: string, section: string|null, lines: array{start: int, end: int}|null, shift: int|'auto'} $directive
+     * @param array{literal: string, path: string, section: string|null, lines: array{start: int, end: int}|null, region: string|null, code: array{lang: string|null}|null, shift: int|'auto'} $directive
      * @param string|null $currentPath
      * @param bool $block
      * @param list<string> $stack
@@ -650,8 +747,8 @@ class IncludeExpander implements TransformerInterface
         ?Node $contextParent = null,
         ?Node $contextNode = null,
     ): ?array {
-        if ($directive['section'] !== null && $directive['lines'] !== null) {
-            $this->warn('Include directive cannot combine #section and @lines', self::RULE_SELECTION_CONFLICT);
+        if (count(array_filter([$directive['section'], $directive['lines'], $directive['region']], static fn ($value) => $value !== null)) > 1 || ($directive['section'] !== null && $directive['code'] !== null)) {
+            $this->warn('Include directive cannot combine selectors', self::RULE_SELECTION_CONFLICT);
 
             return null;
         }
@@ -770,14 +867,57 @@ class IncludeExpander implements TransformerInterface
         $this->admittedBytes += $bytes;
         $sliceLineBase = 0;
         $completeSource = $source;
+        if ($directive['region'] !== null) {
+            $range = self::regionRange($source, $directive['region'], $directive['code'] !== null);
+            if ($range === null) {
+                $this->warn("Include has an invalid or missing region '{$directive['region']}': {$directive['path']}", self::RULE_REGION_INVALID);
+
+                return null;
+            }
+            $directive['lines'] = ['start' => $range[0], 'end' => $range[1]];
+        } elseif ($directive['lines'] !== null && $directive['lines']['start'] > $this->lineCount($source)) {
+            $this->warn("Include line range starts past the end of file: {$directive['path']}", self::RULE_LINES_OUT_OF_RANGE);
+
+            return null;
+        }
         if ($directive['lines'] !== null) {
+            $directive['lines']['end'] = min($directive['lines']['end'], $this->lineCount($source));
             $sliceLineBase = $directive['lines']['start'] - 1;
             $source = $this->sliceLines($source, $directive['lines']['start'], $directive['lines']['end']);
         }
 
-        $document = $this->parseChild($source);
-        if ($directive['lines'] !== null) {
-            $this->shiftSourcePositions($document, $completeSource, $source, $sliceLineBase);
+        if ($directive['code'] !== null) {
+            // Only the file's own BOM is dropped, not a U+FEFF that opens a later selected line.
+            $payload = $sliceLineBase === 0 ? (preg_replace('/^\x{FEFF}/u', '', $source) ?? $source) : $source;
+            $emptySelection = $directive['lines'] !== null && $directive['lines']['start'] > $directive['lines']['end'];
+            $payloadLines = $emptySelection || ($directive['lines'] === null && $payload === '')
+                ? []
+                : (preg_split('/\r\n|\r|\n/', $payload) ?: []);
+            if ($directive['lines'] === null && $payloadLines !== [] && end($payloadLines) === '') {
+                array_pop($payloadLines);
+            }
+            $content = $payloadLines === [] ? '' : implode("\n", $payloadLines) . "\n";
+            $code = new CodeBlock($content, $directive['code']['lang']);
+            if ($this->trackPositions) {
+                $startLine = $sliceLineBase + 1;
+                $hasBom = $startLine === 1 && str_starts_with($completeSource, "\xEF\xBB\xBF");
+                $startOffset = $this->lineStartOffset($completeSource, $startLine) + (int)$hasBom;
+                $endLine = $startLine + max(0, count($payloadLines) - 1);
+                $sourceLines = preg_split('/\r\n|\r|\n/', $completeSource) ?: [];
+                $lastText = $payloadLines === [] ? '' : ($sourceLines[$endLine - 1] ?? '');
+                $endColumn = 1 + mb_strlen($lastText, 'UTF-8');
+                $endOffset = $payloadLines === []
+                    ? $startOffset
+                    : $this->lineStartOffset($completeSource, $endLine) + mb_strlen($lastText, 'UTF-8');
+                $code->setPos(new SourceSpan($startLine, $endLine, 1 + (int)$hasBom, $payloadLines === [] ? 1 + (int)$hasBom : $endColumn, $startOffset, $endOffset));
+            }
+            $document = new Document();
+            $document->appendChild($code);
+        } else {
+            $document = $this->parseChild($source);
+            if ($directive['lines'] !== null) {
+                $this->shiftSourcePositions($document, $completeSource, $source, $sliceLineBase);
+            }
         }
         if ($directive['section'] !== null) {
             $document = $this->selectSection($document, $directive['section']);
@@ -794,6 +934,29 @@ class IncludeExpander implements TransformerInterface
             }
         }
 
+        $site = ['file' => $currentPath ?? '', 'line' => $this->warningSite['line'], 'column' => $this->warningSite['column']];
+        $reach = array_merge($this->includeChain, [$site]);
+        $slot = count($this->included);
+        if ($this->collectIncluded) {
+            $section = null;
+            if ($directive['section'] !== null) {
+                $selected = DocumentRenderOrder::children($document, $id);
+                $first = $selected[0]->getPos() ?? null;
+                $last = $selected[count($selected) - 1]->getPos() ?? null;
+                if ($first !== null && $last !== null) {
+                    $section = ['start' => $first->startLine, 'end' => $last->endLine];
+                }
+            }
+            $this->included[] = [
+                'file' => $id,
+                'includedBy' => $reach,
+                'source' => $source,
+                'lineBase' => $sliceLineBase,
+                'section' => $section,
+                'block' => $directive['code'] !== null ? $code : null,
+                'payload' => $directive['code'] !== null ? $content : null,
+            ];
+        }
         $scope = $directive['path'] . '#' . (++$this->scopeSeq);
         $this->markScope($document, $scope);
         $this->scopeRank[$scope] = $this->scopeSeq;
@@ -802,16 +965,25 @@ class IncludeExpander implements TransformerInterface
         // content, so a warning it raises (a heading clamp, a nested cycle)
         // names the child rather than the document that included it.
         $outerFile = $this->warningFile;
+        $outerChain = $this->includeChain;
+        $outerSite = $this->warningSite;
         $this->warningFile = $id;
-        $this->expandChildren($document, $id, array_merge($stack, [$id]), $depth + 1, $budget);
+        $this->includeChain = $reach;
+        if ($directive['code'] === null) {
+            $this->expandChildren($document, $id, array_merge($stack, [$id]), $depth + 1, $budget);
+        }
         $this->stampSourceFile($document, $id);
-        $shift = $directive['shift'] === 'auto'
-            ? $this->autoShift($document, $block, $contextParent, $contextNode)
-            : $directive['shift'];
-        $this->shiftHeadings($document, $shift);
+        if ($directive['code'] === null) {
+            $shift = $directive['shift'] === 'auto'
+                ? $this->autoShift($document, $block, $contextParent, $contextNode)
+                : $directive['shift'];
+            $this->shiftHeadings($document, $shift);
+        }
         // Back in the parent: the remaining checks are about the DIRECTIVE, not
         // the child's content, so they are the including document's problem.
         $this->warningFile = $outerFile;
+        $this->includeChain = $outerChain;
+        $this->warningSite = $outerSite;
 
         $nodes = DocumentRenderOrder::children($document, $id);
         if ($block) {
@@ -827,6 +999,9 @@ class IncludeExpander implements TransformerInterface
         }
 
         $this->warn("Inline include resolved to block content for '{$directive['path']}'", self::RULE_BLOCK_IN_INLINE);
+        if ($this->collectIncluded) {
+            $this->included = array_slice($this->included, 0, $slot);
+        }
 
         return null;
     }
@@ -888,7 +1063,7 @@ class IncludeExpander implements TransformerInterface
      * inline markers is split by core parsing and remains literal by design
      * (corpus pin: bare-path directive with no active inline markers).
      *
-     * @return array{literal: string, path: string, section: string|null, lines: array{start: int, end: int}|null, shift: int|'auto'}|null
+     * @return array{literal: string, path: string, section: string|null, lines: array{start: int, end: int}|null, region: string|null, code: array{lang: string|null}|null, shift: int|'auto'}|null
      */
     protected function parseDirective(string $text): ?array
     {
@@ -910,6 +1085,8 @@ class IncludeExpander implements TransformerInterface
                     "Include directive cannot name two sections: '{$parts['errorPart']}'",
                     self::RULE_SELECTION_CONFLICT,
                 );
+            } elseif ($parts['error'] === IncludeDirectiveSyntax::ERROR_DUPLICATE_OPTION) {
+                $this->warn("Include option '{$parts['errorPart']}' repeats an option given earlier", self::RULE_DUPLICATE_OPTION);
             }
 
             return null;
@@ -920,6 +1097,8 @@ class IncludeExpander implements TransformerInterface
             'path' => $parts['path'],
             'section' => $parts['section'],
             'lines' => $parts['lines'],
+            'region' => $parts['region'],
+            'code' => $parts['code'],
             'shift' => $parts['shift'],
         ];
     }
@@ -1130,6 +1309,100 @@ class IncludeExpander implements TransformerInterface
         }
 
         return "Include size budget exceeded for '{$path}'";
+    }
+
+    /**
+     * @throws \InvalidArgumentException
+     *
+     * @return array{ok: true, start: int, end: int}|array{ok: false, rule: 'include-region-invalid'}
+     */
+    public static function selectIncludeRegion(string $source, string $name, string $mode): array
+    {
+        if ($mode !== 'carve' && $mode !== 'code') {
+            throw new InvalidArgumentException('Include region mode must be carve or code');
+        }
+
+        $range = self::regionRange($source, $name, $mode === 'code');
+
+        return $range === null
+            ? ['ok' => false, 'rule' => self::RULE_REGION_INVALID]
+            : ['ok' => true, 'start' => $range[0], 'end' => $range[1]];
+    }
+
+    /**
+     * @return array{int, int}|null
+     */
+    protected static function regionRange(string $source, string $selected, bool $code): ?array
+    {
+        // I1b: the file's leading U+FEFF is not content, so it cannot hide a line-1 marker.
+        if (str_starts_with($source, "\u{FEFF}")) {
+            $source = substr($source, 3);
+        }
+        $lines = preg_split('/\r\n|\n|\r/', $source) ?: [];
+        $stack = [];
+        $seen = [];
+        $range = null;
+        foreach ($lines as $index => $line) {
+            $line = ltrim($line, " \t");
+            $closer = '';
+            if (str_starts_with($line, '%%') && !str_starts_with($line, '%%%')) {
+                $body = substr($line, 2);
+            } elseif (!$code) {
+                continue;
+            } elseif (str_starts_with($line, '//') || str_starts_with($line, '--')) {
+                $body = substr($line, 2);
+            } elseif (str_starts_with($line, '/*')) {
+                $body = substr($line, 2);
+                $closer = '\*\/';
+            } elseif (str_starts_with($line, '<!--')) {
+                $body = substr($line, 4);
+                $closer = '-->';
+            } else {
+                $body = $line;
+            }
+            $body = ltrim($body, " \t");
+            if (preg_match('/^#(?:end)?region(?![A-Za-z0-9_])/', $body) !== 1) {
+                continue;
+            }
+            if (preg_match('/^#(end)?region(?:[ \t]+([A-Za-z_][A-Za-z0-9_-]*))?[ \t]*' . $closer . '[ \t]*$/', $body, $marker) !== 1) {
+                return null;
+            }
+            $name = $marker[2] ?? null;
+            if (($marker[1] ?? '') === '') {
+                if ($name === null || isset($seen[$name])) {
+                    return null;
+                }
+                $seen[$name] = true;
+                $stack[] = [$name, $index + 1];
+            } else {
+                $open = array_pop($stack);
+                if ($open === null || ($name !== null && $name !== $open[0])) {
+                    return null;
+                }
+                if ($open[0] === $selected) {
+                    $range = [$open[1] + 1, $index];
+                }
+            }
+        }
+
+        return $stack === [] ? $range : null;
+    }
+
+    /**
+     * Physical lines in a file; a final line ending does not begin another one.
+     */
+    protected function lineCount(string $source): int
+    {
+        // A leading U+FEFF is not content, so a file holding only one has no lines.
+        if (str_starts_with($source, "\u{FEFF}")) {
+            $source = substr($source, 3);
+        }
+        $lines = preg_split('/\r\n|\n|\r/', $source) ?: [];
+        if ($lines !== [] && end($lines) === '') {
+            array_pop($lines);
+        }
+
+        return count($lines);
     }
 
     protected function sliceLines(string $source, int $start, int $end): string
@@ -1807,7 +2080,7 @@ class IncludeExpander implements TransformerInterface
         }
 
         $this->seenRules[$key] = true;
-        $this->warnings[] = new ParseWarning($message, 1, 1, 'include', null, $file ?? $this->warningFile, $detail, $rule);
+        $this->warnings[] = new ParseWarning($message, $this->warningSite['line'], $this->warningSite['column'], 'include', null, $file ?? $this->warningFile, $detail, $rule, $this->includeChain === [] ? null : $this->includeChain);
     }
 
     /**

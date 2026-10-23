@@ -25,21 +25,19 @@ final class BlockQuoteBuilder
      * @param \Closure(): \MarkupCarve\Carve\Parser\Block\FencedBlockParser $getFencedBlockParser
      * @param \Closure(): \MarkupCarve\Carve\Parser\Block\ListParser $getListParser
      * @param \Closure(): \MarkupCarve\Carve\Parser\Block\TableParser $getTableParser
-     * @param (\Closure(\MarkupCarve\Carve\Parser\TrailingBlockState, string, bool): \MarkupCarve\Carve\Parser\TrailingBlockState)|null $advanceTrailingStateCallback
      * @param \Closure(): (void) $endContainerAttributeScopeCallback
      * @param \Closure(string, bool, array<string>|null, int|null): (bool) $endsBlockQuoteCallback
      * @param \Closure(array<string>, int, int): (bool) $hasClosingCommentFenceAheadInBlockQuoteCallback
      * @param \Closure(string): (bool) $isAbbreviationDefinitionLineCallback
      * @param \Closure(string): (bool) $isBlockAttributeLineCallback
      * @param \Closure(string, int): (bool) $isCommentLineOrFenceCallback
-     * @param \Closure(string): (bool) $isContinuationMarkerCallback
      * @param \Closure(string): (bool) $isDefinitionLineForEnclosingItemCallback
      * @param \Closure(string): (bool) $isReferenceDefinitionLineCallback
      * @param \Closure(string, array{type: string, content: string, attributesWidth?: int}): (int) $listMarkerWidthCallback
      * @param \Closure(int, int): (bool) $markerSitsAtColumnCallback
      * @param \Closure(\MarkupCarve\Carve\Node\Node, array<string>, int, array<int, int>|null, bool, bool): (void) $parseBlocksCallback
      * @param \Closure(array<string>, int, int, string, int, array<string, array{from:int, end:int, maxRun:int, inlineBoundary:bool, inlineChecked:bool}>, int, bool): (bool) $quotedCodeFenceHasCloserCallback
-     * @param \Closure(array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}}, string): (bool) $trackWrappedAttributeRunCallback
+     * @param \Closure(array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,itemParagraph:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool,descriptionColumn?:int,termOpen?:bool}}, string): (bool) $trackWrappedAttributeRunCallback
      * @param (\Closure(array<string>, int): (int))|null $blockQuoteLazyExtentEndCallback
      */
     public function __construct(
@@ -49,14 +47,12 @@ final class BlockQuoteBuilder
         private Closure $getFencedBlockParser,
         private Closure $getListParser,
         private Closure $getTableParser,
-        private ?Closure $advanceTrailingStateCallback,
         private Closure $endContainerAttributeScopeCallback,
         private Closure $endsBlockQuoteCallback,
         private Closure $hasClosingCommentFenceAheadInBlockQuoteCallback,
         private Closure $isAbbreviationDefinitionLineCallback,
         private Closure $isBlockAttributeLineCallback,
         private Closure $isCommentLineOrFenceCallback,
-        private Closure $isContinuationMarkerCallback,
         private Closure $isDefinitionLineForEnclosingItemCallback,
         private Closure $isReferenceDefinitionLineCallback,
         private Closure $listMarkerWidthCallback,
@@ -117,8 +113,17 @@ final class BlockQuoteBuilder
             }
 
             $quoteContent = $this->blockQuoteLineContent($line);
-            if ($quoteContent !== null) {
+            if ($quoteContent === null && in_array('note', $state['hosts']['kinds'] ?? [], true)) {
+                $quoteContent = $this->blockQuoteLineContent(ltrim($line, " \t"));
+            }
+            if (
+                $quoteContent !== null && (preg_match(BlockGrammar::FOOTNOTE_DEFINITION_PATTERN, $this->blockQuoteLineContent($lines[$start]) ?? '') !== 1
+                    || $this->markerSitsAtColumn($j, $this->quoteOpeningColumn($lines[$start], $this->sourceLineFor($start))))
+            ) {
                 $this->trackBlockQuoteLazyState($quoteContent, $state, $lines, $j, $codeCloserMemo);
+                if (in_array('note', $state['hosts']['kinds'] ?? [], true)) {
+                    $state['paragraphOpen'] = false;
+                }
                 $end = $j;
 
                 continue;
@@ -128,6 +133,8 @@ final class BlockQuoteBuilder
                 !$state['paragraphOpen']
                 || (($this->getListParser)()->parseListItemMarker(ltrim($line, " \t")) !== null
                     && $this->lastQuoteLineIsBareTerm([$lines[$end]]))
+                || ($this->lastQuoteLineIsBareTerm([$lines[$end]])
+                    && ($this->getFencedBlockParser)()->parseCodeFenceOpener(ltrim($line, " \t")) !== null)
                 || ($state['colonClaims'][array_key_last($state['colonClaims']) ?? 0]['literal'] ?? false)
                 || $this->endsBlockQuote($line, true, $lines, $j)
             ) {
@@ -210,17 +217,7 @@ final class BlockQuoteBuilder
 
         $blockQuote = new BlockQuote();
         $quoteSourceLine = $this->sourceLineFor($start);
-        $sourceTail = rtrim($this->state->source->sourceLines[$quoteSourceLine] ?? '', " \t");
-        $lineTail = rtrim($line, " \t");
-        $markerTail = ltrim($lineTail, " \t");
-        $quoteOpeningColumn = str_ends_with($sourceTail, $markerTail)
-            ? strlen($sourceTail) - strlen($markerTail)
-            : ($this->state->frame->currentContentColumns[$quoteSourceLine] ?? 0);
-        $quoteOpeningColumn = max(
-            $quoteOpeningColumn,
-            $this->state->frame->currentContentColumns[$quoteSourceLine] ?? 0,
-            strlen($sourceTail) - strlen(ltrim($sourceTail, " \t")),
-        );
+        $quoteOpeningColumn = $this->quoteOpeningColumn($line, $quoteSourceLine);
 
         // Save and clear pending attributes - they apply to the blockquote, not inner content
         $quoteAttributes = $this->state->session->pendingAttributes;
@@ -230,53 +227,179 @@ final class BlockQuoteBuilder
         $this->state->session->pendingAttributeOrder = [];
 
         $parts = [];
-        $innerLines = [];
-        $innerLineMap = [];
-        $lazyState = self::initialBlockQuoteLazyState();
-        $codeCloserMemo = [];
-
-        $i = $start + 1;
+        $this->state->session->nestedQuoteOpenerOffsets = null;
+        [$i, $innerLines, $innerLineMap, $lazyState, $codeCloserMemo] = $this->collectBlockQuoteOpening($lines, $start, $content);
+        $nestedOpenerOffsets = $this->takeNestedOpenerOffsets();
+        $lazyStateActive = $i !== $start + 1
+            || in_array('note', $lazyState['hosts']['kinds'] ?? [], true)
+            || self::mayOpenQuotedHost($content);
+        $startsFootnoteDefinition = preg_match(BlockGrammar::FOOTNOTE_DEFINITION_PATTERN, $content) === 1;
         $count = count($lines);
-        $nestedFirstBlock = preg_match('/^(?:> )+\+[ \t]*$/D', $content) === 1
-            && isset($lines[$i]) && !IndentationHelper::isBlankLine($lines[$i])
-            && IndentationHelper::getLeadingColumns($lines[$i]) === 0
-            && $this->blockQuoteLineContent($lines[$i]) === null;
-        $firstBlock = trim($content, " \t") === '+' && isset($lines[$i])
-            && !IndentationHelper::isBlankLine($lines[$i])
-            && IndentationHelper::getLeadingColumns($lines[$i]) === 0
-            && $this->blockQuoteLineContent($lines[$i]) === null;
-        if ($firstBlock) {
-            [$i, $innerLines, $rawLineMap] = $this->attachedFlushLeftBlock($lines, $i, $count);
-            $innerLineMap = array_map(fn (int $raw): int => $this->sourceLineFor($raw), $rawLineMap);
-            $firstBlock = $innerLines !== [];
-        }
-        if (!$firstBlock) {
-            $innerLines[] = $content;
-            $innerLineMap[] = $this->sourceLineFor($start);
-            $this->trackBlockQuoteLazyState($content, $lazyState, $lines, $start, $codeCloserMemo);
-            if ($nestedFirstBlock) {
-                [$end, $attached, $attachedLineMap] = $this->attachedFlushLeftBlock($lines, $i, $count);
-                foreach ($attached as $index => $attachedLine) {
-                    $innerLines[] = $attachedLine;
-                    $innerLineMap[] = $this->sourceLineFor($attachedLineMap[$index]);
-                }
-                if ($attached !== []) {
-                    $innerLines[] = '';
-                    $innerLineMap[] = -1;
-                    $lazyState['paragraphOpen'] = false;
-                }
-                $i = $end;
-            }
-        } else {
-            $innerLines[] = '';
-            $innerLineMap[] = -1;
-            $lazyState['paragraphOpen'] = false;
-        }
-
+        $nestedLineBlock = ['count' => 0, 'eligible' => null, 'divCount' => 0, 'literalColumn' => null];
+        $openingSource = $this->state->source->sourceLines[$quoteSourceLine] ?? '';
+        $openingDepth = self::quoteDepth($openingSource);
+        $openingOwner = $this->state->session->firstBlockMarkerOwner($this->state->source, ($this->getListParser)(), $quoteSourceLine);
+        $openingListPlus = ($openingOwner['kind'] ?? null) === 'list';
         while ($i < $count) {
             $currentLine = $lines[$i];
             if (IndentationHelper::isBlankLine($currentLine)) {
                 break;
+            }
+
+            $decision = $this->state->session->continuationMarkerDecision($this->state->source, ($this->getListParser)(), $this->sourceLineFor($i));
+            if ($decision['column'] >= 0 && $decision['reason'] === null && $openingDepth > 1) {
+                $nextPhysical = ltrim($this->state->source->sourceLines[$this->sourceLineFor($i + 1)] ?? '', " \t");
+                $nextDepth = 0;
+                while (($rest = ContainerPrefix::quoteContent($nextPhysical)) !== null) {
+                    $nextPhysical = $rest;
+                    $nextDepth++;
+                }
+                if (
+                    $decision['depth'] > 0 && $decision['depth'] < $openingDepth && $nextDepth >= $decision['depth']
+                ) {
+                    if ($nextDepth >= $decision['depth'] && trim($nextPhysical) !== '') {
+                        $innerLines[] = str_repeat('> ', $decision['depth']);
+                        $innerLineMap[] = -1;
+                        $follower = ltrim($this->state->source->sourceLines[$this->sourceLineFor($i + 1)] ?? '', " \t");
+                        for ($level = 0; $level < $decision['depth']; $level++) {
+                            $follower = ContainerPrefix::quoteContent($follower) ?? $follower;
+                        }
+                        $continued = str_repeat('> ', $decision['depth']) . $follower;
+                        $innerLines[] = $continued;
+                        $innerLineMap[] = $this->sourceLineFor($i + 1);
+                        $this->trackBlockQuoteLazyState($continued, $lazyState, $lines, $i + 1, $codeCloserMemo);
+                        $i += 2;
+                        // A block attribute attaches forward, so the block it reaches attaches with it.
+                        while ($this->isBlockAttributeLine(trim($nextPhysical)) && $i < $count) {
+                            $nextPhysical = ltrim($this->state->source->sourceLines[$this->sourceLineFor($i)] ?? '', " \t");
+                            $stages = ContainerPrefix::quoteStages($nextPhysical);
+                            if (count($stages) - 1 < $nextDepth || trim($stages[$nextDepth]) === '') {
+                                break;
+                            }
+                            $nextPhysical = $stages[$nextDepth];
+                            $continued = str_repeat('> ', $decision['depth']) . $stages[$decision['depth']];
+                            $innerLines[] = $continued;
+                            $innerLineMap[] = $this->sourceLineFor($i);
+                            $this->trackBlockQuoteLazyState($continued, $lazyState, $lines, $i, $codeCloserMemo);
+                            $i++;
+                        }
+                        $fence = ($this->getFencedBlockParser)()->parseCodeFenceOpener($nextPhysical)
+                            ?? ($this->getFencedBlockParser)()->parseRawBlockOpener($nextPhysical);
+                        $div = $fence === null ? ($this->getFencedBlockParser)()->parseDivFenceOpener($nextPhysical) : null;
+                        $activeFence = $fence ?? $div;
+                        if ($activeFence !== null) {
+                            $delimiter = $fence === null ? ':' : ((string)$fence['fence'])[0];
+                            $length = (int)$activeFence['length'];
+                            while ($i < $count) {
+                                $physical = ltrim($this->state->source->sourceLines[$this->sourceLineFor($i)] ?? '', " \t");
+                                $body = $physical;
+                                $physicalDepth = 0;
+                                while (($next = ContainerPrefix::quoteContent($body)) !== null) {
+                                    $body = $next;
+                                    $physicalDepth++;
+                                }
+                                $fenceBody = $body;
+                                if ($physicalDepth < $nextDepth) {
+                                    break;
+                                }
+                                $body = $physical;
+                                for ($level = 0; $level < $decision['depth']; $level++) {
+                                    $body = ContainerPrefix::quoteContent($body) ?? $body;
+                                }
+                                $continued = str_repeat('> ', $decision['depth']) . $body;
+                                $innerLines[] = $continued;
+                                $innerLineMap[] = $this->sourceLineFor($i);
+                                $this->trackBlockQuoteLazyState($continued, $lazyState, $lines, $i, $codeCloserMemo);
+                                $i++;
+                                $closer = $div === null
+                                    ? ($this->getFencedBlockParser)()->isCodeFenceCloser($fenceBody, $delimiter, $length)
+                                    : ($this->getFencedBlockParser)()->isDivFenceCloser($fenceBody, $length);
+                                if ($physicalDepth === $nextDepth && $closer) {
+                                    break;
+                                }
+                            }
+                        }
+                        if ($nextDepth > $decision['depth']) {
+                            while ($i < $count) {
+                                $physical = ltrim($this->state->source->sourceLines[$this->sourceLineFor($i)] ?? '', " \t");
+                                $stages = ContainerPrefix::quoteStages($physical);
+                                if (count($stages) - 1 < $nextDepth) {
+                                    break;
+                                }
+                                $continued = str_repeat('> ', $decision['depth']) . $stages[$decision['depth']];
+                                $innerLines[] = $continued;
+                                $innerLineMap[] = $this->sourceLineFor($i);
+                                $this->trackBlockQuoteLazyState($continued, $lazyState, $lines, $i, $codeCloserMemo);
+                                $i++;
+                            }
+                        } else {
+                            $table = ($this->getTableParser)()->isTableRow($nextPhysical);
+                            $list = ($this->getListParser)()->parseListItemMarker($nextPhysical) !== null;
+                            while (($table || $list) && $i < $count) {
+                                $physical = ltrim($this->state->source->sourceLines[$this->sourceLineFor($i)] ?? '', " \t");
+                                $stages = ContainerPrefix::quoteStages($physical);
+                                if (count($stages) - 1 !== $nextDepth) {
+                                    break;
+                                }
+                                $body = $stages[$decision['depth']];
+                                if (
+                                    $table && !($this->getTableParser)()->isTableRow($body)
+                                    || $list && ($this->getListParser)()->parseListItemMarker($body) === null
+                                ) {
+                                    break;
+                                }
+                                $continued = str_repeat('> ', $decision['depth']) . $body;
+                                $innerLines[] = $continued;
+                                $innerLineMap[] = $this->sourceLineFor($i);
+                                $this->trackBlockQuoteLazyState($continued, $lazyState, $lines, $i, $codeCloserMemo);
+                                $i++;
+                            }
+                        }
+                    } else {
+                        $innerLines[] = '';
+                        $innerLineMap[] = -1;
+                        $i++;
+                    }
+
+                    continue;
+                }
+            }
+
+            if ($decision['column'] >= 0) {
+                $nextSource = $this->state->source->sourceLines[$this->sourceLineFor($i + 1)] ?? '';
+                if (
+                    $decision['reason'] === null && ($decision['owner']['kind'] ?? null) === 'list'
+                    && $decision['column'] < $quoteOpeningColumn
+                    && ContainerPrefix::quoteContent(ltrim($nextSource, " \t")) === null
+                ) {
+                    $innerLines[] = '';
+                    $innerLineMap[] = -1;
+                    $i++;
+
+                    continue;
+                }
+            }
+
+            $content = $this->blockQuoteLineContent($currentLine);
+            if ($content === null && $openingListPlus && $openingDepth > 0) {
+                $currentSource = $this->state->source->sourceLines[$this->sourceLineFor($i)] ?? '';
+                if (self::quoteDepth($currentSource) < $openingDepth) {
+                    break;
+                }
+            }
+            if (!$lazyStateActive && ($content === null || self::mayOpenQuotedHost($content))) {
+                // All earlier lines had explicit quote markers. Replay their
+                // state only when a lazy line or attachment needs it.
+                for ($j = $start + 1; $j < $i; $j++) {
+                    $tracked = $this->blockQuoteLineContent($lines[$j]);
+                    if ($tracked !== null) {
+                        $this->trackBlockQuoteLazyState($tracked, $lazyState, $lines, $j, $codeCloserMemo);
+                        if (in_array('note', $lazyState['hosts']['kinds'] ?? [], true)) {
+                            $lazyState['paragraphOpen'] = false;
+                        }
+                    }
+                }
+                $lazyStateActive = true;
             }
 
             // Continuation marker (Carve, PART 9 §17): a lone `+` at column 0
@@ -288,8 +411,8 @@ final class BlockQuoteBuilder
             // behind a blank-line separator, so they parse as their own block
             // instead of folding into the preceding quoted paragraph.
             if (
-                $this->isContinuationMarker($currentLine)
-                && $this->markerSitsAtColumn($i, $quoteOpeningColumn)
+                $decision['column'] >= 0
+                && $this->continuationMarkerSitsAtQuoteColumn($i, $quoteOpeningColumn)
             ) {
                 $i++; // consume the `+` marker
                 [$i, $attached, $attachedRawLineMap] = $this->attachedFlushLeftBlock($lines, $i, $count);
@@ -318,22 +441,61 @@ final class BlockQuoteBuilder
                 continue;
             }
 
+            // A hosted stacked opener's `+` takes any non-list block at document column 0 (carve#3421).
+            if (
+                $content === null && $currentLine !== '' && !in_array($currentLine[0], [' ', "\t", '>'], true)
+                && ($this->state->source->sourceLines[$this->sourceLineFor($i)] ?? '') === $currentLine
+                && trim($currentLine) !== '+'
+                && ($this->getListParser)()->parseListItemMarker($currentLine) === null
+                && self::isStackedFirstBlockQuoteMarker($this->state->source->sourceLines[$this->sourceLineFor($i) - 1] ?? '')
+                && $this->sourceLineFor($i - 1) === $this->sourceLineFor($i) - 1
+                // An opener folded into a paragraph is text, not an item (`> - # a` / `> b` / `> - > +`).
+                && in_array('item', $lazyState['hosts']['kinds'] ?? [], true)
+            ) {
+                $take = $this->firstBlockAttachedExtent($lines, $i, $count);
+                for ($end = $i + $take; $i < $end; $i++) {
+                    $innerLines[] = $lines[$i];
+                    $innerLineMap[] = $this->sourceLineFor($i);
+                }
+                $lazyState['paragraphOpen'] = false;
+
+                continue;
+            }
+
             // Continue with "> " prefix (space required per spec)
-            $content = $this->blockQuoteLineContent($currentLine);
+            if ($content === null && in_array('note', $lazyState['hosts']['kinds'] ?? [], true)) {
+                $content = $this->blockQuoteLineContent(ltrim($currentLine, " \t"));
+            }
+            if (
+                $content !== null && $startsFootnoteDefinition
+                && $this->quoteMarkerColumn($i, $currentLine) !== $quoteOpeningColumn
+            ) {
+                $content = null;
+            }
             if ($content !== null) {
                 $innerLines[] = $content;
                 $innerLineMap[] = $this->sourceLineFor($i);
-                $this->trackBlockQuoteLazyState($content, $lazyState, $lines, $i, $codeCloserMemo);
+                if ($lazyStateActive) {
+                    $this->trackBlockQuoteLazyState($content, $lazyState, $lines, $i, $codeCloserMemo);
+                }
+                if (in_array('note', $lazyState['hosts']['kinds'] ?? [], true)) {
+                    $lazyState['paragraphOpen'] = false;
+                }
                 $i++;
             } elseif (
-                $lazyState['paragraphOpen']
+                ($lazyState['paragraphOpen'] || $this->quotedNestedLineBlockOpen($innerLines, $nestedLineBlock))
                 && !(($this->getListParser)()->parseListItemMarker(ltrim($currentLine, " \t")) !== null
                     && $this->lastQuoteLineIsBareTerm($innerLines))
-                && !(preg_match(BlockGrammar::DEFINITION_BODY_PATTERN, ltrim($currentLine, " \t")) === 1
+                && !(IndentationHelper::getLeadingColumns($currentLine) === 0
+                    && preg_match(BlockGrammar::DEFINITION_BODY_PATTERN, $currentLine) === 1
                     && $this->lastQuoteLineIsATerm($innerLines))
-                && !(($lazyState['colonClaims'][array_key_last($lazyState['colonClaims']) ?? 0]['literal'] ?? false)
-                    && ($lazyState['colonClaims'][array_key_last($lazyState['colonClaims']) ?? 0]['base'] ?? 0) > 0)
-                && !$this->endsBlockQuote($currentLine, $lazyState['paragraphOpen'], $lines, $i)
+                && ((($lazyState['hosts']['inlineFenceJustClosed'] ?? false) && !$this->markerLineDiv($innerLines))
+                    || !(($lazyState['colonClaims'][array_key_last($lazyState['colonClaims']) ?? 0]['literal'] ?? false)
+                        && ($lazyState['colonClaims'][array_key_last($lazyState['colonClaims']) ?? 0]['base'] ?? 0) > 0))
+                && !$this->lastQuotedLineBlockClosed($innerLines)
+                && ((($lazyState['hosts']['inlineFenceJustClosed'] ?? false) && !$this->markerLineDiv($innerLines))
+                    || $this->quotedNestedLineBlockOpen($innerLines, $nestedLineBlock)
+                    || !$this->endsBlockQuote($currentLine, $lazyState['paragraphOpen'], $lines, $i))
             ) {
                 $lazyState['colonClaims'] = array_values(array_filter($lazyState['colonClaims'], static fn (array $claim): bool => $claim['body']));
                 // Lazy continuation only extends an OPEN paragraph (djot rule).
@@ -351,11 +513,15 @@ final class BlockQuoteBuilder
                 // too (`CARVE-P0-009`).
                 $innerLines[] = ($this->getListParser)()->parseListItemMarker(ltrim($currentLine, " \t")) !== null
                     ? BlockGrammar::LAZY_FRAME . ltrim($currentLine, " \t")
-                    : $currentLine;
+                    : (preg_match(BlockGrammar::DEFINITION_BODY_PATTERN, ltrim($currentLine, " \t")) === 1
+                        ? BlockGrammar::LAZY_FRAME . ltrim($currentLine, " \t")
+                        : $currentLine);
                 $lazySourceLine = $this->sourceLineFor($i);
                 $innerLineMap[] = $lazySourceLine;
                 $this->state->session->blockQuoteLazySourceLines[$lazySourceLine] = true;
-                $this->trackBlockQuoteLazyState($currentLine, $lazyState, $lines, $i, $codeCloserMemo);
+                if (!isset($lazyState['hosts']['descriptionColumn'])) {
+                    $this->trackBlockQuoteLazyState($currentLine, $lazyState, $lines, $i, $codeCloserMemo);
+                }
                 $i++;
             } else {
                 break;
@@ -366,6 +532,9 @@ final class BlockQuoteBuilder
         $parts[] = [$innerLines, $innerLineMap];
         foreach ($parts as [$partLines, $partLineMap]) {
             $this->parseBlocks($blockQuote, $partLines, 0, $partLineMap);
+        }
+        if ($nestedOpenerOffsets !== null) {
+            $this->startNestedQuotesAtTheirOpeners($blockQuote, $nestedOpenerOffsets[0], $nestedOpenerOffsets[1]);
         }
         // A DANGLING ATTRIBUTE LINE BELONGS TO THIS CONTAINER AND DIES AT ITS
         // BOUNDARY (§15 A4: a pending run that reaches the end with no block
@@ -385,11 +554,431 @@ final class BlockQuoteBuilder
         return $i - $start;
     }
 
+    private static function mayOpenQuotedHost(string $content): bool
+    {
+        // Indented content can mark source lines while tracking. Keep it and
+        // common structural starts eager, even when every line is marked.
+        return isset($content[0]) && (
+            str_contains(" \t>-*+0123456789", $content[0])
+            || str_starts_with($content, '[^')
+        );
+    }
+
+    private function quoteOpeningColumn(string $line, int $quoteSourceLine): int
+    {
+        $sourceTail = rtrim($this->state->source->sourceLines[$quoteSourceLine] ?? '', " \t");
+        $lineTail = rtrim(explode("\n", $line, 2)[0], " \t");
+        $markerTail = ltrim($lineTail, " \t");
+        $quoteOpeningColumn = str_ends_with($sourceTail, $markerTail)
+            ? strlen($sourceTail) - strlen($markerTail)
+            : ($this->state->frame->currentContentColumns[$quoteSourceLine] ?? 0);
+
+        return max(
+            $quoteOpeningColumn,
+            $this->state->frame->currentContentColumns[$quoteSourceLine] ?? 0,
+            strlen($sourceTail) - strlen(ltrim($sourceTail, " \t")),
+        );
+    }
+
+    /**
+     * Source column of this line's `>`, measured past any enclosing quote markers.
+     */
+    private function quoteMarkerColumn(int $index, string $line): int
+    {
+        $sourceTail = rtrim($this->state->source->sourceLines[$this->sourceLineFor($index)] ?? '', " \t");
+        $markerTail = ltrim(rtrim($line, " \t"), " \t");
+        if ($markerTail === '' || !str_ends_with($sourceTail, $markerTail)) {
+            return IndentationHelper::getLeadingColumns($sourceTail);
+        }
+
+        return strlen($sourceTail) - strlen($markerTail);
+    }
+
+    private function continuationMarkerSitsAtQuoteColumn(int $index, int $column): bool
+    {
+        $sourceLine = $this->sourceLineFor($index);
+        $decision = $this->state->session->continuationMarkerDecision($this->state->source, ($this->getListParser)(), $sourceLine);
+
+        return $decision['reason'] === null && $decision['owner'] !== null
+            && $decision['owner']['kind'] === 'quote' && $decision['owner']['column'] === $column;
+    }
+
+    /**
+     * Restart the spans of the quotes a stacked opener nests at their `>` markers on the opener line.
+     *
+     * @param \MarkupCarve\Carve\Node\Node $quote
+     * @param int $line
+     * @param array<int> $offsets
+     */
+    private function startNestedQuotesAtTheirOpeners(Node $quote, int $line, array $offsets): void
+    {
+        $index = $this->state->source->positionIndex;
+        $lineStart = $this->state->source->lineStartOffsets[$line] ?? null;
+        if ($index === null || $lineStart === null) {
+            return;
+        }
+        $node = $quote;
+        foreach ($offsets as $offset) {
+            $node = $node->getChildren()[0] ?? null;
+            $pos = $node?->getPos();
+            if (!$node instanceof BlockQuote || $pos === null) {
+                return;
+            }
+            $node->setPos($index->span(
+                $lineStart + $offset,
+                $pos->endOffset,
+                $line + 1,
+                $pos->endLine,
+                $lineStart,
+                $this->state->source->lineStartOffsets[$pos->endLine - 1] ?? $lineStart,
+            ));
+        }
+    }
+
+    /**
+     * @return array{0: int, 1: array<int>}|null
+     */
+    private function takeNestedOpenerOffsets(): ?array
+    {
+        $offsets = $this->state->session->nestedQuoteOpenerOffsets;
+        $this->state->session->nestedQuoteOpenerOffsets = null;
+
+        return $offsets;
+    }
+
+    /**
+     * A stacked opener's `+` takes a follower at document column 0, its line's own column, or the column of the
+     * innermost quote, which owns the `+`; an intervening opener's column is refused (carve#3421).
+     */
+    public static function stackedFollowerEligible(string $opening, string $next): bool
+    {
+        $hostPrefix = preg_match('/^(?:> )*/', $opening, $host) === 1 ? $host[0] : '';
+        $hostDepth = substr_count($hostPrefix, '>');
+        $offset = strlen($hostPrefix);
+        $lineColumn = ContinuationMarkerClassifier::columnAt($opening, $offset + strspn($opening, " \t", $offset));
+        $quoteColumn = ContinuationMarkerClassifier::columnAt($opening, (int)strrpos(rtrim($opening), '>'));
+        $at = 0;
+        for ($level = 0; $level < $hostDepth; $level++) {
+            if (substr($next, $at, 1) !== '>' || !in_array(substr($next, $at + 1, 1), [' ', ''], true)) {
+                // A follower outside the host quotes reaches the innermost quote from document column 0.
+                return $next !== '' && !in_array($next[0], [' ', "\t"], true);
+            }
+            $at += substr($next, $at + 1, 1) === ' ' ? 2 : 1;
+        }
+        $column = ContinuationMarkerClassifier::columnAt($next, $at + strspn($next, " \t", $at));
+
+        return ($hostDepth === 0 && $column === 0) || $column === $lineColumn || $column === $quoteColumn;
+    }
+
+    public static function isStackedFirstBlockQuoteMarker(string $line): bool
+    {
+        return preg_match(
+            '/^[ \t]*(?:(?:[-*] (?:\[[ xX]\] )?|(?:[0-9]+|[ivxlcdm]+|[IVXLCDM]+|[a-z]|[A-Z])[.)] )+|: +|\[\^[^\]]+\]: +)(?:> )+\+[ \t]*$/',
+            (string)preg_replace('/^(?:> )+/', '', $line),
+        ) === 1;
+    }
+
+    private static function quoteDepth(string $line): int
+    {
+        $line = ltrim($line, " \t");
+        $end = strlen($line);
+        $at = 0;
+        $depth = 0;
+        while (($width = ContainerPrefix::quoteMarkerWidth($line, $at, $end)) !== null) {
+            $at += $width;
+            $depth++;
+        }
+
+        return $depth;
+    }
+
+    private function firstBlockQuoteFollowerAtOrigin(int $start, int $follower, string $openingLine): bool
+    {
+        $opening = $this->state->source->sourceLines[$this->sourceLineFor($start)] ?? '';
+        $next = $this->state->source->sourceLines[$this->sourceLineFor($follower)] ?? '';
+        $previous = $this->state->source->sourceLines[$this->sourceLineFor($start) - 1] ?? '';
+        if ($previous !== ltrim($previous, " \t") && ContainerPrefix::quoteContent(ltrim($previous, " \t")) !== null) {
+            return false;
+        }
+        $openingDepth = 0;
+        $openingBody = ltrim($opening, " \t");
+        while (($rest = ContainerPrefix::quoteContent($openingBody)) !== null) {
+            $openingBody = $rest;
+            $openingDepth++;
+        }
+        $nextDepth = 0;
+        $nextBody = ltrim($next, " \t");
+        while (($rest = ContainerPrefix::quoteContent($nextBody)) !== null) {
+            $nextBody = $rest;
+            $nextDepth++;
+        }
+        $owner = $this->state->session->firstBlockMarkerOwner($this->state->source, ($this->getListParser)(), $this->sourceLineFor($start));
+        if (
+            $openingDepth > 0 && ($nextDepth > ($owner['depth'] ?? $openingDepth)
+            || ($owner['depth'] ?? $openingDepth) === $openingDepth && $nextDepth >= $openingDepth)
+        ) {
+            return false;
+        }
+        $column = IndentationHelper::getLeadingColumns($next);
+        // The first-block form pulls only non-list blocks, at any eligible column (CARVE-P9-067).
+        if (($this->getListParser)()->parseListItemMarker(ltrim($next, " \t")) !== null) {
+            return false;
+        }
+        if (self::isStackedFirstBlockQuoteMarker($opening)) {
+            return self::stackedFollowerEligible($opening, $next);
+        }
+
+        if ($column === 0 || $column === IndentationHelper::getLeadingColumns($opening)) {
+            return true;
+        }
+
+        // A `- > +` quote sits past its list marker, so a follower at its `>` column attaches too.
+        return ($this->getListParser)()->parseListItemMarker(ltrim($opening, " \t")) !== null
+            && $column === ContinuationMarkerClassifier::columnAt($opening, $this->quoteMarkerColumn($start, $openingLine));
+    }
+
+    /**
+     * An attached run that ends on a block attribute line takes the block the attribute reaches.
+     *
+     * @param array<string> $lines
+     * @param int $end
+     * @param int $count
+     * @param array<string> $attached
+     * @param array<int> $map
+     *
+     * @return array{0: int, 1: array<string>, 2: array<int>}
+     */
+    private function pastTrailingAttribute(array $lines, int $end, int $count, array $attached, array $map): array
+    {
+        $last = $attached === [] ? null : $attached[array_key_last($attached)];
+        if (
+            $last === null || !isset($lines[$end]) || IndentationHelper::isBlankLine($lines[$end])
+            || !$this->isBlockAttributeLine(ltrim(ContainerPrefix::quoteContent(ltrim($last, " \t")) ?? $last, " \t"))
+        ) {
+            return [$end, $attached, $map];
+        }
+        $take = $this->firstBlockAttachedExtent($lines, $end, $count);
+        for ($at = $end; $at < $end + $take; $at++) {
+            $attached[] = $lines[$at];
+            $map[] = $at;
+        }
+
+        return [$end + $take, $attached, $map];
+    }
+
+    /**
+     * An attached run that is one unclosed fence opener takes every line up to a blank as payload.
+     *
+     * @param array<string> $lines
+     * @param int $end
+     * @param int $count
+     * @param array<string> $attached
+     * @param array<int> $map
+     *
+     * @return array{0: int, 1: array<string>, 2: array<int>}
+     */
+    private function pastUnclosedFence(array $lines, int $end, int $count, array $attached, array $map): array
+    {
+        if (count($attached) !== 1 || $map === []) {
+            return [$end, $attached, $map];
+        }
+        $start = $map[0];
+        $take = $this->firstBlockAttachedExtent($lines, $start, $count);
+        if ($take <= 1 || $this->continuations->attachedFencedBlockEnd($lines, $start, $count, null) >= $start) {
+            return [$end, $attached, $map];
+        }
+        $opener = ltrim($lines[$start], " \t");
+        if (
+            ($this->getFencedBlockParser)()->parseCodeFenceOpener($opener) === null
+            && ($this->getFencedBlockParser)()->parseRawBlockOpener($opener) === null
+        ) {
+            return [$end, $attached, $map];
+        }
+
+        return [$start + $take, array_slice($lines, $start, $take), range($start, $start + $take - 1)];
+    }
+
+    /**
+     * @param array<string> $lines
+     * @param int $count
+     * @param int $start
+     */
+    private function firstBlockAttachedExtent(array $lines, int $start, int $count): int
+    {
+        // A block attribute attaches forward, so the attached block is the one it reaches.
+        $subject = ltrim($lines[$start], " \t");
+        if ($this->isBlockAttributeLine(ltrim(ContainerPrefix::quoteContent($subject) ?? $subject, " \t"))) {
+            return isset($lines[$start + 1]) && !IndentationHelper::isBlankLine($lines[$start + 1])
+                ? 1 + $this->firstBlockAttachedExtent($lines, $start + 1, $count)
+                : 1;
+        }
+        $fenceEnd = $this->continuations->attachedFencedBlockEnd($lines, $start, $count, null);
+        if ($fenceEnd >= $start) {
+            return $fenceEnd - $start + 1;
+        }
+        // An unclosed fence takes every line up to a blank one as payload.
+        $opener = ltrim($lines[$start], " \t");
+        if (
+            ($this->getFencedBlockParser)()->parseCodeFenceOpener($opener) !== null
+            || ($this->getFencedBlockParser)()->parseRawBlockOpener($opener) !== null
+        ) {
+            $end = $start + 1;
+            while ($end < $count && !IndentationHelper::isBlankLine($lines[$end])) {
+                $end++;
+            }
+
+            return $end - $start;
+        }
+        if (!($this->getTableParser)()->isTableRow($lines[$start])) {
+            return 1;
+        }
+        $end = $start + 1;
+        while ($end < $count && ($this->getTableParser)()->isTableRow($lines[$end])) {
+            $end++;
+        }
+
+        return $end - $start;
+    }
+
+    /**
+     * @param array<string> $lines
+     * @param int $start
+     * @param string $content
+     *
+     * @return array{int, array<string>, array<int, int>, array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,itemParagraph:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool,descriptionColumn?:int,termOpen?:bool}}, array<string, array{from:int, end:int, maxRun:int, inlineBoundary:bool, inlineChecked:bool}>}
+     */
+    private function collectBlockQuoteOpening(array $lines, int $start, string $content): array
+    {
+        $innerLines = [];
+        $innerLineMap = [];
+        $lazyState = self::initialBlockQuoteLazyState();
+        $codeCloserMemo = [];
+
+        $i = $start + 1;
+        $count = count($lines);
+        $openingSource = $this->state->source->sourceLines[$this->sourceLineFor($start)] ?? '';
+        $openingOwner = $this->state->session->firstBlockMarkerOwner($this->state->source, ($this->getListParser)(), $this->sourceLineFor($start));
+        $contentColumn = ContinuationMarkerClassifier::columnAt(
+            $openingSource,
+            strlen($openingSource) - strlen($content) + strspn($content, " \t"),
+        );
+        $contentRest = $content;
+        $contentQuoteDepth = 0;
+        while (($next = ContainerPrefix::quoteContent($contentRest)) !== null) {
+            $contentRest = $next;
+            $contentQuoteDepth++;
+        }
+        $nestedFirstBlock = ($openingOwner['kind'] ?? null) === 'quote' && $contentQuoteDepth > 0
+            && isset($lines[$i]) && !IndentationHelper::isBlankLine($lines[$i])
+            && $this->firstBlockQuoteFollowerAtOrigin($start, $i, $lines[$start]);
+        $firstBlock = ($openingOwner['kind'] ?? null) === 'quote' && $openingOwner['column'] === $contentColumn
+            && $contentQuoteDepth === 0 && isset($lines[$i])
+            && !IndentationHelper::isBlankLine($lines[$i])
+            && $this->firstBlockQuoteFollowerAtOrigin($start, $i, $lines[$start]);
+        if ($firstBlock) {
+            $opening = $this->state->source->sourceLines[$this->sourceLineFor($start)] ?? '';
+            $origin = IndentationHelper::getLeadingColumns($opening);
+            $attachmentLines = $lines;
+            if ($origin > 0) {
+                for ($at = $i; $at < $count; $at++) {
+                    if (!IndentationHelper::isBlankLine($attachmentLines[$at]) && IndentationHelper::getLeadingColumns($attachmentLines[$at]) >= $origin) {
+                        $attachmentLines[$at] = IndentationHelper::stripLeadingColumns($attachmentLines[$at], $origin);
+                    }
+                }
+            }
+            [$i, $innerLines, $rawLineMap] = $this->attachedFlushLeftBlock($attachmentLines, $i, $count);
+            [$i, $innerLines, $rawLineMap] = $this->pastTrailingAttribute($attachmentLines, $i, $count, $innerLines, $rawLineMap);
+            [$i, $innerLines, $rawLineMap] = $this->pastUnclosedFence($attachmentLines, $i, $count, $innerLines, $rawLineMap);
+            if ($innerLines === [] && isset($attachmentLines[$i]) && !IndentationHelper::isBlankLine($attachmentLines[$i])) {
+                $take = $this->firstBlockAttachedExtent($attachmentLines, $i, $count);
+                $innerLines = array_slice($attachmentLines, $i, $take);
+                $rawLineMap = range($i, $i + $take - 1);
+                $i += $take;
+            }
+            $innerLineMap = array_map(fn (int $raw): int => $this->sourceLineFor($raw), $rawLineMap);
+            $firstBlock = $innerLines !== [];
+        }
+        if (!$firstBlock) {
+            $innerLines[] = $content;
+            $innerLineMap[] = $this->sourceLineFor($start);
+            $this->trackBlockQuoteLazyState($content, $lazyState, $lines, $start, $codeCloserMemo);
+            if (in_array('note', $lazyState['hosts']['kinds'] ?? [], true)) {
+                $lazyState['paragraphOpen'] = false;
+            }
+            if ($nestedFirstBlock) {
+                $origin = 0;
+                [$end, $attached, $attachedLineMap] = $this->attachedFlushLeftBlock($lines, $i, $count);
+                [$end, $attached, $attachedLineMap] = $this->pastTrailingAttribute($lines, $end, $count, $attached, $attachedLineMap);
+                [$end, $attached, $attachedLineMap] = $this->pastUnclosedFence($lines, $end, $count, $attached, $attachedLineMap);
+                if ($attached === [] && isset($lines[$i]) && !IndentationHelper::isBlankLine($lines[$i])) {
+                    // A follower at an opener column carries that column on every line of its block.
+                    $origin = str_starts_with(ltrim($this->state->source->sourceLines[$this->sourceLineFor($start)] ?? '', " \t"), '>')
+                        ? 0
+                        : IndentationHelper::getLeadingColumns($lines[$i]);
+                    $attachmentLines = $lines;
+                    for ($at = $i; $origin > 0 && $at < $count; $at++) {
+                        if (!IndentationHelper::isBlankLine($attachmentLines[$at]) && IndentationHelper::getLeadingColumns($attachmentLines[$at]) >= $origin) {
+                            $attachmentLines[$at] = IndentationHelper::stripLeadingColumns($attachmentLines[$at], $origin);
+                        }
+                    }
+                    $take = $this->firstBlockAttachedExtent($attachmentLines, $i, $count);
+                    $attached = array_slice($attachmentLines, $i, $take);
+                    $attachedLineMap = range($i, $i + $take - 1);
+                    $end = $i + $take;
+                }
+                // A quote follower nests inside the innermost quote, which owns the `+` (carve#3421).
+                // Host quote prefixes count as the document's edge (`> - > > +` / `> > q`).
+                $openerSourceLine = $this->state->source->sourceLines[$this->sourceLineFor($start)] ?? '';
+                $hostPrefix = preg_match('/^(?:> )*/', $openerSourceLine, $hostMatch) === 1 ? $hostMatch[0] : '';
+                $followerSource = $attached === [] ? '' : $this->state->source->sourceLines[$this->sourceLineFor($attachedLineMap[0])] ?? '';
+                $quoteFollower = $attached !== []
+                    && str_starts_with($followerSource, $hostPrefix)
+                    && ($origin > 0 || IndentationHelper::getLeadingColumns(substr($followerSource, strlen($hostPrefix))) === 0)
+                    && ContainerPrefix::quoteContent($attached[0]) !== null
+                    && !str_starts_with(ltrim(substr($openerSourceLine, strlen($hostPrefix)), " \t"), '>')
+                    // This quote opens past the host prefixes, not as one of them.
+                    && strlen(rtrim($openerSourceLine, " \t")) - strlen(rtrim($content, " \t")) > strlen($hostPrefix);
+                if ($quoteFollower) {
+                    array_pop($innerLines);
+                    array_pop($innerLineMap);
+                    // The nested quotes still open at their `>` on the opener line (PART 12 §4).
+                    $openerLine = $this->sourceLineFor($start);
+                    $openerSource = rtrim($this->state->source->sourceLines[$openerLine] ?? '', " \t");
+                    $markerAt = strlen($openerSource) - strlen(rtrim($content, " \t"));
+                    $openerOffsets = [];
+                    for ($level = 0; $level < $contentQuoteDepth && ($markerWidth = ContainerPrefix::quoteMarkerWidth($openerSource, $markerAt)) !== null; $level++) {
+                        $openerOffsets[] = $markerAt;
+                        $markerAt += $markerWidth + strspn($openerSource, " \t", $markerAt + $markerWidth);
+                    }
+                    $this->state->session->nestedQuoteOpenerOffsets = [$openerLine, $openerOffsets];
+                }
+                foreach ($attached as $index => $attachedLine) {
+                    $innerLines[] = $quoteFollower
+                        ? str_repeat('> ', $contentQuoteDepth) . $attachedLine
+                        : ContainerPrefix::quoteContent($attachedLine) ?? $attachedLine;
+                    $innerLineMap[] = $this->sourceLineFor($attachedLineMap[$index]);
+                }
+                if ($attached !== []) {
+                    $innerLines[] = '';
+                    $innerLineMap[] = -1;
+                    $lazyState['paragraphOpen'] = false;
+                }
+                $i = $end;
+            }
+        } else {
+            $innerLines[] = '';
+            $innerLineMap[] = -1;
+            $lazyState['paragraphOpen'] = false;
+        }
+
+        return [$i, $innerLines, $innerLineMap, $lazyState, $codeCloserMemo];
+    }
+
     /**
      * Track a fence at or beyond a quoted host's content column.
      *
      * @param string $content
-     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}} $state
+     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,itemParagraph:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool,descriptionColumn?:int,termOpen?:bool}} $state
      * @param array<string> $lines
      * @param int $index
      * @param array<string, array{from:int, end:int, maxRun:int, inlineBoundary:bool, inlineChecked:bool}> $memo
@@ -398,6 +987,7 @@ final class BlockQuoteBuilder
     {
         $state['hosts'] ??= ['columns' => [0], 'markers' => [], 'kinds' => [], 'fence' => null, 'pending' => null];
         $host = &$state['hosts'];
+        unset($host['inlineFenceJustClosed']);
         $afterComment = $host['commentBoundary'] ?? false;
         unset($host['commentBoundary']);
         $afterLiteral = isset($host['inlineFenceLines']);
@@ -438,6 +1028,10 @@ final class BlockQuoteBuilder
                     if ($fence['char'] === '%') {
                         $host['commentBoundary'] = $column < $host['columns'][array_key_last($host['columns'])];
                     }
+                    $state['paragraphOpen'] = $fence['column'] < 0;
+                    $host['inlineFenceJustClosed'] = $fence['column'] < 0;
+
+                    return true;
                 }
                 $state['paragraphOpen'] = false;
 
@@ -506,6 +1100,23 @@ final class BlockQuoteBuilder
         $foldedText = $paragraph
             && (($this->getListParser)()->parseListItemMarker($text) === null || $lazyMarker)
             && !$this->endsBlockQuote($content, true, $lines, $index);
+        // A note body can indent the next quote marker beyond the quote prefix.
+        $nextQuoted = isset($lines[$index + 1]) ? $this->blockQuoteLineContent(ltrim($lines[$index + 1], " \t")) : null;
+        if (
+            $host['markers'] !== []
+            && ($column === $host['columns'][array_key_last($host['columns'])]
+                || $column === ($host['descriptionColumn'] ?? PHP_INT_MAX))
+            && ($this->isReferenceDefinitionLine($text) || $this->isBlockAttributeLine($text))
+            && !(
+                preg_match(BlockGrammar::FOOTNOTE_DEFINITION_PATTERN, $text) === 1
+                && $nextQuoted !== null
+                && IndentationHelper::getLeadingColumns($nextQuoted) >= $column + BlockGrammar::FOOTNOTE_BODY_COLUMN
+            )
+        ) {
+            $state['paragraphOpen'] = false;
+
+            return true;
+        }
         foreach ($host['kinds'] as $hostIndex => $kind) {
             if (
                 $kind === 'note' && !($host['noteBodyBroken'][$hostIndex] ?? false)
@@ -670,7 +1281,10 @@ final class BlockQuoteBuilder
 
                 continue;
             }
-            if (preg_match(BlockGrammar::FOOTNOTE_DEFINITION_PATTERN, $inner) === 1) {
+            if (
+                ($at === 0 || $at === $host['columns'][count($host['columns']) - 1])
+                && preg_match(BlockGrammar::FOOTNOTE_DEFINITION_PATTERN, $inner) === 1
+            ) {
                 $host['markers'][] = $at;
                 $host['columns'][] = $at + BlockGrammar::FOOTNOTE_BODY_COLUMN;
                 $host['kinds'][] = 'note';
@@ -795,7 +1409,7 @@ final class BlockQuoteBuilder
     /**
      * A quote's lazy tracker before it has read a line.
      *
-     * @return array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}}
+     * @return array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,itemParagraph:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool,descriptionColumn?:int,termOpen?:bool}}
      */
     public static function initialBlockQuoteLazyState(): array
     {
@@ -805,6 +1419,7 @@ final class BlockQuoteBuilder
             'fenceLength' => 0,
             'commentLength' => 0,
             'paragraphOpen' => false,
+            'itemParagraph' => false,
             'divFenceLength' => 0,
             'colonClaims' => [],
             'divDepth' => 0,
@@ -817,7 +1432,7 @@ final class BlockQuoteBuilder
 
     /**
      * @param string $content Inner content line (after the "> " marker is stripped).
-     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}} $state
+     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,itemParagraph:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool,descriptionColumn?:int,termOpen?:bool}} $state
      *     Running state, mutated in place.
      * @param array<string> $sourceLines
      * @param int $sourceIndex
@@ -888,16 +1503,10 @@ final class BlockQuoteBuilder
                 }
             }
 
-            // Definitions and fence-shaped lazy lines remain paragraph text
-            // when a nested quote replays them.
+            // An unmarked lazy line cannot open a block inside the quote.
             if (
                 $state['paragraphOpen']
                 && isset($this->state->session->blockQuoteLazySourceLines[$this->sourceLineFor($sourceIndex)])
-                && (
-                    $this->isReferenceDefinitionLine(ltrim($content, " \t"))
-                    || ($this->getFencedBlockParser)()->parseCodeFenceOpener($content) !== null
-                    || ($this->getFencedBlockParser)()->parseRawBlockOpener($content) !== null
-                )
             ) {
                 return;
             }
@@ -1040,9 +1649,18 @@ final class BlockQuoteBuilder
                 // are reproduced as measured rather than made consistent.
                 $trimmedInDiv = ltrim($content, " \t");
                 if (
-                    preg_match('/^#{1,6} .*' . StringUtil::NON_WHITESPACE_CLASS . '/', $trimmedInDiv) === 1
-                    || preg_match('/^([-*_])\1{2,}[ \t]*$/', $trimmedInDiv) === 1
-                    || ($this->getTableParser)()->isTableRow($trimmedInDiv)
+                    (IndentationHelper::getLeadingColumns($content) === ($state['colonClaims'][array_key_last($state['colonClaims']) ?? 0]['column'] ?? 0)
+                        && ($this->isReferenceDefinitionLine($trimmedInDiv)
+                            || $this->isBlockAttributeLine($trimmedInDiv)))
+                    || ($state['colonClaims'] === [] && $this->isCommentLineOrFence($trimmedInDiv))
+                    || (
+                        IndentationHelper::getLeadingColumns($content) === ($state['colonClaims'][array_key_last($state['colonClaims']) ?? 0]['column'] ?? 0)
+                        && (
+                            preg_match('/^#{1,6} .*' . StringUtil::NON_WHITESPACE_CLASS . '/', $trimmedInDiv) === 1
+                            || preg_match('/^([-*_])\1{2,}[ \t]*$/', $trimmedInDiv) === 1
+                            || ($this->getTableParser)()->isTableRow($trimmedInDiv)
+                        )
+                    )
                 ) {
                     $state['paragraphOpen'] = false;
 
@@ -1150,6 +1768,24 @@ final class BlockQuoteBuilder
             $hostColumns = $state['hosts']['columns'] ?? [0];
             $atContentColumn = $trimmed === $content
                 || IndentationHelper::getLeadingColumns($content) === $hostColumns[array_key_last($hostColumns)];
+            // A QUOTED DESCRIPTION BODY IS AN INDENTATION HOST TOO: a block at
+            // or past its content column ends its paragraph (CARVE-P0-011).
+            if (isset($state['hosts'])) {
+                if ($trimmed === $content) {
+                    unset($state['hosts']['descriptionColumn']);
+                    if (
+                        ($state['hosts']['termOpen'] ?? false)
+                        && preg_match(BlockGrammar::DEFINITION_BODY_PATTERN, $content, $body) === 1
+                    ) {
+                        $state['hosts']['descriptionColumn'] = BlockGrammar::DEFINITION_MARKER_WIDTH + strlen($body[1]);
+                    }
+                } elseif (
+                    $hostColumns === [0]
+                    && IndentationHelper::getLeadingColumns($content) >= ($state['hosts']['descriptionColumn'] ?? PHP_INT_MAX)
+                ) {
+                    $atContentColumn = true;
+                }
+            }
             $isHeading = $atContentColumn && preg_match('/^#{1,6} .*' . StringUtil::NON_WHITESPACE_CLASS . '/', $trimmed) === 1;
             $isThematicBreak = $atContentColumn && preg_match('/^([-*_])\1{2,}[ \t]*$/', $trimmed) === 1;
             $isTableRow = $atContentColumn && ($this->getTableParser)()->isTableRow($trimmed);
@@ -1164,6 +1800,9 @@ final class BlockQuoteBuilder
         // A definition TERM is bounded like a heading: it holds inline content,
         // not a paragraph. `:::` is a div fence and is handled above.
             $isDefinitionTerm = preg_match(BlockGrammar::DEFINITION_TERM_LINE_PATTERN, $trimmed) === 1;
+            if (isset($state['hosts'])) {
+                $state['hosts']['termOpen'] = $atContentColumn && $isDefinitionTerm;
+            }
         // An invisible definition leaves no paragraph at all - there is nothing
         // on the page for a lazy line to continue.
         // PART 12 §7 recognizes an abbreviation definition only at document
@@ -1181,8 +1820,23 @@ final class BlockQuoteBuilder
         // line out of the quote (markup-carve/carve-php#2632). A definition
         // written FLUSH LEFT after the quote reaches this tracker at column 0,
         // so it stays a definition and still ends the quote.
-            $isDefinitionLine = ($atContentColumn && $this->isReferenceDefinitionLine($trimmed))
+            $definitionColumn = IndentationHelper::getLeadingColumns($content);
+            $isDefinitionLine = (($definitionColumn === 0
+                || $definitionColumn === $hostColumns[array_key_last($hostColumns)]
+                || $definitionColumn >= ($state['hosts']['descriptionColumn'] ?? PHP_INT_MAX))
+                && $this->isReferenceDefinitionLine($trimmed))
             || ($isFlushLeftCandidate && $this->isAbbreviationDefinitionLine($trimmed));
+        // A FOOTNOTE DEFINITION PUSHES ITS BODY COLUMN before this reads the
+        // line, so the column it was written at is one host down. Its extent
+        // takes no lazy line, body lines included (CARVE-P0-012).
+            $hostKinds = $state['hosts']['kinds'] ?? [];
+            $inNote = $hostKinds !== [] && $hostKinds[array_key_last($hostKinds)] === 'note';
+            if ($inNote && !$isDefinitionLine) {
+                $column = IndentationHelper::getLeadingColumns($content);
+                $isDefinitionLine = ($column === $hostColumns[array_key_last($hostColumns)]
+                    || in_array($column, $hostColumns, true))
+                    && $this->isReferenceDefinitionLine($trimmed);
+            }
 
         // A FLOATING ATTRIBUTE ATTACHES FORWARD, so it is not a paragraph the
         // line behind it could join, and it is the one invisible line this list
@@ -1202,9 +1856,22 @@ final class BlockQuoteBuilder
         // unquoted line below into the quote (markup-carve/carve-php#2651).
             $isCommentLine = $this->isCommentLineOrFence($trimmed);
 
+            $itemMarker = ($this->getListParser)()->parseListItemMarker(ltrim($content, " \t")) !== null;
+            $wasParagraph = $state['paragraphOpen'];
+            $wasItemParagraph = $state['paragraphOpen'] && $state['itemParagraph'];
+            if ($itemMarker && $wasItemParagraph) {
+                $itemState = $this->advanceTrailingState(new TrailingBlockState(), ltrim($content, " \t"), true);
+                if (!$itemState->openParagraph) {
+                    $state['paragraphOpen'] = false;
+                    $state['itemParagraph'] = false;
+
+                    return;
+                }
+            }
+
             // A list's first block supplies the claim at the start of a quote.
             // A list marker in an open paragraph still folds as text.
-            if (!$state['paragraphOpen'] && ($this->getListParser)()->parseListItemMarker($content) !== null) {
+            if (!$state['paragraphOpen'] && $itemMarker) {
                 $itemState = $this->advanceTrailingState(new TrailingBlockState(), $content, true);
                 if (!$itemState->openParagraph) {
                     $state['paragraphOpen'] = false;
@@ -1226,6 +1893,7 @@ final class BlockQuoteBuilder
             $state['absorbingFence'] = $wasAbsorbing && !$leavesNoParagraph;
             $state['inTable'] = $isTableRow || $isContinuationRow;
             $state['paragraphOpen'] = !$leavesNoParagraph;
+            $state['itemParagraph'] = !$leavesNoParagraph && ($wasItemParagraph || ($itemMarker && !$wasParagraph));
 
             return;
         }
@@ -1233,10 +1901,6 @@ final class BlockQuoteBuilder
 
     private function advanceTrailingState(TrailingBlockState $state, string $line, bool $atContentColumn = false): TrailingBlockState
     {
-        if ($this->advanceTrailingStateCallback !== null) {
-            return ($this->advanceTrailingStateCallback)($state, $line, $atContentColumn);
-        }
-
         return $this->continuations->advanceTrailingStateCore($state, $line, $atContentColumn);
     }
 
@@ -1256,6 +1920,83 @@ final class BlockQuoteBuilder
     private function endContainerAttributeScope(): void
     {
         ($this->endContainerAttributeScopeCallback)();
+    }
+
+    /**
+     * @param array<string> $lines
+     * @param array{count: int, eligible: bool|null, divCount: int, literalColumn: int|null} $state
+     */
+    private function quotedNestedLineBlockOpen(array $lines, array &$state): bool
+    {
+        $count = count($lines);
+        if ($state['count'] > $count) {
+            $state = ['count' => 0, 'eligible' => null, 'divCount' => 0, 'literalColumn' => null];
+        }
+        if ($state['eligible'] === null) {
+            $first = $lines[0] ?? '';
+            $state = [
+                'count' => 0,
+                'eligible' => ($this->getListParser)()->parseListItemMarker(ltrim($first, " \t")) !== null
+                    && !$this->markerLineDiv($lines),
+                'divCount' => 0,
+                'literalColumn' => null,
+            ];
+        }
+        if (!$state['eligible']) {
+            return false;
+        }
+        for ($index = $state['count']; $index < $count; $index++) {
+            $line = $lines[$index];
+            $candidate = ltrim($line, " \t");
+            $column = IndentationHelper::getLeadingColumns($line);
+            $opener = ($this->getFencedBlockParser)()->parseDivFenceOpener($candidate);
+            if ($opener !== null && $opener['className'] !== '|') {
+                $state['divCount']++;
+            }
+            if ($state['divCount'] >= 2 && $opener !== null && $opener['className'] === '|') {
+                $state['literalColumn'] = $column;
+            } elseif (
+                $state['literalColumn'] !== null && $column === $state['literalColumn']
+                && preg_match('/^:{3,}[ \t]*$/', $candidate) === 1
+            ) {
+                $state['literalColumn'] = null;
+            }
+        }
+        $state['count'] = $count;
+
+        return $state['literalColumn'] !== null;
+    }
+
+    /**
+     * @param array<string> $lines
+     */
+    private function markerLineDiv(array $lines): bool
+    {
+        return preg_match('/^(?:[-+*]|\d+[.)])[ \t]+:{3,}[ \t]+(?![ \t]*\|)/', ltrim($lines[0] ?? '', " \t")) === 1;
+    }
+
+    /**
+     * @param array<string> $lines
+     */
+    private function lastQuotedLineBlockClosed(array $lines): bool
+    {
+        if ($lines === []) {
+            return false;
+        }
+        $last = $lines[array_key_last($lines)];
+        if (preg_match('/^:{3,}[ \t]*$/', ltrim($last, " \t")) !== 1) {
+            return false;
+        }
+        $column = IndentationHelper::getLeadingColumns($last);
+        for ($back = count($lines) - 2; $back >= 0; $back--) {
+            if (IndentationHelper::getLeadingColumns($lines[$back]) !== $column) {
+                continue;
+            }
+
+            return (($this->getFencedBlockParser)()->parseDivFenceOpener(ltrim($lines[$back], " \t"))['className'] ?? null) === '|';
+        }
+
+        return false;
     }
 
     /**
@@ -1326,11 +2067,6 @@ final class BlockQuoteBuilder
     private function isCommentLineOrFence(string $line, int $at = 0): bool
     {
         return ($this->isCommentLineOrFenceCallback)($line, $at);
-    }
-
-    private function isContinuationMarker(string $line): bool
-    {
-        return ($this->isContinuationMarkerCallback)($line);
     }
 
     /**
@@ -1408,7 +2144,7 @@ final class BlockQuoteBuilder
     }
 
     /**
-     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}} $state Mutated in place.
+     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,itemParagraph:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool,base?:int,inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, initialMarkerColumn?:int, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool,plainBeforeFence?:bool,sawFence?:bool,descriptionColumn?:int,termOpen?:bool}} $state Mutated in place.
      * @param string $content
      */
     private function trackWrappedAttributeRun(array &$state, string $content): bool

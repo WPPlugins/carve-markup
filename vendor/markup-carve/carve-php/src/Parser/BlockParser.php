@@ -21,15 +21,15 @@ use MarkupCarve\Carve\Node\Block\FigureGroup;
 use MarkupCarve\Carve\Node\Block\Footnote;
 use MarkupCarve\Carve\Node\Block\Heading;
 use MarkupCarve\Carve\Node\Block\LineBlock;
-use MarkupCarve\Carve\Node\Block\LinkReferenceDefinition;
 use MarkupCarve\Carve\Node\Block\ListBlock;
+use MarkupCarve\Carve\Node\Block\ListItem;
 use MarkupCarve\Carve\Node\Block\Paragraph;
 use MarkupCarve\Carve\Node\Block\RawBlock;
 use MarkupCarve\Carve\Node\Block\Table;
 use MarkupCarve\Carve\Node\Block\TableRow;
 use MarkupCarve\Carve\Node\Block\ThematicBreak;
 use MarkupCarve\Carve\Node\Document;
-use MarkupCarve\Carve\Node\Inline\HardBreak;
+use MarkupCarve\Carve\Node\Inline\Code;
 use MarkupCarve\Carve\Node\Inline\Image;
 use MarkupCarve\Carve\Node\Inline\Math;
 use MarkupCarve\Carve\Node\Inline\SoftBreak;
@@ -41,7 +41,6 @@ use MarkupCarve\Carve\Parser\Block\ListParser;
 use MarkupCarve\Carve\Parser\Block\TableCellAccumulator;
 use MarkupCarve\Carve\Parser\Block\TableParser;
 use MarkupCarve\Carve\Parser\Utility\AttributeParser;
-use MarkupCarve\Carve\Parser\Utility\ContainerLabelParser;
 use MarkupCarve\Carve\Parser\Utility\IndentationHelper;
 use MarkupCarve\Carve\Parser\Utility\LayoutWork;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
@@ -56,7 +55,10 @@ use WeakMap;
  */
 class BlockParser
 {
-    use LegacyBlockParserProperties;
+    use BlockReferenceMethods;
+    use BlockBoundaryMethods;
+    use BlockListMethods;
+    use BlockColonMethods;
 
     private BlockParserState $state;
 
@@ -75,6 +77,8 @@ class BlockParser
     private ?BlockReferenceResolver $referencesService = null;
 
     private ?BlockContinuationScanner $continuationsService = null;
+
+    private ?NestedLeadFenceScanner $nestedLeadFenceService = null;
 
     /**
      * @var array{index: \MarkupCarve\Carve\Parser\ColonFenceIndex, base: int, lineMapBase: int}|null
@@ -109,15 +113,6 @@ class BlockParser
      * @var string
      */
     protected const ATTACHED_SPANNING = BlockGrammar::ATTACHED_SPANNING;
-
-    /**
-     * Initial state for list-item lazy continuation. No paragraph is open
-     * until a content line starts one; a comment alone must not admit a lazy
-     * continuation (corpus 326-5). See advanceTrailingBlockState().
-     *
-     * @var array{openParagraph: bool, inFence: bool, fenceChar: string, fenceLength: int, fenceColumn: int, fenceHostColumn: int, inDiv: bool, divFenceLength: int, divColumn: int, absorbingFence: bool, divDepth: int, isLead: bool, inTable: bool, afterInvisible: bool, afterComment: bool, inFootnoteBody: bool, quotedTable: bool, quoteParagraph: bool, nestedColumn: int, nestedIsQuote: bool}
-     */
-    protected const INITIAL_TRAILING_BLOCK_STATE = ['openParagraph' => false, 'inFence' => false, 'fenceChar' => '', 'fenceLength' => 0, 'fenceColumn' => 0, 'fenceHostColumn' => 0, 'inDiv' => false, 'divFenceLength' => 0, 'divColumn' => 0, 'absorbingFence' => false, 'divDepth' => 0, 'isLead' => true, 'inTable' => false, 'afterInvisible' => false, 'afterComment' => false, 'inFootnoteBody' => false, 'quotedTable' => false, 'quoteParagraph' => false, 'nestedColumn' => 0, 'nestedIsQuote' => false];
 
     /**
      * Marks a line an enclosing container folded in BELOW its content column
@@ -304,6 +299,336 @@ class BlockParser
     }
 
     /**
+     * @return list<array{line: int, column: int, marker: string, endLine: int, reason: string}>
+     */
+    public function getUnclosedCodeFences(): array
+    {
+        return $this->state->session->unclosedCodeFences;
+    }
+
+    /**
+     * PART 9 §17 L3: a stacked `- > +` takes its block at the column of any opener on that line.
+     *
+     * @return list<int>
+     */
+    private function openerColumns(string $line, int $plus): array
+    {
+        $columns = [];
+        $previous = ' ';
+        for ($offset = 0; $offset < $plus; $offset++) {
+            $char = $line[$offset];
+            if ($char !== ' ' && $char !== "\t" && ($previous === ' ' || $previous === "\t")) {
+                $columns[] = ContinuationMarkerClassifier::columnAt($line, $offset);
+            }
+            $previous = $char;
+        }
+
+        return $columns;
+    }
+
+    /**
+     * @return list<array{line: int, column: int, host: string, reason: string}>
+     */
+    public function getRefusedContinuationMarkers(): array
+    {
+        $markers = array_values(array_filter(
+            $this->state->session->refusedContinuationMarkers,
+            function (array $marker): bool {
+                $decision = $this->state->session->continuationMarkerDecision($this->state->source, $this->listParser, $marker['line'] - 1);
+
+                if ($decision['column'] < 0) {
+                    return $this->state->session->firstBlockMarkerOwner($this->state->source, $this->listParser, $marker['line'] - 1) !== null
+                        && !$this->firstBlockQuoteAtAncestorColumn($marker['line'] - 1);
+                }
+
+                return $decision['owner'] !== null && $decision['reason'] !== null;
+            },
+        ));
+        $unclosedEnds = [];
+        foreach ($this->state->session->unclosedCodeFences as $unclosed) {
+            $unclosedEnds[$unclosed['line'] - 1] = $unclosed['reason'] === 'container' ? $unclosed['endLine'] - 1 : null;
+        }
+        $codeFence = null;
+        $codeFenceEnd = null;
+        $commentFence = null;
+        foreach ($this->state->source->sourceLines as $index => $line) {
+            $fenceLine = ltrim($line, " \t");
+            while (($quoteBody = ContainerPrefix::quoteContent($fenceLine)) !== null) {
+                $fenceLine = ltrim($quoteBody, " \t");
+            }
+            if ($codeFence !== null && $codeFenceEnd !== null && $index >= $codeFenceEnd) {
+                $codeFence = null;
+            }
+            if ($codeFence !== null) {
+                if ($this->fencedBlockParser->isCodeFenceCloser($fenceLine, $codeFence['char'], $codeFence['length'])) {
+                    $codeFence = null;
+                }
+
+                continue;
+            }
+            if ($commentFence !== null) {
+                if ($this->fencedBlockParser->isFencedCommentCloserAnyColumn($fenceLine, $commentFence)) {
+                    $commentFence = null;
+                }
+
+                continue;
+            }
+            $codeFence = $this->fencedBlockParser->parseCodeFenceOpener($fenceLine);
+            if ($codeFence !== null) {
+                $codeFenceEnd = $unclosedEnds[$index] ?? null;
+
+                continue;
+            }
+            $commentFence = $this->fencedBlockParser->parseFencedCommentOpenerAnyColumn($fenceLine)['length'] ?? null;
+            if ($commentFence !== null) {
+                continue;
+            }
+            $plus = strpos($line, '+');
+            if ($plus === false) {
+                continue;
+            }
+            // First-block + markers have an owner, but no separate-line decision.
+            $firstBlock = $this->state->session->firstBlockMarkerOwner($this->state->source, $this->listParser, $index);
+            if (($firstBlock['kind'] ?? null) === 'list' && $firstBlock['depth'] === 0) {
+                $follower = $this->state->source->sourceLines[$index + 1] ?? null;
+                if ($follower !== null && trim($follower) !== '' && !$this->firstBlockQuoteAtAncestorColumn($index)) {
+                    $followerColumn = ContinuationMarkerClassifier::columnAt($follower, strspn($follower, " \t"));
+                    $sibling = ($followerColumn === 0 || $followerColumn === $firstBlock['column'])
+                        && $this->listParser->parseListItemMarker(ltrim($follower, " \t")) !== null;
+                    if ($sibling || $followerColumn !== 0 && $followerColumn !== $firstBlock['column']) {
+                        $markers[] = [
+                            'line' => $index + 1,
+                            'column' => mb_strlen(substr($line, 0, $plus), 'UTF-8') + 1,
+                            'host' => 'list item',
+                            'reason' => $sibling ? 'sibling' : ($followerColumn < $firstBlock['column'] ? 'left' : 'right'),
+                        ];
+                    }
+                }
+            }
+            // CARVE-P9-067: a note's or a description's first-block form pulls no column-0 list and refuses a missing
+            // or indented follower; the parser already records a description's blank or end.
+            if (in_array($firstBlock['kind'] ?? null, ['footnote', 'description'], true)) {
+                $follower = $this->state->source->sourceLines[$index + 1] ?? null;
+                if ($follower === '' && $index + 1 === array_key_last($this->state->source->sourceLines)) {
+                    $follower = null;
+                }
+                $followerColumn = ContinuationMarkerClassifier::columnAt($follower ?? '', strspn($follower ?? '', " \t"));
+                $reason = null;
+                if ($follower !== null && $followerColumn === 0 && $this->listParser->parseListItemMarker($follower) !== null) {
+                    $reason = 'list';
+                } elseif ($firstBlock['depth'] === 0 && ($follower === null || trim($follower) === '')) {
+                    $reason = $firstBlock['kind'] === 'footnote' ? ($follower === null ? 'document' : 'blank') : null;
+                } elseif ($firstBlock['depth'] === 0 && $followerColumn > $firstBlock['column']) {
+                    $reason = 'right';
+                }
+                if ($reason !== null) {
+                    $markers[] = [
+                        'line' => $index + 1,
+                        'column' => mb_strlen(substr($line, 0, $plus), 'UTF-8') + 1,
+                        'host' => $firstBlock['kind'] === 'footnote' ? 'footnote body' : 'definition description',
+                        'reason' => $reason,
+                    ];
+                }
+            }
+            // CARVE-P9-067: a quote's first-block `> +` with no eligible block below stays text in the quote.
+            if (($firstBlock['kind'] ?? null) === 'quote') {
+                $follower = $this->state->source->sourceLines[$index + 1] ?? null;
+                if ($follower === '' && $index + 1 === array_key_last($this->state->source->sourceLines)) {
+                    $follower = null;
+                }
+                $followerColumn = ContinuationMarkerClassifier::columnAt($follower ?? '', strspn($follower ?? '', " \t"));
+                $quoteColumn = ContinuationMarkerClassifier::columnAt($line, (int)strpos($line, '>'));
+                $reason = null;
+                $stacked = BlockQuoteBuilder::isStackedFirstBlockQuoteMarker($line);
+                if ($follower === null || trim($follower) === '') {
+                    $reason = $follower === null ? 'document' : 'blank';
+                } elseif (
+                    $stacked && trim(str_replace('>', '', $follower)) !== ''
+                    && $this->listParser->parseListItemMarker(ltrim($follower, " \t")) === null
+                    && !BlockQuoteBuilder::stackedFollowerEligible($line, $follower)
+                    && (ContainerPrefix::quoteContent(ltrim($follower, " \t")) === null || $line[0] === '>'
+                        || $followerColumn > IndentationHelper::getLeadingColumns($line))
+                ) {
+                    // carve#3421: only column 0, the line's column and the owning quote's column take a follower.
+                    $reason = $followerColumn > $quoteColumn ? 'right' : 'left';
+                } elseif (ContainerPrefix::quoteContent(ltrim($follower, " \t")) !== null) {
+                    $reason = trim(str_replace('>', '', $follower)) === '' ? 'blank' : null;
+                } elseif ($followerColumn === 0 && $this->listParser->parseListItemMarker($follower) !== null) {
+                    $reason = 'list';
+                } elseif ($followerColumn !== 0 && $followerColumn !== $quoteColumn && !in_array($followerColumn, $this->openerColumns($line, $plus), true)) {
+                    $reason = $followerColumn > $quoteColumn ? 'right' : 'left';
+                } elseif ($followerColumn !== 0 && $this->listParser->parseListItemMarker(ltrim($follower, " \t")) !== null) {
+                    $reason = 'sibling';
+                }
+                if ($reason !== null) {
+                    $markers[] = [
+                        'line' => $index + 1,
+                        'column' => mb_strlen(substr($line, 0, $plus), 'UTF-8') + 1,
+                        'host' => 'block quote',
+                        'reason' => $reason,
+                    ];
+                }
+            }
+            // carve#3421 (2026-10-22): a quoted `+` below the quote's first line, followed by a list item at its column
+            // in the same quote, stays text; lint still reports it, as carve-js does.
+            $quoted = $this->quotedSourceLine($line);
+            if ($quoted !== null && $quoted['depth'] > 0 && trim($quoted['body']) === '+' && $firstBlock === null) {
+                $previous = $index > 0 ? $this->quotedSourceLine($this->state->source->sourceLines[$index - 1]) : null;
+                $follower = $this->quotedSourceLine($this->state->source->sourceLines[$index + 1] ?? '');
+                if (
+                    $previous !== null && $previous['depth'] === $quoted['depth']
+                    && $follower !== null && $follower['depth'] === $quoted['depth']
+                    && $follower['column'] === $quoted['column']
+                    && $this->listParser->parseListItemMarker(ltrim($follower['body'], " \t")) !== null
+                ) {
+                    $markers[] = [
+                        'line' => $index + 1,
+                        'column' => mb_strlen(substr($line, 0, $plus), 'UTF-8') + 1,
+                        'host' => 'block quote',
+                        'reason' => 'sibling',
+                    ];
+                }
+            }
+            $decision = $this->state->session->continuationMarkerDecision($this->state->source, $this->listParser, $index);
+            if ($decision['column'] < 0 || $decision['reason'] === null) {
+                continue;
+            }
+            $previous = $this->state->source->sourceLines[$index - 1] ?? '';
+            $previousItem = $this->listParser->parseListItemMarker(ltrim($previous, " \t"));
+            $taskCheckboxColumn = ($previousItem['type'] ?? null) === 'task'
+                && $decision['column'] === IndentationHelper::getLeadingColumns($previous) + 2;
+            if ($decision['owner'] === null && !$taskCheckboxColumn) {
+                // A quoted `+` at a column no container claims (`> q` / `>   +`) stays paragraph text.
+                if (
+                    $decision['reason'] === 'wrong-column' && $decision['depth'] > 0 && $firstBlock === null
+                    && !$this->state->session->plusAtHostContentColumn($this->state->source, $this->listParser, $index)
+                ) {
+                    $markers[] = [
+                        'line' => $index + 1,
+                        'column' => mb_strlen(substr($line, 0, $plus), 'UTF-8') + 1,
+                        'host' => 'block quote',
+                        'reason' => 'wrong-column',
+                    ];
+                }
+
+                continue;
+            }
+            if ($this->leadBottomOpensFence($previous) && $decision['column'] >= $this->leadBottomColumn($previous)) {
+                continue;
+            }
+            $host = match ($decision['owner']['kind'] ?? null) {
+                'list' => 'list item',
+                'quote' => 'block quote',
+                'description' => 'definition description',
+                'footnote' => 'footnote body',
+                default => 'document',
+            };
+            $markers[] = [
+                'line' => $index + 1,
+                'column' => mb_strlen(substr($line, 0, $plus), 'UTF-8') + 1,
+                'host' => $host,
+                'reason' => $decision['reason'],
+            ];
+        }
+
+        return array_merge($markers, array_values($this->state->session->unclaimedDocumentMarkers));
+    }
+
+    /**
+     * carve#3421 ruling 5: a document-level `+` no container claims is reported when a block follows it.
+     *
+     * @param array<string> $lines
+     * @param int $end
+     * @param int $start
+     */
+    private function recordUnclaimedDocumentPlus(array $lines, int $start, int $end): void
+    {
+        for ($k = $start; $k < $end; $k++) {
+            $follower = $lines[$k + 1] ?? null;
+            if ($follower === null || preg_match('/^\+[ \t]*$/', $lines[$k]) !== 1 || $follower === '' || strspn($follower, " \t") > 0) {
+                continue;
+            }
+            if (
+                $this->listParser->parseListItemMarker($follower) !== null
+                || $follower[0] !== '%' && $this->startsInterruptingBlock($follower, $lines, $k + 1)
+            ) {
+                $line = $this->sourceLineFor($k);
+                $this->state->session->unclaimedDocumentMarkers[$line] = [
+                    'line' => $line + 1,
+                    'column' => 1,
+                    'host' => 'document',
+                    'reason' => 'unclaimed',
+                ];
+            }
+        }
+    }
+
+    /**
+     * The quote depth of a source line, its body after the prefixes, and the body's first content column.
+     *
+     * @return array{depth: int, body: string, column: int}|null
+     */
+    private function quotedSourceLine(string $line): ?array
+    {
+        $offset = strspn($line, " \t");
+        $depth = 0;
+        while ($depth < 64 && ($width = ContainerPrefix::quoteMarkerWidth($line, $offset)) !== null) {
+            $offset += $width;
+            $depth++;
+            $offset += strspn($line, " \t", $offset);
+        }
+        if ($depth === 0) {
+            return null;
+        }
+
+        return ['depth' => $depth, 'body' => substr($line, $offset), 'column' => ContinuationMarkerClassifier::columnAt($line, $offset)];
+    }
+
+    private function firstBlockQuoteAtAncestorColumn(int $index): bool
+    {
+        $line = $this->state->source->sourceLines[$index] ?? '';
+        $follower = $this->state->source->sourceLines[$index + 1] ?? '';
+        if (!str_starts_with(ltrim($follower, " \t"), '>')) {
+            return false;
+        }
+        $followerColumn = IndentationHelper::getLeadingColumns($follower);
+        $offset = strspn($line, " \t");
+        for ($depth = 0; $depth < 64; $depth++) {
+            $marker = $this->listParser->parseListItemMarker(substr($line, $offset));
+            if ($marker === null) {
+                break;
+            }
+            $column = ContinuationMarkerClassifier::columnAt($line, $offset);
+            if ($column === $followerColumn) {
+                return true;
+            }
+            $offset += strlen(substr($line, $offset)) - strlen($marker['content']);
+        }
+
+        return false;
+    }
+
+    private function recordUnclosedCodeFence(int $start, int $end, string $marker): void
+    {
+        $line = $this->sourceLineFor($start);
+        $source = $this->state->source->sourceLines[$line] ?? '';
+        $column = strpos($source, $marker);
+        $endLine = $end > $start ? $this->sourceLineFor($end - 1) + 2 : $line + 2;
+        $next = $this->state->source->sourceLines[$endLine - 1] ?? null;
+        if ($next === '' && $endLine - 1 === array_key_last($this->state->source->sourceLines)) {
+            $next = null;
+        }
+        $reason = $next === null ? 'document' : (trim($next) === '+' ? 'continuation' : 'container');
+        $this->state->session->unclosedCodeFences[] = [
+            'line' => $line + 1,
+            'column' => $column === false ? 1 : mb_strlen(substr($source, 0, $column), 'UTF-8') + 1,
+            'marker' => $marker,
+            'endLine' => $endLine,
+            'reason' => $reason,
+        ];
+    }
+
+    /**
      * Whether to collect warnings during parsing
      */
     protected bool $collectWarnings = false;
@@ -388,12 +713,10 @@ class BlockParser
         $this->sourceService = null;
         $this->referencesService = null;
         $this->continuationsService = null;
+        $this->nestedLeadFenceService = null;
         $this->inlineParser = $this->inlineParser->copyForBlockParser($this);
         $this->referenceDefinitionExtractor = $this->referenceDefinitionExtractor->copyForInlineParser($this->inlineParser);
         $this->sortedBlockMatchers = null;
-        $this->bindLegacySession();
-        $this->bindLegacyFrame();
-        $this->bindLegacySource();
     }
 
     public function __construct(
@@ -403,7 +726,6 @@ class BlockParser
         bool $trackPositions = false,
     ) {
         $this->state = new BlockParserState();
-        $this->bindLegacySource();
         $this->bindNewSession();
         $this->bindBlockFrame(new BlockParseFrame());
         $this->collectWarnings = $collectWarnings;
@@ -420,7 +742,6 @@ class BlockParser
     private function bindBlockFrame(BlockParseFrame $frame): void
     {
         $this->state->frame = $frame;
-        $this->bindLegacyFrame();
     }
 
     public function enablePositionTracking(): self
@@ -448,11 +769,8 @@ class BlockParser
                     return null;
                 }
 
-                // Legacy callbacks append their node(s) to the parent themselves
-                // and return the number of lines consumed. Preserve that contract
-                // verbatim — a pattern emitting several sibling blocks keeps them
-                // flat, with no synthetic wrapper. The dispatcher reads the int
-                // return as "already appended".
+                // Pattern callbacks append their own nodes and return the
+                // number of lines consumed, including for sibling blocks.
                 $parser = $ctx->getBlockParser();
                 $parent = $parser->currentMatcherParent;
                 if ($parent === null) {
@@ -785,7 +1103,184 @@ class BlockParser
         // abbreviation-expansion budget (output-amplification DoS guard).
         $document->setSourceLength($sourceLength);
 
+        $this->adjustNestedFenceContinuationBlanks($document);
+
         return $document;
+    }
+
+    private function adjustNestedFenceContinuationBlanks(Node $document): void
+    {
+        $lines = $this->state->source->sourceLines;
+        $changes = [];
+        $lastMarkerFence = -1;
+        $stackedFence = null;
+        $explicitCloserTrim = false;
+        foreach ($lines as $index => $line) {
+            $body = ContainerPrefix::stripQuoteMarkers($line);
+            if (preg_match('/^((?:[-*] |\d+[.)] )){2,}(`{3,}|~{3,})/', $body, $stackedOpener) === 1) {
+                $stackedFence = $stackedOpener[2];
+            } elseif (
+                $stackedFence !== null
+                && preg_match('/^[ \t]+' . preg_quote($stackedFence, '/') . '[ \t]*$/D', $body) === 1
+            ) {
+                $afterCloser = ContainerPrefix::stripQuoteMarkers($lines[$index + 2] ?? '');
+                if (
+                    IndentationHelper::isBlankLine($lines[$index + 1] ?? '')
+                    && (!IndentationHelper::isBlankLine($lines[$index - 1] ?? '')
+                        || IndentationHelper::isBlankLine($lines[$index - 2] ?? ''))
+                    && preg_match('/^[ \t]+\+[ \t]*$/D', $afterCloser) === 1
+                    && $this->state->session->continuationMarkerDecision($this->state->source, $this->listParser, $index + 2)['reason'] !== null
+                ) {
+                    $explicitCloserTrim = true;
+                }
+                $stackedFence = null;
+            }
+            $indented = preg_match('/^[ \t]+\+[ \t]*$/D', $body) === 1;
+            if ($indented) {
+                $previous = $lastMarkerFence;
+                if (
+                    preg_match('/^([ \t]*)((?:(?:[-*] |\d+[.)] ))+)(`{3,}|~{3,})/', ContainerPrefix::stripQuoteMarkers($lines[$previous] ?? ''), $opener) === 1
+                    && ($opener[1] !== '' || preg_match_all('/(?:[-*] |\d+[.)] )/', $opener[2]) >= 2)
+                ) {
+                    $follower = $lines[$index + 1] ?? '';
+                    $contentColumn = IndentationHelper::getLeadingColumns($opener[1]) + strlen($opener[2]);
+                    // A marker one column left is ordinary text and must not trim the fence blank.
+                    preg_match('/(?:[-*] |\d+[.)] )$/D', $opener[2], $lastMarker);
+                    $lastMarkerColumn = $contentColumn - strlen($lastMarker[0] ?? '');
+                    if (
+                        IndentationHelper::getLeadingColumns($body) === $lastMarkerColumn
+                        && $index > $previous + 2
+                        && trim($lines[$index - 1] ?? '') === '' && !IndentationHelper::isBlankLine($follower)
+                        && $this->state->session->continuationMarkerDecision($this->state->source, $this->listParser, $index)['reason'] !== null
+                    ) {
+                        $changes[$previous + 1] = -1;
+                    }
+                }
+            }
+            if (preg_match('/^([ \t]*)((?:(?:[-*] |\d+[.)] ))+)(`{3,}|~{3,})/', $body) === 1) {
+                $lastMarkerFence = $index;
+            } elseif (preg_match('/^[ \t]*(`{3,}|~{3,})[ \t]*$/D', $body) === 1) {
+                $lastMarkerFence = -1;
+            }
+        }
+        if ($changes === [] && !$explicitCloserTrim) {
+            return;
+        }
+        $stack = [$document];
+        $unpositioned = [];
+        $codeBlocks = [];
+        $seen = [];
+        $parents = [];
+        while ($stack !== []) {
+            $node = array_pop($stack);
+            $id = spl_object_id($node);
+            if (isset($seen[$id])) {
+                continue;
+            }
+            $seen[$id] = true;
+            if ($node instanceof CodeBlock) {
+                $codeBlocks[] = $node;
+                $position = $node->getPos();
+                $delta = $position === null ? 0 : ($changes[$position->startLine] ?? 0);
+                if ($position === null) {
+                    $unpositioned[] = $node;
+                } elseif ($delta !== 0) {
+                    $this->adjustCodeBlankCount($node, $delta, $parents);
+                }
+            }
+            foreach (array_reverse($node->getChildren()) as $child) {
+                $parents[spl_object_id($child)] ??= $node;
+                $stack[] = $child;
+            }
+        }
+        if ($explicitCloserTrim && count($codeBlocks) === 1) {
+            $this->adjustCodeBlankCount($codeBlocks[0], -1, $parents);
+        }
+        if (count($changes) === 1 && $unpositioned !== []) {
+            $opening = array_key_first($changes);
+            $openingBody = ContainerPrefix::stripQuoteMarkers($lines[$opening - 1] ?? '');
+            if (preg_match('/^[ \t]{0,3}\d+[.)] (`{3,}|~{3,})/', $openingBody) === 1) {
+                return;
+            }
+            $before = implode("\n", array_slice($lines, 0, $opening - 1));
+            if (preg_match('/(?:^|\n)(?:> ?)*[ \t]*(?:(?:[-*] |\d+[.)] ))?(`{3,}|~{3,})/', $before) !== 1) {
+                $this->adjustCodeBlankCount($unpositioned[0], $changes[$opening], $parents);
+            }
+        }
+    }
+
+    /**
+     * @param \MarkupCarve\Carve\Node\Block\CodeBlock $code
+     * @param int $delta
+     * @param array<int, \MarkupCarve\Carve\Node\Node> $parents
+     *
+     * @return void
+     */
+    private function adjustCodeBlankCount(CodeBlock $code, int $delta, array $parents): void
+    {
+        if ($delta > 0) {
+            $code->appendContent(str_repeat("\n", $delta));
+        } else {
+            $content = $code->getContent();
+            if (str_ends_with($content, "\n")) {
+                $code->setContent(substr($content, 0, -1));
+                $this->releaseTrailingBlankLine($code, $parents);
+            }
+        }
+    }
+
+    /**
+     * The blank dropped from the payload separates the container's next block,
+     * so the span and every ancestor ending with it give that line back
+     * (PART 12 §4, carve-php#3718).
+     *
+     * @param \MarkupCarve\Carve\Node\Block\CodeBlock $code
+     * @param array<int, \MarkupCarve\Carve\Node\Node> $parents
+     *
+     * @return void
+     */
+    private function releaseTrailingBlankLine(CodeBlock $code, array $parents): void
+    {
+        $pos = $code->getPos();
+        if ($pos === null || $pos->endColumn !== 1 || $pos->endLine - 2 <= $pos->startLine - 1) {
+            return;
+        }
+        $lines = $this->state->source->sourceLines;
+        $covered = 0;
+        for ($line = $pos->endLine - 2; $line > $pos->startLine - 1; $line--) {
+            if (!IndentationHelper::isBlankLine(ContainerPrefix::stripQuoteMarkers($lines[$line] ?? 'x'))) {
+                break;
+            }
+            $covered++;
+        }
+        $payload = explode("\n", $code->getContent());
+        array_pop($payload);
+        $held = 0;
+        for ($i = count($payload) - 1; $i >= 0 && trim($payload[$i], " \t") === ''; $i--) {
+            $held++;
+        }
+        $releasedStart = $this->state->source->lineStartOffsets[$pos->endLine - 2] ?? null;
+        $index = $this->state->source->positionIndex;
+        if ($covered <= $held || $releasedStart === null || $index === null) {
+            return;
+        }
+        $oldEnd = $pos->endOffset;
+        $newEnd = $index->span($releasedStart, $releasedStart, 1, 1, $releasedStart, $releasedStart)->endOffset;
+        for ($node = $code; $node !== null; $node = $parents[spl_object_id($node)] ?? null) {
+            $span = $node->getPos();
+            if ($span === null || $span->endOffset !== $oldEnd) {
+                continue;
+            }
+            $node->setPos(new SourceSpan(
+                $span->startLine,
+                $span->endLine - 1,
+                $span->startColumn,
+                1,
+                $span->startOffset,
+                $newEnd,
+                $span->file,
+            ));
+        }
     }
 
     protected function promoteBlockImages(Node $node): void
@@ -800,7 +1295,7 @@ class BlockParser
                 if (
                     count($kids) === 1
                     && $kids[0] instanceof Image
-                    && ($kids[0]->getRawReferenceLabel() === null || $kids[0]->getSource() !== '')
+                    && ($kids[0]->getRawReferenceLabel() === null || $kids[0]->getSource() !== '' || UnresolvedReference::isResolvedEmpty($kids[0]))
                     && !isset($this->state->session->paragraphsAboveContentColumn[spl_object_id($child)])
                 ) {
                     if ($child->getAttributeEntries() !== []) {
@@ -835,29 +1330,7 @@ class BlockParser
      */
     protected function orderCollectedDefinitions(Document $document): void
     {
-        $children = $document->getChildren();
-        $slots = [];
-        $collected = [];
-        foreach ($children as $index => $child) {
-            if ($child instanceof Footnote || $child instanceof LinkReferenceDefinition) {
-                $slots[] = $index;
-                $collected[] = [count($slots), $child->getPos()->startOffset ?? PHP_INT_MAX, $child];
-            }
-        }
-        if (count($slots) < 2) {
-            return;
-        }
-
-        // Stable: the collection index breaks a tie rather than usort's
-        // unspecified order for equal keys.
-        usort(
-            $collected,
-            static fn (array $a, array $b): int => [$a[1], $a[0]] <=> [$b[1], $b[0]],
-        );
-        foreach ($slots as $k => $index) {
-            $children[$index] = $collected[$k][2];
-        }
-        $document->setChildren($children);
+        (new DocumentFinalizationPass($this->state))->orderDefinitions($document);
     }
 
     protected function appendLinkReferenceDefinitions(Document $document): void
@@ -1009,91 +1482,49 @@ class BlockParser
      */
     private function finishIntegratedDefinitionPass(Document $document, array $lines): void
     {
-        // Parsing one footnote body can discover another definition inside it.
-        // Iterate to a fixed point instead of relying on foreach's snapshot;
-        // otherwise the nested note is registered but its body stays empty.
-        $finishedFootnoteBodies = [];
-        while (true) {
-            $found = false;
-            foreach ($this->state->session->discoveredFootnoteBodies as $label => $body) {
-                if (isset($finishedFootnoteBodies[$label])) {
-                    continue;
-                }
-                $finishedFootnoteBodies[$label] = true;
-                $found = true;
-                $this->state->session->discoveringDefinitions = true;
-                $body['lines'] = $this->footnoteBodyDefinitionReach(
-                    $this->rebaseOverindentedItemBlocks(
-                        $body['lines'],
-                        array_fill_keys(array_keys($body['lines']), true),
-                        includeSublists: true,
-                    ),
-                );
-                // The document walk has already finished. Its pending block
-                // attributes belong after the document, not before this
-                // deferred body, so isolate the same parser-global state that
-                // the standalone footnote pass isolates below.
-                $outerPendingSpan = $this->state->session->pendingAttributeSpan;
-                $outerPendingAttributes = $this->state->session->pendingAttributes;
-                $outerPendingAttributeOrder = $this->state->session->pendingAttributeOrder;
-                $this->state->session->pendingAttributes = [];
-                $this->state->session->pendingAttributeSpan = null;
-                $this->state->session->pendingAttributeOrder = [];
-                $this->footnoteBodyDepth++;
-                try {
-                    if (count($body['lines']) !== 1 || rtrim($body['lines'][0], " \t") !== '{empty}') {
-                        $this->parseBlocks($this->state->session->footnotes[$label], $body['lines'], 0, $body['lineMap']);
-                    }
-                    $this->endContainerAttributeScope();
-                } finally {
-                    $this->footnoteBodyDepth--;
-                    $this->state->session->discoveringDefinitions = false;
-                    $this->state->session->pendingAttributeSpan = $outerPendingSpan;
-                    $this->state->session->pendingAttributes = $outerPendingAttributes;
-                    $this->state->session->pendingAttributeOrder = $outerPendingAttributeOrder;
-                }
-            }
-            if (!$found) {
-                break;
-            }
-        }
-        if ($this->state->session->discoveredAbbreviationLines !== []) {
-            $firstAbbreviationLine = min(array_keys($this->state->session->discoveredAbbreviationLines));
-            $firstBodyLine = null;
-            foreach ($lines as $lineNumber => $line) {
-                if (IndentationHelper::isBlankLine($line) || isset($this->state->session->discoveredAbbreviationLines[$lineNumber])) {
-                    continue;
-                }
-                $firstBodyLine = $lineNumber;
+        (new DocumentDefinitionPass(
+            $this->state,
+            fn (array $bodyLines, array $eligible, bool $includeSublists): array => $this->rebaseOverindentedItemBlocks(
+                $bodyLines,
+                $eligible,
+                includeSublists: $includeSublists,
+            ),
+            \Closure::fromCallable([$this, 'footnoteBodyDefinitionReach']),
+            \Closure::fromCallable([$this, 'parseDeferredFootnoteBody']),
+            \Closure::fromCallable([$this, 'resolveForwardReferences']),
+            \Closure::fromCallable([$this, 'settleDeferredImageCaptions']),
+            \Closure::fromCallable([$this, 'hasFootnote']),
+        ))->finish($document, $lines);
+    }
 
-                break;
+    /**
+     * @param string $label
+     * @param array{lines: array<string>, lineMap: array<int, int>} $body
+     */
+    private function parseDeferredFootnoteBody(string $label, array $body): void
+    {
+        // A deferred body must not inherit pending attributes from the document.
+        $session = $this->state->session;
+        $outerPendingSpan = $session->pendingAttributeSpan;
+        $outerPendingAttributes = $session->pendingAttributes;
+        $outerPendingAttributeOrder = $session->pendingAttributeOrder;
+        $session->pendingAttributes = [];
+        $session->pendingAttributeSpan = null;
+        $session->pendingAttributeOrder = [];
+        $session->discoveringDefinitions = true;
+        $this->footnoteBodyDepth++;
+        try {
+            if (count($body['lines']) !== 1 || rtrim($body['lines'][0], " \t") !== '{empty}') {
+                $this->parseBlocks($session->footnotes[$label], $body['lines'], 0, $body['lineMap']);
             }
-            $this->state->session->abbreviationsBeforeBody = $firstBodyLine === null || $firstAbbreviationLine < $firstBodyLine;
+            $this->endContainerAttributeScope();
+        } finally {
+            $this->footnoteBodyDepth--;
+            $session->discoveringDefinitions = false;
+            $session->pendingAttributeSpan = $outerPendingSpan;
+            $session->pendingAttributes = $outerPendingAttributes;
+            $session->pendingAttributeOrder = $outerPendingAttributeOrder;
         }
-        $this->resolveForwardReferences($document);
-        foreach ($this->state->session->footnotes as $footnote) {
-            $this->resolveForwardReferences($footnote);
-        }
-        $this->settleDeferredImageCaptions($document);
-        $this->state->session->warnings = array_values(array_filter(
-            $this->state->session->warnings,
-            function (ParseWarning $warning): bool {
-                if (
-                    preg_match("/^Undefined footnote '(.+)'$/", $warning->getMessage(), $match) === 1
-                    && $this->hasFootnote($match[1])
-                ) {
-                    return false;
-                }
-                if (
-                    preg_match("/^Undefined reference '(.+)'$/", $warning->getMessage(), $match) === 1
-                    && isset($this->state->session->references[$match[1]])
-                ) {
-                    return false;
-                }
-
-                return true;
-            },
-        ));
     }
 
     private function resolveForwardReferences(Node $node, int $depth = 0): void
@@ -1405,7 +1836,6 @@ class BlockParser
     private function bindNewSession(): void
     {
         $this->state->session = new BlockParseSession();
-        $this->bindLegacySession();
     }
 
     /**
@@ -1653,11 +2083,8 @@ class BlockParser
      * Recognize a block-attribute line (single- or multi-line) starting at
      * $start, WITHOUT applying it. Returns the joined attribute string and
      * sets $consumed to the number of lines the block spans, or returns null
-     * when the line is not a block-attribute line. Mirrors the recognition
-     * rules of tryParseBlockAttributes() exactly: `{...}` with the first
-     * content character in [.#a-zA-Z] (excludes braced inline markers like
-     * `{=x=}`); a multi-line block needs indented
-     * continuation lines and a closing `}`.
+     * when the line is not a block-attribute line. Uses the same scanner as
+     * tryParseBlockAttributes(), including validation of wrapped lines.
      *
      * @param array<string> $lines
      * @param int $start
@@ -1665,57 +2092,10 @@ class BlockParser
      */
     protected function scanBlockAttributeLines(array $lines, int $start, ?int &$consumed): ?string
     {
-        $consumed = 0;
-        $line = $lines[$start];
+        $match = WrappedBlockAttributeScanner::scan($lines, $start, $this->inlineParser);
+        $consumed = $match['length'] ?? 0;
 
-        if (!str_starts_with($line, '{')) {
-            return null;
-        }
-
-        // A bare `{}` line is NOT a block-attribute block: block_attributes
-        // requires at least one attribute (grammar §15), and there is no
-        // block-level blessed-empty exception (only the inline `[text]{}` form
-        // is blessed). So it stays a literal paragraph, matching carve-js /
-        // carve-rs.
-
-        // Single-line block: {.class #id key=value}, including adjacent
-        // blocks that merge in order: {.class}{#id}.
-        $singleLineAttrStr = $this->parseSingleLineBlockAttributePayload($line);
-        if ($singleLineAttrStr !== null) {
-            $attrStr = $singleLineAttrStr;
-            if (!preg_match('/^[.#:a-zA-Z_]/', $attrStr) || str_starts_with($attrStr, '%')) {
-                return null;
-            }
-            $consumed = 1;
-
-            return $attrStr;
-        }
-
-        // Multi-line block: { on the first line, } on a later line, with
-        // indented continuation lines in between.
-        $count = count($lines);
-        $attrContent = substr($line, 1);
-        $i = $start + 1;
-        while ($i < $count) {
-            $nextLine = $lines[$i];
-            if (preg_match('/^(.*)\}[ \t]*$/', $nextLine, $closeMatch)) {
-                $attrStr = trim($attrContent . ' ' . $closeMatch[1]);
-                if (!preg_match('/^[.#:a-zA-Z_]/', $attrStr) || str_starts_with($attrStr, '%')) {
-                    return null;
-                }
-                $consumed = $i - $start + 1;
-
-                return $attrStr;
-            }
-            if (preg_match('/^\s+(.*)$/', $nextLine, $contMatch)) {
-                $attrContent .= ' ' . $contMatch[1];
-                $i++;
-            } else {
-                return null;
-            }
-        }
-
-        return null;
+        return $match['payload'] ?? null;
     }
 
     /**
@@ -1772,6 +2152,7 @@ class BlockParser
         $frame->hostedColonFences = $previousFrame->hostedColonFences
             || $itemBody
             || in_array($parent->getType(), ['list_item', 'definition_description', 'footnote_definition', 'block_quote'], true);
+        $frame->listHostedColonFences = $previousFrame->listHostedColonFences || $parent->getType() === 'list_item';
         $unchangedColonBody = $this->pendingColonView !== null;
         if ($unchangedColonBody) {
             $frame->colonFenceIndex = $this->pendingColonView['index'];
@@ -1824,7 +2205,8 @@ class BlockParser
         ?int $firstIndex = null,
         ?int $lastIndex = null,
     ): void {
-        $text = rtrim(implode("\n", $group), "\n");
+        $normalizedGroup = array_map(static fn (string $line): string => ltrim($line, " \t"), $group);
+        $text = rtrim(implode("\n", $normalizedGroup), "\n");
         if (trim($text, StringUtil::WHITESPACE_CHARS) === '') {
             return;
         }
@@ -1851,7 +2233,7 @@ class BlockParser
         }
         $this->inlineParser->parse($paragraph, $text);
         $this->placeDegradedSoftBreaks($paragraph, $group, $lineMap, $firstIndex);
-        $this->placeDegradedTextRuns($paragraph, $group, $lineMap, $firstIndex);
+        $this->placeDegradedTextRuns($paragraph, $normalizedGroup, $lineMap, $firstIndex);
         $parent->appendChild($paragraph);
         if ($this->state->source->trackPositions) {
             $this->listsBuilder()->repairParagraphSuffixPosition($paragraph);
@@ -1889,15 +2271,39 @@ class BlockParser
     ): void {
         $i = 0;
         $count = count($lines);
+        $childrenBeforeBlank = null;
+        $blankFollowerColumn = null;
+        $blankFollowerLine = null;
 
         while ($i < $count) {
+            if ($childrenBeforeBlank !== null && count($parent->getChildren()) > $childrenBeforeBlank) {
+                $this->recordParsedItemBlank($parent, $childrenBeforeBlank, $blankFollowerColumn, $blankFollowerLine);
+                $childrenBeforeBlank = null;
+                $blankFollowerColumn = null;
+                $blankFollowerLine = null;
+            }
             $line = $lines[$i];
 
             // Skip blank lines
             if (IndentationHelper::isBlankLine($line)) {
+                if ($parent instanceof ListItem && $childrenBeforeBlank === null && $parent->hasChildren()) {
+                    $childrenBeforeBlank = count($parent->getChildren());
+                }
                 $i++;
 
                 continue;
+            }
+            if ($childrenBeforeBlank !== null) {
+                $blankFollowerColumn = $this->authoredColumnOf($i, $line)
+                    ?? IndentationHelper::getLeadingColumns($line);
+                if ($blankFollowerColumn === 0) {
+                    $physicalLine = $this->state->source->sourceLines[$this->sourceLineFor($i)] ?? $line;
+                    if (str_starts_with(ltrim($physicalLine), '>')) {
+                        $reach = ContainerPrefix::composedReach($physicalLine);
+                        $blankFollowerColumn = $reach[count($reach) - 1]['to'];
+                    }
+                }
+                $blankFollowerLine = $line;
             }
 
             // Try to parse block attributes first
@@ -1957,87 +2363,40 @@ class BlockParser
             // dispatch probes, dominates - so only the prose fast path is kept.)
             $ws = strspn($line, " \t");
             $fc = $line[$ws] ?? '';
+            if ($topLevel && $fc >= '0' && $fc <= '9') {
+                $flatOrdered = $this->tryParseFlatOrderedList($parent, $lines, $i);
+                if ($flatOrdered !== null) {
+                    $i += $flatOrdered;
+
+                    continue;
+                }
+            }
+            $fastPath = true;
             if ($fc !== '' && ($fc >= 'a' && $fc <= 'z' || $fc >= 'A' && $fc <= 'Z')) {
                 $consumed = $this->tryParseList($parent, $lines, $i)
                     ?? $this->tryBlockMatchers($parent, $lines, $i)
                     ?? $this->tryParseParagraph($parent, $lines, $i, $topLevel, $itemBody);
-                // END LINE, not just the start. A block matched here can run
-                // several lines - an extension matcher registered through
-                // `addBlockPattern()` places no span of its own, so this stamp
-                // is the only one it gets - and stamping the opener alone gave
-                // it a one-line extent. A tagged frontmatter opener (`---json`)
-                // reaches this path through the `-` family while a bare `---`
-                // takes the branch above, which already passes the end line: one
-                // construct, two spans, decided by whether the author wrote the
-                // format tag (markup-carve/carve#1451). Blocks whose own parser
-                // already placed them are unaffected - `stampBlockSpan()` never
-                // overwrites a span.
-                $this->stampSourceLine(
-                    $parent,
-                    $childrenBefore,
-                    $sourceLine,
-                    $i,
-                    $consumed,
-                );
-                $i += $consumed;
-
-                continue;
-            }
-
-            // Two unambiguous hot punctuation families. A pipe can only open
-            // a table among core blocks. A hyphen can open a thematic break or
-            // a list (the initial bare `---` frontmatter ambiguity already had
-            // its extension-first check above). Avoid probing every unrelated
-            // fence/container parser for every row and list item.
-            if ($fc === '|') {
+            } elseif ($fc === '|') {
                 $consumed = $this->tryParseTable($parent, $lines, $i)
                     ?? $this->tryBlockMatchers($parent, $lines, $i)
                     ?? $this->tryParseParagraph($parent, $lines, $i, $topLevel, $itemBody);
-                // END LINE, not just the start. A block matched here can run
-                // several lines - an extension matcher registered through
-                // `addBlockPattern()` places no span of its own, so this stamp
-                // is the only one it gets - and stamping the opener alone gave
-                // it a one-line extent. A tagged frontmatter opener (`---json`)
-                // reaches this path through the `-` family while a bare `---`
-                // takes the branch above, which already passes the end line: one
-                // construct, two spans, decided by whether the author wrote the
-                // format tag (markup-carve/carve#1451). Blocks whose own parser
-                // already placed them are unaffected - `stampBlockSpan()` never
-                // overwrites a span.
-                $this->stampSourceLine(
-                    $parent,
-                    $childrenBefore,
-                    $sourceLine,
-                    $i,
-                    $consumed,
-                );
-                $i += $consumed;
-
-                continue;
-            }
-            if ($fc === '-') {
+            } elseif ($fc === '-') {
                 $consumed = $this->tryParseThematicBreak($parent, $line, $i)
                     ?? $this->tryParseList($parent, $lines, $i)
                     ?? $this->tryBlockMatchers($parent, $lines, $i)
                     ?? $this->tryParseParagraph($parent, $lines, $i, $topLevel, $itemBody);
-                // END LINE, not just the start. A block matched here can run
-                // several lines - an extension matcher registered through
-                // `addBlockPattern()` places no span of its own, so this stamp
-                // is the only one it gets - and stamping the opener alone gave
-                // it a one-line extent. A tagged frontmatter opener (`---json`)
-                // reaches this path through the `-` family while a bare `---`
-                // takes the branch above, which already passes the end line: one
-                // construct, two spans, decided by whether the author wrote the
-                // format tag (markup-carve/carve#1451). Blocks whose own parser
-                // already placed them are unaffected - `stampBlockSpan()` never
-                // overwrites a span.
-                $this->stampSourceLine(
-                    $parent,
-                    $childrenBefore,
-                    $sourceLine,
-                    $i,
-                    $consumed,
-                );
+            } else {
+                $fastPath = false;
+            }
+            if ($fastPath) {
+                // Matchers may consume several lines; stamp the complete span.
+                $this->stampSourceLine($parent, $childrenBefore, $sourceLine, $i, $consumed);
+                if (
+                    $parent instanceof ListItem && $consumed > 1 && isset($lines[$i + $consumed])
+                    && IndentationHelper::isBlankLine($lines[$i + $consumed - 1]) && $parent->hasChildren()
+                ) {
+                    $childrenBeforeBlank = count($parent->getChildren());
+                }
                 $i += $consumed;
 
                 continue;
@@ -2094,11 +2453,100 @@ class BlockParser
                 $i,
                 $consumed,
             );
+            if (
+                $parent instanceof ListItem && $consumed > 1 && isset($lines[$i + $consumed])
+                && IndentationHelper::isBlankLine($lines[$i + $consumed - 1]) && $parent->hasChildren()
+            ) {
+                $childrenBeforeBlank = count($parent->getChildren());
+            }
             $i += $consumed;
             CycleCollection::checkpoint();
         }
+        if ($childrenBeforeBlank !== null) {
+            $this->recordParsedItemBlank($parent, $childrenBeforeBlank, $blankFollowerColumn, $blankFollowerLine);
+        }
         if ($topLevel) {
             $this->endContainerAttributeScope();
+        }
+    }
+
+    private function recordParsedItemBlank(
+        Node $parent,
+        int $childrenBeforeBlank,
+        ?int $followerColumn,
+        ?string $followerLine,
+    ): void {
+        if (!$parent instanceof ListItem) {
+            return;
+        }
+        $children = $parent->getChildren();
+        $next = $children[$childrenBeforeBlank] ?? null;
+        if ($next instanceof Paragraph && $followerColumn !== null) {
+            $nextFence = $this->state->session->foldedFenceColumn($next);
+            $itemContentColumn = $this->state->session->listItemContentColumn($parent);
+            if (
+                $nextFence !== null && $itemContentColumn !== null
+                && $nextFence > $itemContentColumn
+                && $nextFence === $followerColumn
+            ) {
+                return;
+            }
+        }
+        $previous = $children[$childrenBeforeBlank - 1] ?? null;
+        if ($previous instanceof Paragraph && $followerColumn !== null) {
+            $fenceColumn = $this->state->session->foldedFenceColumn($previous);
+            $itemContentColumn = $this->state->session->listItemContentColumn($parent);
+            $admittedBlockFence = $this->state->session->admittedBlockBelowFoldedFenceColumn($previous);
+            if (
+                $admittedBlockFence !== null && $followerColumn < $admittedBlockFence
+                && $next instanceof Paragraph && $followerLine !== null
+                && $this->lineOpensBlockForLooseness(ltrim($followerLine, " \t"))
+            ) {
+                $this->state->session->recordAdmittedBlockBelowFoldedFenceColumn($next, $admittedBlockFence);
+
+                return;
+            }
+            if (
+                $fenceColumn !== null && $next instanceof Paragraph
+                && $itemContentColumn !== null
+                && $followerColumn < $fenceColumn
+                && !$this->state->session->foldedCloserBelowBase($previous)
+                && ($this->state->session->parsedNestedListContentColumn($parent) === null
+                    || $followerColumn < $this->state->session->parsedNestedListContentColumn($parent))
+            ) {
+                if ($followerLine !== null && $this->lineOpensBlockForLooseness(ltrim($followerLine, " \t"))) {
+                    $this->state->session->recordAdmittedBlockBelowFoldedFenceColumn($next, $fenceColumn);
+                }
+
+                return;
+            }
+            if (
+                $fenceColumn !== null && ($followerColumn > $fenceColumn
+                || $followerColumn === $fenceColumn
+                    && $itemContentColumn !== null && $fenceColumn > $itemContentColumn)
+            ) {
+                return;
+            }
+        }
+        if ($next instanceof Paragraph && $followerColumn !== null) {
+            $nestedColumn = $this->state->session->parsedNestedListContentColumn($parent);
+            if (
+                $previous instanceof DefinitionList
+                && $nestedColumn !== null && $followerColumn >= $nestedColumn
+            ) {
+                return;
+            }
+            $divColumn = $previous instanceof Div ? $this->state->session->divOpenerColumn($previous) : null;
+            if ($divColumn !== null && $followerColumn < $divColumn) {
+                return;
+            }
+        }
+        for ($index = $childrenBeforeBlank, $count = count($children); $index < $count; $index++) {
+            if ($children[$index] instanceof Paragraph) {
+                $this->state->session->recordParsedBlankBeforeParagraph($parent);
+
+                return;
+            }
         }
     }
 
@@ -2115,6 +2563,17 @@ class BlockParser
     private function authoredFootnoteBodyFloor(int $definitionIndex, string $definitionLine): ?int
     {
         $marker = $this->authoredColumnOf($definitionIndex, $definitionLine);
+        $authored = $this->state->source->sourceLines[$this->sourceLineFor($definitionIndex)] ?? null;
+        $content = ltrim($definitionLine, " \t");
+        if ($authored !== null && str_ends_with($authored, $content)) {
+            $prefix = substr($authored, 0, -strlen($content));
+            if (preg_match('/\[\^[^\]]+\]: +$/', $prefix, $host, PREG_OFFSET_CAPTURE) === 1) {
+                // A marker-line note answers at its host note's body column.
+                $beforeHost = substr($prefix, 0, $host[0][1]);
+                $hostColumn = IndentationHelper::getLeadingColumns((string)preg_replace('/[^\t]/', ' ', $beforeHost) . 'x');
+                $marker = $hostColumn + self::FOOTNOTE_BODY_COLUMN;
+            }
+        }
 
         return $marker === null ? null : $marker + self::FOOTNOTE_BODY_COLUMN;
     }
@@ -2179,12 +2638,10 @@ class BlockParser
                 if ($result === null) {
                     continue;
                 }
-                // Legacy addBlockPattern callbacks append to $parent themselves
-                // and report only the line count.
+                // Pattern callbacks have already appended their nodes.
                 if (is_int($result)) {
                     return $result;
                 }
-                // Normative matchers return the node for the dispatcher to append.
                 $parent->appendChild($result['node']);
 
                 return $result['linesConsumed'];
@@ -2204,148 +2661,14 @@ class BlockParser
      */
     protected function tryParseBlockAttributes(array $lines, int $start): ?int
     {
-        $line = $lines[$start];
-
-        // Must start with {
-        if (!str_starts_with($line, '{')) {
+        $match = WrappedBlockAttributeScanner::scan($lines, $start, $this->inlineParser);
+        if ($match === null) {
             return null;
         }
 
-        // A bare `{}` line is NOT a block-attribute block (block_attributes
-        // needs >= 1 attribute, no block-level blessed-empty); it stays a
-        // literal paragraph, matching carve-js / carve-rs.
+        $this->parseAttributeString($match['payload']);
 
-        // Check for single-line attribute: {.class}, {#id}, {key=value}, or
-        // adjacent blocks like {.class}{#id}.
-        $singleLineAttrStr = $this->parseSingleLineBlockAttributePayload($line);
-        if ($singleLineAttrStr !== null) {
-            $attrStr = $singleLineAttrStr;
-            // Exclude * = + - ~ ^ which are braced inline markers. `_` leads an
-            // identifier, so `{_k=1}` is a block-attribute line; the boolean
-            // form that collides with forced underline is refused by
-            // `isValidAttrPayload` instead (carve-php#2021).
-            if (!preg_match('/^[.#:a-zA-Z_]/', $attrStr) || str_starts_with($attrStr, '%')) {
-                return null;
-            }
-
-            // The whole payload must be a valid attribute block, else it is
-            // not a block-attribute line (§14) and stays literal paragraph
-            // text. One invalid name (`.123`, `#1`, `2=v`, `.a!b`) -- even
-            // mixed with valid ones (`.ok .1`) -- invalidates the whole line,
-            // matching the inline path and carve-js.
-            if (!$this->inlineParser->isValidAttrPayload($attrStr)) {
-                return null;
-            }
-
-            // A definition that follows renders nothing, and §15 A2a says
-            // pending floats PAST anything that renders nothing to the next
-            // VISIBLE block. This used to drop the attributes here and hand
-            // them to the reference definition instead, so `{#i}` above
-            // `[f]: u` was lost to the document and reappeared on every link
-            // that used the label - the one place §15's "next block element"
-            // was read as a construct that emits nothing (carve-php#702).
-            $this->parseAttributeString($attrStr);
-
-            return 1;
-        }
-
-        // Try multi-line attributes: { on first line, } on a later line
-        // Collect lines until we find the closing }
-        $count = count($lines);
-
-        $attrContent = substr($line, 1); // Remove opening {
-        // Which quote character, if any, the payload so far ends INSIDE. A
-        // QUOTED VALUE STOPS AT THE NEWLINE (PART 4), so this is what refuses
-        // the block at the line boundary below.
-        $openQuote = $this->attrPayloadOpenQuote($attrContent, null);
-        $i = $start + 1;
-
-        while ($i < $count) {
-            if ($openQuote !== null) {
-                return null;
-            }
-
-            $nextLine = $lines[$i];
-
-            // Check if this line ends the attribute block
-            if (preg_match('/^(.*)\}[ \t]*$/', $nextLine, $closeMatch)) {
-                $attrContent .= ' ' . $closeMatch[1];
-                $attrStr = trim($attrContent);
-
-                // Exclude * = + - ~ ^ which are braced inline markers; `_` leads an
-                // identifier and is refused for the boolean form alone.
-                if (!preg_match('/^[.#:a-zA-Z_]/', $attrStr) || str_starts_with($attrStr, '%')) {
-                    return null;
-                }
-                // The whole payload must be valid, else it is not a block-
-                // attribute line (§14) and stays literal. One invalid name --
-                // even mixed with valid ones -- invalidates the whole line.
-                if (!$this->inlineParser->isValidAttrPayload($attrStr)) {
-                    return null;
-                }
-                $this->parseAttributeString($attrStr);
-
-                return $i - $start + 1;
-            }
-
-            // A BLANK LINE ENDS THE ATTEMPT (PART 15 A5, and `continuation`
-            // in the grammar says "NOT a blank line"): the text is then
-            // literal, not a block_attributes. A line of spaces or tabs is a
-            // blank line - it was previously accepted as interior padding
-            // because it matched the indent test below.
-            if (IndentationHelper::isBlankLine($nextLine)) {
-                return null;
-            }
-
-            // CONTINUATION LINE, INDENTED OR NOT. `continuation = newline,
-            // opt_ws` puts the indentation in `opt_ws`, which is optional, and
-            // `attr_separator = (whitespace | continuation), opt_ws` admits one
-            // line break per separator with no cardinality limit - so a block
-            // may span any number of lines. Requiring an indent here capped the
-            // block at ONE line break: `{.a` + `.b}` worked because the second
-            // line matched the CLOSE branch above, and `{.a` + `.b` + `.c}`
-            // did not, because `.b` reached this test unindented.
-            //
-            // `opt_ws` is spaces and tabs, not PCRE `\s` - the charlist this
-            // engine keeps getting wrong. The difference is UNOBSERVABLE today,
-            // because the payload tokenizer splits on any whitespace and reads
-            // a leftover vertical tab as an attribute separator; it is spelled
-            // correctly here so a sweep of the indentation strips finds one
-            // charlist, not two.
-            // A LINE BREAK FALLS BETWEEN ATTRIBUTES, NEVER INSIDE ONE.
-            // `attr_separator = (whitespace | continuation), opt_ws` puts the
-            // break between two attributes, and `opt_pad` puts it at the ends;
-            // no production splits one attribute across lines. So a
-            // continuation line is a whole number of attributes, and one that
-            // is not a valid attribute list on its own can never become part of
-            // a valid block - `# h` never does, whatever follows it.
-            //
-            // Stopping HERE rather than at the closing brace is also what
-            // keeps the widened scan linear, and it is the ONLY bound needed. A
-            // `{` line is not a valid attribute list on its own, so a scan
-            // always stops at the next block start; a document of `{`-opening
-            // block starts therefore cannot re-walk the same run once per
-            // start. Without this the same document measured 6.4s at 4,000
-            // openers against 0.3s before the widening. A memo of ranges
-            // already known to hold no closing line was written first and then
-            // removed: with this bound in place nothing could reach it, and no
-            // mutation of it could be made to fail.
-            //
-            // No exception for a quoted value: a line break can never be
-            // inside one, because the check at the top of this loop has already
-            // refused the block when the payload reached the boundary with a
-            // quote open.
-            $fragment = ltrim($nextLine, " \t");
-            if (!$this->inlineParser->isValidAttrPayload($fragment)) {
-                return null;
-            }
-
-            $attrContent .= ' ' . $fragment;
-            $openQuote = $this->attrPayloadOpenQuote($fragment, $openQuote);
-            $i++;
-        }
-
-        return null;
+        return $match['length'];
     }
 
     /**
@@ -2431,7 +2754,7 @@ class BlockParser
      * `{` opener followed by many lines that never close stays LINEAR rather
      * than copying the growing run on every line.
      *
-     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool}} $state Mutated in place.
+     * @param array{mode:\MarkupCarve\Carve\Parser\BlockQuoteLazyMode,fenceChar:string,fenceLength:int,commentLength:int,paragraphOpen:bool,divFenceLength:int,colonClaims:list<array{length:int,column:int,body:bool,literal:bool}>,divDepth:int,absorbingFence:bool,inTable:bool,innerDepth:int,attrRun:list<string>|null,hosts?:array{columns:non-empty-list<int>, markers:list<int>, kinds:list<string>, absorbing?:bool, fence:array{char:string, length:int, column:int, base:int}|null, pending:array{char:string, length:int, column:int}|null, inlineFenceLines?:list<int>, inlineFenceJustClosed?:bool, closedLiteralColumn?:int, paragraphBoundary?:bool,commentBoundary?:bool}} $state Mutated in place.
      * @param string $content
      */
     private function trackWrappedAttributeRun(array &$state, string $content): bool
@@ -2491,43 +2814,6 @@ class BlockParser
         }
 
         return $this->attachedBlockKind($line, $lines, $index);
-    }
-
-    /**
-     * The quote character an attribute payload ends inside, or null.
-     *
-     * Follows the executable spec's brace scanner - a backslash escapes the
-     * next character only while a quote is open - with one deliberate
-     * difference: Carve accepts SINGLE-quoted values as well as double-quoted
-     * ones (a documented enhancement over djot), so both open a value here and
-     * only the matching character closes it. Tracking `"` alone would let
-     * `{k='a` + `b'}` through the newline rule that `{k="a` + `b"}` is refused
-     * by, and the escape matters for the same reason: read `\\"` as an ordinary
-     * closing quote and `{k="a\\" b` looks balanced when it is not.
-     */
-    private function attrPayloadOpenQuote(string $chunk, ?string $openQuote): ?string
-    {
-        $length = strlen($chunk);
-        for ($k = 0; $k < $length; $k++) {
-            $char = $chunk[$k];
-            if ($char === '\\' && $openQuote !== null) {
-                $k++;
-
-                continue;
-            }
-            if ($openQuote === null) {
-                if ($char === '"' || $char === "'") {
-                    $openQuote = $char;
-                }
-
-                continue;
-            }
-            if ($char === $openQuote) {
-                $openQuote = null;
-            }
-        }
-
-        return $openQuote;
     }
 
     /**
@@ -2614,7 +2900,7 @@ class BlockParser
         }
     }
 
-    private function applyTableColumns(Table $table): void
+    public static function applyTableColumns(Table $table): void
     {
         $widest = 0;
         foreach ($table->getChildren() as $row) {
@@ -2719,6 +3005,7 @@ class BlockParser
             && $this->listParser->parseListItemMarker(ltrim($previousSourceLine, " \t")) !== null;
 
         $payload = [];
+        $payloadSourceRows = [];
         $i = $start + 1;
         $count = count($lines);
         $closed = false;
@@ -2753,9 +3040,14 @@ class BlockParser
                 ? max(0, $openerRemoved - $payloadRemoved)
                 : 0;
             $currentLine = $this->fencedBlockParser->removeIndent($currentLine, $indentLen + $extraIndent);
+            $unindented = ltrim($currentLine, " \t");
+            if (str_starts_with($unindented, BlockGrammar::LAZY_FRAME)) {
+                $currentLine = $unindented;
+            }
             $currentLine = self::stripLazyFrame($currentLine);
 
             $payload[] = $currentLine;
+            $payloadSourceRows[] = [$payloadSourceLine, 0, strlen($currentLine), $currentLine];
             $i++;
         }
 
@@ -2766,6 +3058,7 @@ class BlockParser
         // runs to the end of the block, even when empty (matching carve-js /
         // canonical djot), rather than degrading to an inline code span.
         if (!$closed) {
+            $this->recordUnclosedCodeFence($start, $i, str_repeat($fenceChar, $fenceLength));
             $this->addWarning('Unclosed code fence', $start, 1, true);
         }
 
@@ -2789,7 +3082,16 @@ class BlockParser
         ) {
             $this->sourceMapper()->recordOwnedFenceEnd($codeBlock, $this->sourceLineFor($i - 1));
         }
-        $parent->appendChild($codeBlock);
+        $payloadMap = ($language === 'csv' || $language === 'tsv') && $codeBlock->getAttribute('table') === ''
+            ? $this->sourceMapper()->foldedLinesMap($payloadSourceRows)
+            : null;
+        $table = DelimitedTable::fromCode($codeBlock, $payloadMap);
+        if ($table !== null) {
+            $this->applyTableColumns($table);
+            $parent->appendChild($table);
+        } else {
+            $parent->appendChild($codeBlock);
+        }
 
         return $i - $start;
     }
@@ -2981,6 +3283,7 @@ class BlockParser
         }
 
         if (!$closed) {
+            $this->recordUnclosedCodeFence($start, $i, str_repeat($fenceChar, $fenceLength));
             $this->addWarning('Unclosed raw block', $start, 1, true);
         }
 
@@ -2997,682 +3300,6 @@ class BlockParser
         $parent->appendChild($rawBlock);
 
         return $i - $start;
-    }
-
-    /**
-     * @param \MarkupCarve\Carve\Node\Node $parent
-     * @param array<string> $lines
-     * @param int $start
-     */
-    protected function tryParseDiv(Node $parent, array $lines, int $start): ?int
-    {
-        $line = $lines[$start];
-
-        // Use FencedBlockParser to detect div opener
-        $divInfo = $this->fencedBlockParser->parseDivFenceOpener($line);
-        if ($divInfo === null) {
-            return null;
-        }
-
-        $fenceLength = $divInfo['length'];
-        $className = $divInfo['className'];
-        $label = $divInfo['label'];
-
-        // STRICT (djot): the opener carries no inline attributes, so
-        // `parseDivFenceOpener` has already guaranteed `$className` is empty
-        // (bare `:::`), a type word, or `type "title"`. Split off the
-        // optional quoted title; the type word is the div's primary class.
-        // Attributes attach via a preceding block-attribute line only.
-        $title = null;
-        if ($className !== '' && preg_match('/^([a-zA-Z_][\w-]*)(?:\s+"([^"]*)")?$/', $className, $tm) === 1) {
-            $className = $tm[1];
-            $title = $tm[2] ?? null;
-        }
-
-        // PART 9 §4c (markup-carve/carve#1122): a BARE `::: figure` opener -
-        // the kind word and nothing else - is a composite figure, not a
-        // container. An opener carrying a quoted title or a `[label]` does NOT
-        // match the figure production and stays a generic Tier-2 div, title
-        // and label preserved losslessly; and GROUPS DO NOT NEST - a bare
-        // figure opener anywhere inside an open group's body, any depth, is a
-        // generic container too.
-        if (
-            $className === 'figure'
-            && !$divInfo['invalidMetadata']
-            && $title === null
-            && $label === null
-            && $this->figureGroupDepth === 0
-        ) {
-            return $this->parseFigureGroup($parent, $lines, $start, $fenceLength);
-        }
-
-        $div = new Div();
-
-        // Keep the label source for group extensions and its inline nodes for
-        // the fallback caption. Only a comment in the outer run cuts the source.
-        if ($label !== null) {
-            // READ WITH THE DOCUMENT'S OWN INLINE PARSER. A container label is an
-            // inline run (`CARVE-P9-041`, ruled on markup-carve/carve#2572), so an
-            // extension-registered construct has to read the same inside a label
-            // as outside one.
-            $commentOffset = null;
-            $labelNodes = ContainerLabelParser::parse($label, $this->inlineParser, $commentOffset);
-            $div->setLabel($commentOffset === null ? $label : rtrim(substr($label, 0, $commentOffset), ' '));
-            $div->setLabelNodes($labelNodes);
-        }
-
-        // Leading block-attribute lines (`{.x}` before the opener) are the
-        // only attribute source; they apply to the div in source order.
-        if ($className !== '') {
-            $div->addClass($className);
-            $div->setTyped(true);
-        }
-        if ($title !== null) {
-            $div->setHeader($title);
-            $headerContainer = new Paragraph();
-            $this->inlineParser->parse(
-                $headerContainer,
-                $title,
-                $this->state->session->lineOffset + $start,
-                sourceMap: $this->openerTitleMap($start, $title),
-            );
-            $div->setHeaderNodes($headerContainer->getChildren());
-        }
-        // Author source order, in the Node's canonical slot form (`#id` / `.class`
-        // / key), taken from the pending attribute insertion order.
-        $authorOrder = [];
-        foreach (array_keys($this->state->session->pendingAttributes) as $name) {
-            $authorOrder[] = $name === 'id' ? '#id' : ($name === 'class' ? '.class' : (string)$name);
-        }
-        $this->applyPendingContainerAttributes($div);
-        // Storage stays class-first (the type class leads; the core renderer
-        // emits it that way). But the type class polluted the recorded order,
-        // so restore the author's SOURCE order for extensions and fmt (#304).
-        // A type class with no authored class slot is not added to the order;
-        // the extension serializer appends it after the ordered attributes.
-        $div->setAttributeOrder($authorOrder);
-        $this->state->session->pendingAttributes = [];
-        $this->state->session->pendingAttributeSpan = null;
-        $this->state->session->pendingAttributeOrder = [];
-
-        $body = $this->collectColonFenceBody($lines, $start, $fenceLength, true);
-        $innerLines = $body['lines'];
-        $innerLineMap = $body['lineMap'];
-        $i = $start + $body['consumed'];
-
-        // Parse inner content as blocks (track line offset for nested content)
-        $previousOffset = $this->state->session->lineOffset;
-        $this->state->session->lineOffset = $previousOffset + $start + 1;
-        $this->parseColonBlocks($div, $innerLines, $innerLineMap, $start, $body['lineMapBase'] ?? 0);
-        // A dangling attribute line belongs to this container and dies at its
-        // boundary. Letting the pending state escape attached it to the next
-        // outer block (carve#1028).
-        $this->endContainerAttributeScope();
-        $this->state->session->lineOffset = $previousOffset;
-
-        // (Pending block attributes were already applied before the
-        // opener's own attributes above, per PART 9 §15 precedence.)
-        $parent->appendChild($div);
-
-        return $i - $start;
-    }
-
-    /**
-     * Whether the parser is currently inside a `::: figure` composite-figure
-     * body. Groups do not nest (PART 9 §4c): while this is non-zero a bare
-     * figure opener at ANY depth builds a generic container instead.
-     */
-    protected int $figureGroupDepth = 0;
-
-    private function applyPendingContainerAttributes(Node $node): void
-    {
-        foreach ($this->state->session->pendingAttributes as $name => $value) {
-            if ($name === 'class') {
-                if (!is_array($this->state->session->pendingAttributes['class'])) {
-                    $this->state->session->pendingAttributes['class'] = [$this->state->session->pendingAttributes['class']];
-                }
-                foreach ((array)$value as $class) {
-                    $node->appendClass($class);
-                }
-            } else {
-                $node->setAttribute($name, $value);
-            }
-        }
-    }
-
-    /**
-     * Parse a bare `::: figure` fence into a FigureGroup (PART 9 §4c).
-     *
-     * The body parses under the unchanged inner rules - the existing caption
-     * pass already forms the Figure panels inside - and the GROUP caption is
-     * not consumed here: the `^ ` line after the closing fence reaches
-     * tryParseCaption() like any other caption slot, which is what gives it
-     * the shared one-blank-line allowance for free.
-     *
-     * @param \MarkupCarve\Carve\Node\Node $parent
-     * @param array<string> $lines
-     * @param int $start
-     * @param int $fenceLength
-     */
-    protected function parseFigureGroup(Node $parent, array $lines, int $start, int $fenceLength): int
-    {
-        $group = new FigureGroup();
-
-        // Leading block-attribute lines are the group's only attribute source
-        // (the opener is bare by definition); author source order is recorded
-        // for the formatter, exactly as for a div.
-        $authorOrder = [];
-        foreach (array_keys($this->state->session->pendingAttributes) as $name) {
-            $authorOrder[] = $name === 'id' ? '#id' : ($name === 'class' ? '.class' : (string)$name);
-        }
-        $this->applyPendingContainerAttributes($group);
-        $group->setAttributeOrder($authorOrder);
-        $this->state->session->pendingAttributes = [];
-        $this->state->session->pendingAttributeSpan = null;
-        $this->state->session->pendingAttributeOrder = [];
-
-        $body = $this->collectColonFenceBody($lines, $start, $fenceLength, true);
-        $innerLines = $body['lines'];
-        $innerLineMap = $body['lineMap'];
-        $i = $start + $body['consumed'];
-
-        $previousOffset = $this->state->session->lineOffset;
-        $this->state->session->lineOffset = $previousOffset + $start + 1;
-        $this->figureGroupDepth++;
-        try {
-            $this->parseColonBlocks($group, $innerLines, $innerLineMap, $start, $body['lineMapBase'] ?? 0);
-        } finally {
-            $this->figureGroupDepth--;
-        }
-        // A dangling attribute line belongs to this container and dies at its
-        // boundary, exactly as in tryParseDiv() (carve#1028).
-        $this->endContainerAttributeScope();
-        $this->state->session->lineOffset = $previousOffset;
-
-        $parent->appendChild($group);
-
-        return $i - $start;
-    }
-
-    /**
-     * Try to parse a fenced block quote: a colon fence whose type token is a
-     * bare `>`. A second SPELLING of the block quote, not a second block - the
-     * body is ordinary block content and the node is the one a `>` prefix
-     * produces, with `fenced` recording which spelling was authored so the
-     * canonical writer can write it back (markup-carve/carve#1718).
-     *
-     * @param \MarkupCarve\Carve\Node\Node $parent
-     * @param array<string> $lines
-     * @param int $start
-     */
-    protected function tryParseQuoteBlock(Node $parent, array $lines, int $start): ?int
-    {
-        $line = $lines[$start];
-        // The separator is a SPACE, as it is for the line block and the
-        // hard-break block: the marker after it selects the block, so PART 7
-        // makes the slot a marker separator rather than padding.
-        if (preg_match('/^(?<fence>:{3,}) +>[ \t]*$/', $line, $matches) !== 1) {
-            return null;
-        }
-
-        $fenceLength = strlen($matches['fence']);
-        $quote = new BlockQuote();
-        $quote->setFenced(true);
-        $this->applyPendingAttributes($quote);
-
-        $body = $this->collectColonFenceBody($lines, $start, $fenceLength, true);
-        $innerLines = $body['lines'];
-        $innerLineMap = $body['lineMap'];
-        $i = $start + $body['consumed'];
-
-        $previousOffset = $this->state->session->lineOffset;
-        $this->state->session->lineOffset = $previousOffset + $start + 1;
-        $this->parseColonBlocks($quote, $innerLines, $innerLineMap, $start, $body['lineMapBase'] ?? 0);
-        $this->endContainerAttributeScope();
-        $this->state->session->lineOffset = $previousOffset;
-
-        $parent->appendChild($quote);
-
-        return $i - $start;
-    }
-
-    /**
-     * Try to parse a local hard-break container (`::: \`).
-     *
-     * Unlike `::: |` line blocks, this parses ordinary block content and only
-     * upgrades soft breaks in direct paragraph children. Nested blocks keep their
-     * normal soft-break behavior.
-     *
-     * @param \MarkupCarve\Carve\Node\Node $parent
-     * @param array<string> $lines
-     * @param int $start
-     */
-    protected function tryParseHardBreaksBlock(Node $parent, array $lines, int $start): ?int
-    {
-        $line = $lines[$start];
-        // The separator is a SPACE, like every other colon-fence opener: the
-        // backslash after it is what selects this block, so PART 7 makes the
-        // slot a marker separator rather than padding (carve-php#941).
-        if (preg_match('/^(?<fence>:{3,}) +\\\\[ \t]*$/', $line, $matches) !== 1) {
-            return null;
-        }
-
-        $fenceLength = strlen($matches['fence']);
-        $div = new Div();
-        $div->addClass('hardbreaks');
-        // The attribute line is authored BEFORE the sigil fence. Merge it
-        // through the same leading-attribute path as other blocks so its class
-        // values and attrs.order stay ahead of the structural `hardbreaks`
-        // class. Adding the values one by one reversed both facts.
-        $div->mergeLeadingAttributes($this->state->session->pendingAttributes, $this->state->session->pendingAttributeOrder);
-        $this->state->session->pendingAttributes = [];
-        $this->state->session->pendingAttributeSpan = null;
-        $this->state->session->pendingAttributeOrder = [];
-
-        $body = $this->collectColonFenceBody($lines, $start, $fenceLength, true);
-        $innerLines = $body['lines'];
-        $innerLineMap = $body['lineMap'];
-        $i = $start + $body['consumed'];
-
-        $previousOffset = $this->state->session->lineOffset;
-        $this->state->session->lineOffset = $previousOffset + $start + 1;
-        $this->parseColonBlocks($div, $innerLines, $innerLineMap, $start, $body['lineMapBase'] ?? 0);
-        $this->endContainerAttributeScope();
-        $this->state->session->lineOffset = $previousOffset;
-
-        $this->convertDirectParagraphSoftBreaksToHardBreaks($div);
-        $parent->appendChild($div);
-
-        return $i - $start;
-    }
-
-    protected function convertDirectParagraphSoftBreaksToHardBreaks(Div $div): void
-    {
-        foreach ($div->getChildren() as $child) {
-            if (!$child instanceof Paragraph) {
-                continue;
-            }
-
-            foreach ($child->getChildren() as $index => $inline) {
-                if ($inline instanceof SoftBreak) {
-                    $hardBreak = new HardBreak();
-                    $hardBreak->setPos($inline->getPos());
-                    $child->replaceChild($index, $hardBreak);
-                }
-            }
-        }
-    }
-
-    /**
-     * Collect a colon-fence body. Reparsed container bodies track nested colon
-     * fences as a stack. All bodies skip closed verbatim/comment spans before
-     * considering a colon closer.
-     *
-     * @param array<string> $lines
-     * @param int $start
-     * @param int $fenceLength
-     * @param bool $nestingAware
-     *
-     * @return array{lines: list<string>, lineMap: array<int, int>, consumed: int, closed: bool, lineMapBase?: int}
-     */
-    protected function collectColonFenceBody(array $lines, int $start, int $fenceLength, bool $nestingAware): array
-    {
-        $index = null;
-        $base = $this->state->frame->colonFenceBase;
-        if ($nestingAware && $this::class === self::class && $this->fencedBlockParser::class === FencedBlockParser::class) {
-            $index = $this->state->frame->colonFenceIndex ??= new ColonFenceIndex();
-            $end = $index->ends[$base + $start] ?? null;
-            if ($end !== null && $end - $base <= count($lines) && $end - $base > $start) {
-                $localEnd = $end - $base;
-                $closed = $localEnd < count($lines);
-                $body = array_values(array_slice($lines, $start + 1, $localEnd - $start - 1));
-
-                return [
-                    'lines' => $body,
-                    'lineMap' => $this->state->frame->currentLineMap ?? [],
-                    'lineMapBase' => $this->state->frame->currentLineMapBase + $start + 1,
-                    'consumed' => $localEnd - $start + (int)$closed,
-                    'closed' => $closed,
-                ];
-            }
-        }
-        $openings = [$start];
-        $innerLines = [];
-        $innerLineMap = [];
-        $stack = [$fenceLength];
-        $columns = [IndentationHelper::getLeadingColumns($lines[$start])];
-        $literal = [!$nestingAware];
-        $i = $start + 1;
-        $count = count($lines);
-        $closed = false;
-
-        while ($i < $count) {
-            $codeIndent = 0;
-            $unclosedCode = $nestingAware ? $this->fencedBlockParser->parseCodeFenceOpener($lines[$i]) : null;
-            // A plain line before a fence-shaped line in a closed line block
-            // leaves that later run to the box. Probe the shifted run only in
-            // this shape, so ordinary indented runs keep their paragraph read.
-            $plainLead = $nestingAware && $unclosedCode === null
-                && preg_match('/^[ \t]+(?:`{3,}|~{3,})/', $lines[$i]) === 1
-                && $this->closedNestedLiteralBeforeFence($innerLines, true);
-            if ($plainLead) {
-                $codeIndent = IndentationHelper::getLeadingColumns($lines[$i]);
-                if ($codeIndent > 0) {
-                    $unclosedCode = $this->fencedBlockParser->parseCodeFenceOpener(
-                        IndentationHelper::stripLeadingColumns($lines[$i], $codeIndent),
-                    );
-                }
-            }
-            $boxColumn = $unclosedCode === null ? null : $this->authoredColumnOf($start, $lines[$start]);
-            $nextColumn = $unclosedCode === null || !isset($lines[$i + 1])
-                ? null : $this->authoredColumnOf($i + 1, $lines[$i + 1]);
-            if (
-                $nestingAware && $unclosedCode !== null
-                && $boxColumn !== null && $nextColumn !== null
-                && (
-                    $nextColumn > $boxColumn
-                    || ($nextColumn === $boxColumn
-                        && $this->fencedBlockParser->isDivFenceCloser($lines[$i + 1], $fenceLength))
-                )
-                && (($codeIndent === 0 && ($this->closedNestedLiteralBeforeFence($innerLines)
-                    || ($innerLines === [] && $boxColumn > 0)))
-                    || $codeIndent > 0)
-                && !$this->hasCodeFenceCloserAhead($lines, $i, $unclosedCode['char'], $unclosedCode['length'])
-            ) {
-                for (; $i < $count; $i++) {
-                    $authoredColumn = $this->authoredColumnOf($i, $lines[$i]);
-                    if (
-                        $authoredColumn !== null
-                        && !IndentationHelper::isBlankLine($lines[$i])
-                        && (
-                            $authoredColumn < $boxColumn
-                            || ($authoredColumn === $boxColumn
-                                && $this->fencedBlockParser->isDivFenceCloser($lines[$i], $fenceLength))
-                        )
-                    ) {
-                        break;
-                    }
-                    $innerLines[] = IndentationHelper::stripLeadingColumns($lines[$i], $codeIndent);
-                    $innerLineMap[] = $this->sourceLineFor($i);
-                }
-                if (
-                    $i < $count && $this->fencedBlockParser->isDivFenceCloser($lines[$i], $fenceLength)
-                    && $this->authoredColumnOf($i, $lines[$i]) === $boxColumn
-                ) {
-                    continue;
-                }
-
-                break;
-            }
-            $skippedTo = $this->appendOpaqueColonFenceSpan($lines, $i, $innerLines, $innerLineMap)
-                ?? (end($literal) ? $this->appendIndentedLiteralRunSpan($lines, $i, $innerLines, $innerLineMap) : null);
-            if ($skippedTo !== null) {
-                $i = $skippedTo;
-
-                continue;
-            }
-
-            $currentLine = $lines[$i];
-            $bare = $this->isBareColonFence($currentLine, $colonLength);
-            $column = $bare ? IndentationHelper::getLeadingColumns($currentLine, (int)end($columns) + 1) : 0;
-            $atBase = !$this->state->frame->hostedColonFences || $column === 0 || $column === end($columns);
-            if ($bare && $colonLength === end($stack) && $atBase) {
-                array_pop($stack);
-                array_pop($columns);
-                array_pop($literal);
-                $opening = array_pop($openings);
-                if ($index !== null && $opening !== null) {
-                    $index->ends[$base + $opening] = $base + $i;
-                }
-                if ($stack === []) {
-                    $i++;
-                    $closed = true;
-
-                    break;
-                }
-
-                $innerLines[] = $currentLine;
-                $innerLineMap[] = $this->sourceLineFor($i);
-                $i++;
-
-                continue;
-            }
-
-            if ($nestingAware && !end($literal)) {
-                $opener = $this->fencedBlockParser->parseDivFenceOpener($currentLine);
-                if ($opener !== null && (!$bare || $atBase)) {
-                    $columns[] = IndentationHelper::getLeadingColumns($currentLine);
-                    $literal[] = $opener['className'] === '|';
-                    $stack[] = $opener['length'];
-                    $openings[] = $i;
-                }
-            }
-
-            $innerLines[] = $currentLine;
-            $innerLineMap[] = $this->sourceLineFor($i);
-            $i++;
-        }
-
-        if ($index !== null && !$closed) {
-            foreach ($openings as $opening) {
-                $index->ends[$base + $opening] = $base + $i;
-            }
-        }
-
-        return [
-            'lines' => $innerLines,
-            'lineMap' => $innerLineMap,
-            'consumed' => $i - $start,
-            'closed' => $closed,
-        ];
-    }
-
-    /**
-     * @param list<string> $innerLines
-     * @param bool $plainLead
-     */
-    private function closedNestedLiteralBeforeFence(array $innerLines, bool $plainLead = false): bool
-    {
-        $last = $innerLines[count($innerLines) - 1] ?? '';
-        $column = IndentationHelper::getLeadingColumns($last);
-        if ($column === 0) {
-            return false;
-        }
-        for ($i = count($innerLines) - 2; $i >= 0; $i--) {
-            $line = $innerLines[$i];
-            if (IndentationHelper::getLeadingColumns($line) >= $column) {
-                continue;
-            }
-            $trimmed = ltrim($line, " \t");
-            $marker = $this->listParser->parseListItemMarker($trimmed);
-            $offset = $marker === null ? null : $this->listParser->markerContentOffset($trimmed);
-            $literal = $marker === null ? null : $this->fencedBlockParser->parseDivFenceOpener($marker['content']);
-
-            $closed = $offset !== null && $literal !== null && $literal['className'] === '|'
-                && IndentationHelper::getLeadingColumns($line) + $offset === $column
-                && $this->fencedBlockParser->isDivFenceCloser(
-                    IndentationHelper::stripLeadingColumns($last, $column),
-                    $literal['length'],
-                );
-            if (!$closed || !$plainLead) {
-                return $closed;
-            }
-            $first = ltrim($innerLines[$i + 1] ?? '', " \t");
-
-            // A closer, comment or fence is not a plain payload lead.
-            return $first !== ''
-                && !str_starts_with($first, '%%')
-                && !$this->fencedBlockParser->isDivFenceCloser($first, $literal['length'])
-                && $this->fencedBlockParser->parseCodeFenceOpener($first) === null
-                && $this->fencedBlockParser->parseRawBlockOpener($first) === null;
-        }
-
-        return false;
-    }
-
-    /**
-     * @param \MarkupCarve\Carve\Node\Node $parent
-     * @param list<string> $lines
-     * @param array<int, int> $lineMap
-     * @param int $start
-     * @param int $lineMapBase
-     */
-    private function parseColonBlocks(Node $parent, array $lines, array $lineMap, int $start, int $lineMapBase = 0): void
-    {
-        if ($lineMapBase !== 0 && $this->nestingDepth >= self::MAX_NESTING_DEPTH) {
-            $lineMap = array_map(static fn (int $index): int => $lineMap[$lineMapBase + $index] ?? -1, array_keys($lines));
-            $lineMapBase = 0;
-        }
-        $saved = $this->pendingColonView;
-        $index = $this->state->frame->colonFenceIndex;
-        $this->pendingColonView = $index === null ? null : [
-            'index' => $index,
-            'base' => $this->state->frame->colonFenceBase + $start + 1,
-            'lineMapBase' => $lineMapBase,
-        ];
-        try {
-            $this->parseBlocks($parent, $lines, 0, $lineMap);
-        } finally {
-            $this->pendingColonView = $saved;
-        }
-    }
-
-    /**
-     * @param array<string> $lines
-     * @param int $start
-     * @param list<string> $innerLines
-     * @param list<int> $innerLineMap
-     */
-    protected function appendOpaqueColonFenceSpan(array $lines, int $start, array &$innerLines, array &$innerLineMap): ?int
-    {
-        $line = $lines[$start];
-        $count = count($lines);
-        $fenceChar = null;
-        $fenceLength = 0;
-
-        $rawFenceInfo = $this->fencedBlockParser->parseRawBlockOpener($line);
-        if (
-            $rawFenceInfo !== null
-            && $this->hasCodeFenceCloserAhead($lines, $start, $rawFenceInfo['fence'][0], $rawFenceInfo['length'])
-        ) {
-            $fenceChar = $rawFenceInfo['fence'][0];
-            $fenceLength = $rawFenceInfo['length'];
-        } else {
-            $codeFenceInfo = $this->fencedBlockParser->parseCodeFenceOpener($line);
-            if (
-                $codeFenceInfo !== null
-                && $this->hasCodeFenceCloserAhead($lines, $start, $codeFenceInfo['char'], $codeFenceInfo['length'])
-            ) {
-                $fenceChar = $codeFenceInfo['char'];
-                $fenceLength = $codeFenceInfo['length'];
-            }
-        }
-
-        if ($fenceChar !== null) {
-            for ($i = $start; $i < $count; $i++) {
-                $innerLines[] = $lines[$i];
-                $innerLineMap[] = $this->sourceLineFor($i);
-                if ($i > $start && $this->fencedBlockParser->isCodeFenceCloser($lines[$i], $fenceChar, $fenceLength)) {
-                    return $i + 1;
-                }
-            }
-
-            return $count;
-        }
-
-        $commentInfo = $this->fencedBlockParser->parseFencedCommentOpener($line);
-        if ($commentInfo === null || !$this->hasClosingCommentFenceAhead($line, $lines, $start)) {
-            return null;
-        }
-
-        for ($i = $start; $i < $count; $i++) {
-            $innerLines[] = $lines[$i];
-            $innerLineMap[] = $this->sourceLineFor($i);
-            if ($i > $start && $this->fencedBlockParser->isFencedCommentCloserAnyColumn($lines[$i], $commentInfo['length'])) {
-                return $i + 1;
-            }
-        }
-
-        return $count;
-    }
-
-    /**
-     * A fence-shaped run indented in a literal body pairs with the next run of
-     * its kind at any column, and the pair shields the colon runs between.
-     *
-     * @param array<string> $lines
-     * @param int $start
-     * @param list<string> $innerLines
-     * @param list<int> $innerLineMap
-     */
-    private function appendIndentedLiteralRunSpan(array $lines, int $start, array &$innerLines, array &$innerLineMap): ?int
-    {
-        $text = ltrim($lines[$start], " \t");
-        if ($text === $lines[$start]) {
-            return null;
-        }
-        $opener = $this->fencedBlockParser->parseRawBlockOpener($text)
-            ?? $this->fencedBlockParser->parseCodeFenceOpener($text);
-        if ($opener === null) {
-            return null;
-        }
-        $char = $opener['char'] ?? $opener['fence'][0];
-        if (!$this->codeCloserPossible($this->fenceCloserIndex($lines)['code'], $char, $opener['length'], $start)) {
-            return null;
-        }
-        $count = count($lines);
-        for ($i = $start; $i < $count; $i++) {
-            $innerLines[] = $lines[$i];
-            $innerLineMap[] = $this->sourceLineFor($i);
-            if ($i > $start && $this->fencedBlockParser->isCodeFenceCloser(ltrim($lines[$i], " \t"), $char, $opener['length'])) {
-                return $i + 1;
-            }
-        }
-
-        return $count;
-    }
-
-    protected function isBareColonFence(string $line, ?int &$length = null): bool
-    {
-        if (preg_match('/^(:+)[ \t]*$/', $line, $m) !== 1 || strlen($m[1]) < 3) {
-            return false;
-        }
-
-        $length = strlen($m[1]);
-
-        return true;
-    }
-
-    /**
-     * Whether a code fence opened at `$openIndex` (with the given fence char and
-     * length) has a matching closer on a later line. Used to decide whether a
-     * raw ``` =format opener really forms a closed verbatim region -- an
-     * UNCLOSED raw fence is paragraph text (inline code), not a block that
-     * should hide following ::: div closers from the closer-lookahead scans.
-     *
-     * @param array<string> $lines
-     * @param int $openIndex
-     * @param string $fenceChar
-     * @param int $fenceLength
-     */
-    protected function hasCodeFenceCloserAhead(array $lines, int $openIndex, string $fenceChar, int $fenceLength): bool
-    {
-        if (
-            $this->fencedBlockParser::class === FencedBlockParser::class
-            && ($fenceChar === '`' || $fenceChar === '~')
-            && $fenceLength >= 3
-        ) {
-            return $this->codeCloserPossible($this->fenceCloserIndex($lines, true)['code'], $fenceChar, $fenceLength, $openIndex);
-        }
-
-        $count = count($lines);
-        for ($j = $openIndex + 1; $j < $count; $j++) {
-            if ($this->fencedBlockParser->isCodeFenceCloser($lines[$j], $fenceChar, $fenceLength)) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**
@@ -3823,1322 +3450,31 @@ class BlockParser
      */
     protected function tryParseBlockQuote(Node $parent, array $lines, int $start): ?int
     {
-        return $this->quotesBuilder()->tryParseBlockQuote($parent, $lines, $start);
-    }
-
-    /**
-     * @param \MarkupCarve\Carve\Node\Block\ListBlock $list
-     * @param array<string> $lines
-     * @param int $i
-     * @param int $count
-     * @param int $baseIndent
-     * @param int $contentIndent
-     */
-    private function attachListContinuation(ListBlock $list, array $lines, int $i, int $count, int $baseIndent, int $contentIndent): ?int
-    {
-        $lastItem = $this->listParser->getLastListItem($list);
-        if ($lastItem === null) {
-            return null;
-        }
-
-        [$next, $attached, $lineMap] = $this->usesLegacyTrailingHook('collectListContinuationBlock')
-            ? $this->collectListContinuationBlock($lines, $i + 1, $count, $baseIndent)
-            : $this->collectListContinuationAtColumn($lines, $i + 1, $count, $baseIndent, $contentIndent);
-        if ($attached !== []) {
-            $this->parseItemBlocks($lastItem, $attached, $lineMap);
-        }
-
-        return $next;
-    }
-
-    /**
-     * @param array<string> $lines
-     * @param int $i
-     * @param int $baseIndent The item's marker column.
-     * @param int $contentIndent
-     */
-    private function indentedContinuationOpensBlock(
-        array $lines,
-        int $i,
-        int $baseIndent,
-        int $contentIndent,
-    ): bool {
-        $line = IndentationHelper::stripLeadingColumns($lines[$i], $contentIndent);
-        $trimmed = ltrim($line, " \t");
+        $line = $lines[$start];
+        $lead = $line[2] ?? '';
         if (
-            $trimmed !== $line
-            && $this->listParser->parseListItemMarker($trimmed) === null
-            && $this->lineOpensBlockForLooseness($trimmed)
+            str_starts_with($line, '> ')
+            && ($lead >= 'A' && $lead <= 'Z' || $lead >= 'a' && $lead <= 'z')
+            && static::class === self::class
+            && $parent::class === Document::class
+            && !$this->collectWarnings
+            && !$this->strictMode
+            && !$this->state->source->trackPositions
+            && !$this->state->source->trackSourceLines
+            && $this->state->session->pendingAttributes === []
+            && $this->state->session->pendingAttributeOrder === []
+            && $this->state->session->pendingAttributeSpan === null
+            && IndentationHelper::isBlankLine($lines[$start + 1] ?? '')
         ) {
-            $line = $trimmed;
+            $quote = new BlockQuote();
+            $this->parseBlocks($quote, [substr($line, 2)], 0, [$this->sourceLineFor($start)]);
+            $this->endContainerAttributeScope();
+            $parent->appendChild($quote);
+
+            return 1;
         }
 
-        if (!$this->lineOpensBlockForLooseness($line)) {
-            return false;
-        }
-
-        // Invisible lines do not separate two paragraphs. A `%%%` span is one of
-        // them, and the scan starts past its CLOSER: its payload is still not
-        // mistaken for the second paragraph, and the paragraph behind the closer
-        // now reaches the question (corpus 517, document 4). An opener with no
-        // closer has no line behind it - every line below is payload - so the
-        // scan starts past the end and the list stays tight, which is what the
-        // oracle reads for that shape at either column.
-        if ($this->isInvisibleOrAttributeLine($line)) {
-            $commentFence = $this->fencedBlockParser->parseFencedCommentOpener($line);
-            $from = $commentFence === null
-                ? $i
-                : $this->commentSpanEndForLooseness($lines, $i, $commentFence['length'], $baseIndent, $contentIndent);
-            $next = $this->firstVisibleLineAfterInvisible($lines, $from, $baseIndent, $contentIndent);
-
-            return $next === null || $this->lineOpensBlockForLooseness($next);
-        }
-
-        return true;
-    }
-
-    /**
-     * @param \MarkupCarve\Carve\Node\Node $parent
-     * @param array<string> $lines
-     * @param int $start
-     */
-    protected function tryParseList(Node $parent, array $lines, int $start): ?int
-    {
-        return $this->listsBuilder()->tryParseList($parent, $lines, $start);
-    }
-
-    /**
-     * Parse ONE CHUNK of a list item's block stream.
-     *
-     * An item's body is not always a single stream: the continuation collector
-     * stops at a nested marker reaching the item's content column so the list
-     * parser can own the sub-list, which splits the same item across two calls
-     * here. So a chunk end is NOT an item end, and the pending-attribute run
-     * survives it - see endContainerAttributeScope() for where the run really
-     * ends.
-     *
-     * @param \MarkupCarve\Carve\Node\Node $item
-     * @param array<string> $lines
-     * @param array<int, int>|null $lineMap
-     * @param int|null $leadNestedColumn
-     * @param array<int, true>|null $authoredBaseEligible
-     */
-    protected function parseItemBlocks(
-        Node $item,
-        array $lines,
-        ?array $lineMap = null,
-        ?array $authoredBaseEligible = null,
-        ?int $leadNestedColumn = null,
-    ): void {
-        $this->listsBuilder()->parseItemBlocks($item, $lines, $lineMap, $authoredBaseEligible, $leadNestedColumn);
-    }
-
-    /**
-     * Would a container body's rebase pass MOVE any line of `$rendered`?
-     *
-     * @param string $rendered
-     *
-     * @return bool
-     */
-    public function bodyRebaseWouldMoveALine(string $rendered): bool
-    {
-        return $this->listsBuilder()->bodyRebaseWouldMoveALine($rendered);
-    }
-
-        /**
-         * @param array<string> $lines
-         * @param array<int, true>|null $eligible
-         * @param int|null $leadNestedColumn
-         * @param bool $includeSublists
-         * @param bool $skipOpaqueAtMinimum
-         * @param bool $skipOnlyClosedOpaqueAtMinimum
-         * @param bool $absorbLeadNoteBody Let a note at the start of a collected
-         *
-         * @return array<string>
-         */
-    private function rebaseOverindentedItemBlocks(
-        array $lines,
-        ?array $eligible = null,
-        ?int $leadNestedColumn = null,
-        bool $includeSublists = false,
-        bool $skipOpaqueAtMinimum = true,
-        bool $skipOnlyClosedOpaqueAtMinimum = false,
-        bool $absorbLeadNoteBody = false,
-    ): array {
-        return $this->listsBuilder()->rebaseOverindentedItemBlocks($lines, $eligible, $leadNestedColumn, $includeSublists, $skipOpaqueAtMinimum, $skipOnlyClosedOpaqueAtMinimum, $absorbLeadNoteBody);
-    }
-
-    private function endContainerAttributeScope(): void
-    {
-        $this->listsBuilder()->endContainerAttributeScope();
-    }
-
-    /**
-     * Is the bottom block of a marker line's content a lone `+`?
-     *
-     * `* +` is the outer item's content and the CONTINUATION MARKER one level
-     * in, exactly as `- - # H` is a heading two levels in. The peel is what
-     * PART 1 S4 asks for - a list item is decided by the block inside it - and
-     * this is the same question {@see self::isContinuationMarker()} answers for
-     * a line that carries no marker of its own.
-     */
-    protected function leadBottomIsContinuationMarker(string $content): bool
-    {
-        $offset = 0;
-        while (($nextOffset = $this->listParser->markerContentOffset($content, $offset)) !== null) {
-            $offset = $nextOffset;
-        }
-        $rest = substr($content, $offset);
-
-        return $rest === ltrim($rest, " \t") && $this->isContinuationMarker($rest);
-    }
-
-    /**
-     * Does the marker lead's bottom block open a code, raw, or verse fence?
-     *
-     * Asked of the same text {@see self::leadBottomIsContinuationMarker()} asks
-     * of - the lead with every nested marker peeled off - because that is the
-     * block the lines below the column would join. `- ``` x` opens a fence for
-     * the INNER item, and a fence test anchored at column 0 of the whole lead
-     * cannot see it past the marker.
-     *
-     * No closer lookahead: a fence at an item's block start opens
-     * unconditionally and runs to the end of its container.
-     */
-    protected function leadBottomOpensFence(string $content): bool
-    {
-        $rest = $content;
-        while (($offset = $this->listParser->markerContentOffset($rest)) !== null) {
-            $rest = substr($rest, $offset);
-        }
-
-        if ($rest !== ltrim($rest, " \t")) {
-            return false;
-        }
-
-        return $this->fencedBlockParser->parseCodeFenceOpener($rest) !== null
-            || $this->fencedBlockParser->parseRawBlockOpener($rest) !== null
-            || $this->parseLineBlockOpener($rest) !== null;
-    }
-
-    /**
-     * A marker-lead item's nested lead fence and its closer, as
-     * `[nested content column, closer index in $itemLines]`.
-     *
-     * The dedent gate distinguishes a finished nested fence from a paragraph
-     * still open below its closer (markup-carve/carve#2895).
-     *
-     * Null where the lead has no nested marker, where its innermost content is
-     * not a code fence or raw block, or where no closer stands at the nested
-     * content column.
-     *
-     * @param array<string> $itemLines The item's collected lines, lead first.
-     *
-     * @return array{0: int, 1: int}|null
-     */
-    protected function nestedLeadFenceClosure(array $itemLines): ?array
-    {
-        $rest = (string)($itemLines[0] ?? '');
-        $column = 0;
-        while (($offset = $this->listParser->markerContentOffset($rest)) !== null) {
-            $rest = substr($rest, $offset);
-            $column += $offset;
-        }
-
-        if ($column === 0 || $rest !== ltrim($rest, " \t")) {
-            return null;
-        }
-
-        $opener = $this->fencedBlockParser->parseRawBlockOpener($rest)
-            ?? $this->fencedBlockParser->parseCodeFenceOpener($rest);
-        if ($opener === null) {
-            return null;
-        }
-
-        /** @var string $char */
-        $char = $opener['char'] ?? $opener['fence'][0];
-        /** @var int $length */
-        $length = $opener['length'];
-
-        for ($k = 1, $n = count($itemLines); $k < $n; $k++) {
-            if (
-                IndentationHelper::getLeadingColumns($itemLines[$k]) === $column
-                && $this->fencedBlockParser->isCodeFenceCloser(ltrim($itemLines[$k], " \t"), $char, $length)
-            ) {
-                return [$column, $k];
-            }
-        }
-
-        return null;
-    }
-
-    /**
-     * @param \MarkupCarve\Carve\Parser\NestedLeadFenceState $state
-     * @param array<string> $itemLines
-     */
-    protected function advanceNestedLeadFenceState(NestedLeadFenceState $state, array $itemLines): void
-    {
-        if (!$state->initialized) {
-            if ($itemLines === []) {
-                return;
-            }
-            $state->initialized = true;
-            $rest = (string)($itemLines[0] ?? '');
-            while (($offset = $this->listParser->markerContentOffset($rest)) !== null) {
-                $rest = substr($rest, $offset);
-                $state->column += $offset;
-            }
-            if ($state->column > 0 && $rest === ltrim($rest, " \t")) {
-                $opener = $this->fencedBlockParser->parseRawBlockOpener($rest)
-                    ?? $this->fencedBlockParser->parseCodeFenceOpener($rest);
-                if ($opener !== null) {
-                    $state->char = $opener['char'] ?? $opener['fence'][0];
-                    $state->length = $opener['length'];
-                }
-            }
-        }
-        if ($state->length === 0) {
-            return;
-        }
-
-        for ($n = count($itemLines); $state->nextLine < $n; $state->nextLine++) {
-            $line = $itemLines[$state->nextLine];
-            if (!$state->closed) {
-                if (
-                    IndentationHelper::getLeadingColumns($line) === $state->column
-                    && $this->fencedBlockParser->isCodeFenceCloser(ltrim($line, " \t"), $state->char, $state->length)
-                ) {
-                    $state->closed = true;
-                }
-
-                continue;
-            }
-            if (!IndentationHelper::isBlankLine($line)) {
-                $state->onlyBlankBelow = false;
-            }
-            $state->trailing = $this->advanceTrailingState(
-                $state->trailing,
-                IndentationHelper::stripLeadingColumns($line, $state->column),
-                true,
-            );
-        }
-    }
-
-    /**
-     * Does a marker-lead item's lead end in a code fence or raw block that has
-     * SEEN ITS CLOSER at the nested item's own content column?
-     *
-     * The fold arm of markup-carve/carve#2734. A lead with no nested marker
-     * answers no: the block is then the item's own, and the spec gives a
-     * flush-left line below it to the document.
-     *
-     * @param array<string> $itemLines The item's collected lines, lead first.
-     */
-    protected function nestedLeadEndsInAClosedFence(array $itemLines): bool
-    {
-        $closure = $this->nestedLeadFenceClosure($itemLines);
-        if ($closure === null) {
-            return false;
-        }
-
-        // A BLOCK BELOW THE CLOSER ANSWERS FOR ITSELF. The closed fence is only
-        // the lead's LAST block while nothing but blank lines follow it, and an
-        // open paragraph there is §10's question rather than this one's.
-        for ($k = $closure[1] + 1, $n = count($itemLines); $k < $n; $k++) {
-            if (!IndentationHelper::isBlankLine($itemLines[$k])) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    /**
-     * Is a paragraph still open in the nested lead, below a fence that has seen
-     * its closer?
-     *
-     * PART 9 §10 lazy continuation, which carve#2734 leaves alone because it
-     * already governs this member of the family. The closed fence above the
-     * paragraph is what hid it: the trailing-block tracker reads this stream one
-     * container out, so it takes the nested closer for a second opener and every
-     * line below it for fence content (markup-carve/carve-php#2903).
-     *
-     * Answered by running the tracker over the lead's OWN lines below the
-     * closer, dedented by the nested content column, rather than by
-     * re-deciding what an open paragraph is. A blank line closes the paragraph
-     * there as it does anywhere, which is why a blank before the flush-left
-     * line needs no case of its own.
-     *
-     * @param array<string> $itemLines The item's collected lines, lead first.
-     */
-    protected function nestedLeadParagraphOpenBelowAClosedFence(array $itemLines): bool
-    {
-        $closure = $this->nestedLeadFenceClosure($itemLines);
-        if ($closure === null) {
-            return false;
-        }
-
-        [$column, $closerIndex] = $closure;
-        $state = new TrailingBlockState();
-        for ($k = $closerIndex + 1, $n = count($itemLines); $k < $n; $k++) {
-            $state = $this->advanceTrailingState(
-                $state,
-                IndentationHelper::stripLeadingColumns($itemLines[$k], $column),
-                true,
-            );
-        }
-
-        return $state->openParagraph;
-    }
-
-    /**
-     * The line with a {@see self::LAZY_FRAME} removed, if it carries one.
-     */
-    protected static function stripLazyFrame(string $line): string
-    {
-        return BlockGrammar::stripLazyFrame($line);
-    }
-
-    /**
-     * Did a continuation marker attach nothing BECAUSE OF THE COLUMN RULE?
-     *
-     * Distinguishes the two ways an attach comes back empty. Nothing following
-     * at all leaves an empty first-block item, which is a document in its own
-     * right; a follower at some other column means the marker reached past a
-     * line that belongs to whichever container its own column names (SS17 L3,
-     * carve#1436), and the ordinary collector has to be given the chance to
-     * claim it.
-     *
-     * @param int $index
-     * @param int $count
-     * @param array<string> $lines
-     */
-    protected function continuationMarkerHasIndentedFollower(int $index, int $count, array $lines): bool
-    {
-        if ($index >= $count) {
-            return false;
-        }
-        $line = $lines[$index] ?? null;
-        if ($line === null || IndentationHelper::isBlankLine($line)) {
-            return false;
-        }
-
-        return !$this->continuationAttachesAtColumnZero($index);
-    }
-
-    protected function continuationAttachesAtColumnZero(int $index): bool
-    {
-        $sourceLine = $this->sourceLineFor($index);
-        if ($sourceLine < 0) {
-            return true;
-        }
-        $line = $this->state->source->sourceLines[$sourceLine] ?? null;
-        if ($line === null) {
-            return true;
-        }
-        $rest = $line;
-        while (preg_match('/^[ \t]*>[ \t]?/', $rest, $m) === 1) {
-            $rest = substr($rest, strlen($m[0]));
-        }
-
-        return $rest === ltrim($rest, " \t");
-    }
-
-    protected function isContinuationMarker(string $line): bool
-    {
-        return rtrim($line, StringUtil::WHITESPACE_CHARS) === '+';
-    }
-
-    /**
-     * Does the `+` on view line $index sit at $column in the SOURCE?
-     *
-     * The quote's lines arrive already stripped of the enclosing item's
-     * indentation, so a marker written one column left of the quote's own
-     * marker is spelled exactly like one written at it (CARVE-P9-031,
-     * carve-php#2470). Only the source line still carries the distinction.
-     * A line the source never had keeps the old, column-blind answer.
-     */
-    protected function markerSitsAtColumn(int $index, int $column): bool
-    {
-        $sourceLine = $this->sourceLineFor($index);
-        $sourceText = $this->state->source->sourceLines[$sourceLine] ?? null;
-        if ($sourceText === null) {
-            return true;
-        }
-
-        return IndentationHelper::getLeadingColumns($sourceText) === $column;
-    }
-
-    /**
-     * @param array<string> $lines
-     * @param bool $columnZeroCode
-     *
-     * @return array{comment: array<int, int>, colon: array<int, int>, code: array<string, array{runs: array<int, int>, lastAtLeast: array<int, int>}>}
-     */
-    private function fenceCloserIndex(array $lines, bool $columnZeroCode = false): array
-    {
-        return $this->continuationsMapper()->fenceCloserIndex($lines, $columnZeroCode);
-    }
-
-    /**
-     * @param array<string, array{runs: array<int, int>, lastAtLeast: array<int, int>}> $index
-     * @param int $after
-     * @param int $length
-     * @param string $char
-     */
-    private function codeCloserPossible(array $index, string $char, int $length, int $after): bool
-    {
-        return $this->continuationsMapper()->codeCloserPossible($index, $char, $length, $after);
-    }
-
-    /**
-     * @param array<string> $lines
-     * @param int $i Index of the first line after the `+` marker.
-     * @param int $count Total line count.
-     * @param (callable(string): bool)|null $endsAtSibling Names a sibling of this container, or null.
-     *
-     * @return array{0: int, 1: array<string>, 2: array<int>}
-     */
-    private function attachedFlushLeftBlock(array $lines, int $i, int $count, ?callable $endsAtSibling = null): array
-    {
-        return $this->continuationsMapper()->attachedFlushLeftBlock($lines, $i, $count, $endsAtSibling);
-    }
-
-    /**
-     * @param array<string> $lines
-     * @param callable|null $transform
-     * @param callable $isBoundary
-     * @param int $count
-     * @param int $i
-     *
-     * @return array{0: int, 1: array<string>, 2: array<int, int>}
-     */
-    private function collectAttachedBlock(array $lines, int $i, int $count, callable $isBoundary, ?callable $transform = null): array
-    {
-        return $this->continuationsMapper()->collectAttachedBlock($lines, $i, $count, $isBoundary, $transform);
-    }
-
-    /**
-     * Advance a list item's own comment-fence tracker over ONE collected line.
-     *
-     * Null means no comment fence is open; an int is the EXACT delimiter width
-     * that closes the open one, because a longer opener nests shorter fences
-     * (PART 9 §28).
-     *
-     * AN OPENER WITH NO CLOSER AHEAD OPENS NOTHING and must not latch this
-     * tracker: §28 gives it no block, and latching it would run the item to end
-     * of input. That is the whole reason this lives beside
-     * `advanceTrailingBlockState()` instead of inside it - the shared tracker
-     * sees one line and cannot ask the question. `lastCommentFenceIndex()`
-     * answers it from a width -> last-index map built once per line set, so a
-     * document full of unclosable openers with DISTINCT widths costs one pass
-     * rather than one scan per opener.
-     *
-     * @param int|null $openLength The width currently open, or null.
-     * @param string $line The collected line, already dedented.
-     * @param array<string> $lines The raw line set, for the closer lookahead.
-     * @param int $index The RAW index this line sits at.
-     */
-    protected function advanceItemCommentFence(?int $openLength, string $line, array $lines, int $index): ?int
-    {
-        if ($openLength !== null) {
-            return $this->fencedBlockParser->isFencedCommentCloserAnyColumn($line, $openLength) ? null : $openLength;
-        }
-
-        $info = $this->fencedBlockParser->parseFencedCommentOpenerAnyColumn($line);
-        // STRICTLY AFTER. The opener is itself a line of its own width, so a
-        // `>=` here lets it count as its own closer and every unterminated
-        // `%%% x` opens a span that runs to end of input - which is the exact
-        // latch this lookahead exists to prevent.
-        if ($info === null || $this->lastCommentFenceIndex($lines, $info['length']) <= $index) {
-            return null;
-        }
-
-        return $info['length'];
-    }
-
-    /**
-     * The content column of the definition body an item's collected run is
-     * currently inside, or null when it is inside none.
-     *
-     * @param int|null $openColumn
-     * @param string $line
-     */
-    protected function advanceItemDefinitionBody(?int $openColumn, string $line): ?int
-    {
-        // A NEW BODY REPLACES THE OPEN ONE. Its separator sets a fresh column,
-        // so an entry whose two bodies are written apart does not measure the
-        // second against the first.
-        if (preg_match(self::DEFINITION_BODY_PATTERN, $line, $m) === 1) {
-            return self::DEFINITION_MARKER_WIDTH + strlen($m[1]);
-        }
-
-        if ($openColumn === null) {
-            return null;
-        }
-
-        // A TERM ENDS THE BODY ABOVE IT. The definition list stays open, but
-        // the entry it opens has no body yet, so there is no body column for a
-        // following blank to sit inside.
-        if (preg_match(self::DEFINITION_TERM_LINE_PREFIX, $line) === 1) {
-            return null;
-        }
-
-        if (IndentationHelper::isBlankLine($line)) {
-            return $openColumn;
-        }
-
-        return IndentationHelper::getLeadingColumns($line, $openColumn) >= $openColumn
-            ? $openColumn
-            : null;
-    }
-
-    /**
-     * Does the definition body open at `$openColumn` continue BELOW this blank?
-     *
-     * Asked at the blank rather than after it, because whether the blank is
-     * INSIDE the body or AFTER it is decided by the immediate next line. A
-     * second blank ends the body. Inside, its run carries across (PART 1 S4);
-     * after, the blank ends the item's run exactly as it did before there was
-     * a body to ask about - and it is that second answer §17 L1 needs, because
-     * a blank separating two of the ITEM's blocks loosens the list.
-     *
-     * Getting this wrong in the permissive direction is not a near-miss: it
-     * turns every below-column payload from a loose item's second block into a
-     * tight item's lazy continuation, which is a change to documents this
-     * ticket is not about.
-     *
-     * @param array<string> $lines
-     * @param int $index Index of the blank line.
-     * @param int $count
-     * @param int $contentIndent The item's content column, which the body's own
-     *   column is measured from.
-     * @param int $openColumn
-     */
-    protected function definitionBodyContinuesPastBlank(
-        array $lines,
-        int $index,
-        int $count,
-        int $contentIndent,
-        int $openColumn,
-    ): bool {
-        $after = $index + 1 < $count ? $lines[$index + 1] : null;
-        if ($after === null || IndentationHelper::isBlankLine($after)) {
-            return false;
-        }
-
-        $bodyColumn = $contentIndent + $openColumn;
-
-        return IndentationHelper::getLeadingColumns($after, $bodyColumn) >= $bodyColumn;
-    }
-
-    /**
-     * The attached run's block KIND, once its first visible line is known.
-     *
-     * Three answers, because §17 L3's boundary needs exactly three and not a
-     * per-construct table:
-     *
-     *  - `self::ATTACHED_PENDING` - nothing visible yet. An ATTRIBUTE LINE, a
-     *    comment or a definition leaves the run here: none of them is a block
-     *    §17 L3 could be counting, and an attribute is the leading edge of the
-     *    block still to come (corpus 325, `+` / `{.x}` / `> q` attaches the
-     *    quote WITH its attribute).
-     *  - `self::ATTACHED_PARAGRAPH` - anything that opens no block. Its extent
-     *    is §10's: it runs until an INTERRUPTING line.
-     *  - `self::ATTACHED_SPANNING` - a quote, a list, a table, a fenced body.
-     *    Each has a multi-line extent of its own, and the collectors' existing
-     *    boundary tests already end it (a dedent, a sibling marker, another
-     *    `+`, a blank). Asking anything more of it cut a table between its rows
-     *    (corpus 88-3) and a quote between its lines (corpus 327-4).
-     *
-     * @param string $line
-     * @param array<string> $lines
-     * @param int $index
-     */
-    protected function attachedBlockKind(string $line, array $lines, int $index): string
-    {
-        if ($this->isInvisibleOrAttributeLine($line)) {
-            return self::ATTACHED_PENDING;
-        }
-        // A REGISTERED MATCHER'S BLOCK IS SPANNING, whatever it looks like.
-        // `isBlockElementStart()` knows the BUILT-IN openers only, so a block
-        // added through `addBlockPattern()` / `addBlockMatcher()` classified as
-        // a paragraph and the run then ended on the first block-shaped line in
-        // its body - the matcher was handed its opener alone and never fired.
-        // An extension's block has an extent this file cannot compute, so it is
-        // left to the collectors' own container boundaries, exactly as it was
-        // before there was an extent test at all.
-        if ($this->blockMatchers !== [] && $this->matchesRegisteredBlockOpener($lines, $index)) {
-            return self::ATTACHED_SPANNING . ':extension';
-        }
-
-        if (!$this->isBlockElementStart($line, $lines, $index)) {
-            return self::ATTACHED_PARAGRAPH;
-        }
-
-        return self::ATTACHED_SPANNING . ':' . $this->spanningConstruct($line);
-    }
-
-    /**
-     * Which multi-line construct a block-opening line belongs to.
-     *
-     * The tag exists to answer ONE question - "is this line more of the block
-     * already attached, or the start of a different one?" - so it is as coarse
-     * as that question needs and no finer. A quote's second `>` line, a table's
-     * second row and a list's second marker are all block-opening lines by
-     * every predicate this file has, and all three CONTINUE the block above
-     * them rather than beginning a second one.
-     *
-     * The empty string is "not one of these", which is what a heading, a
-     * thematic break or ordinary prose gets - none of them can continue
-     * anything, so none of them ever matches an attached construct.
-     *
-     * @param string $line
-     */
-    protected function spanningConstruct(string $line): string
-    {
-        if ($this->blockQuoteLineContent($line) !== null) {
-            return 'quote';
-        }
-        if ($this->listParser->parseListItemMarker($line) !== null) {
-            return 'list';
-        }
-        // A CONTINUATION ROW IS MORE TABLE, not a new one. `isTableRow()` reads
-        // only the ordinary `|`-led form, so `+ c | d |` returned no construct
-        // at all - and the row above it leaves no open paragraph, so the run
-        // ended between a table and the row that merges into it and the
-        // continuation came back as literal text.
-        if ($this->tableParser->isTableRow($line) || $this->tableParser->isContinuationRow($line)) {
-            return 'table';
-        }
-        if (preg_match(self::DEFINITION_TERM_LINE_PATTERN, $line) === 1) {
-            return 'definition';
-        }
-
-        return '';
-    }
-
-    /**
-     * Would a REGISTERED matcher claim a block starting on this line?
-     *
-     * Asked with a SCRATCH parent, the pattern `indexHeadingsFromStructure()`
-     * already uses one level up: a matcher is a black box that reports how many
-     * lines it consumes, so there is no way to ask about its extent except to
-     * run it, and running it into a throwaway node keeps the real tree
-     * untouched. `addBlockPattern()` callbacks append to the parent they are
-     * handed, so they append to the scratch; `addBlockMatcher()` returns its
-     * node to the dispatcher, which appends it here and nowhere else.
-     *
-     * The pending-attribute pair is saved and restored for the same reason it
-     * is around {@see self::wrappedBlockAttributeLength()} - a matcher that
-     * consumed an attribute line must not leave the run's state changed.
-     *
-     * @param array<string> $lines
-     * @param int $start
-     */
-    protected function matchesRegisteredBlockOpener(array $lines, int $start): bool
-    {
-        $savedSpan = $this->state->session->pendingAttributeSpan;
-        $savedAttributes = $this->state->session->pendingAttributes;
-        $savedOrder = $this->state->session->pendingAttributeOrder;
-        if ($this::class === self::class) {
-            $this->state->session->pendingAttributes = [];
-            $this->state->session->pendingAttributeOrder = [];
-        }
-        try {
-            return $this->tryBlockMatchers(new Document(), $lines, $start) !== null;
-        } finally {
-            $this->state->session->pendingAttributeSpan = $savedSpan;
-            $this->state->session->pendingAttributes = $savedAttributes;
-            $this->state->session->pendingAttributeOrder = $savedOrder;
-        }
-    }
-
-    /**
-     * @param string $kind
-     * @param string $line
-     * @param array<string> $lines
-     * @param int $index
-     * @param \MarkupCarve\Carve\Parser\TrailingBlockState $trailingState
-     */
-    private function trailingBlockHasEndedCore(string $kind, string $line, array $lines, int $index, TrailingBlockState $trailingState): bool
-    {
-        return $this->continuationsMapper()->trailingBlockHasEndedCore($kind, $line, $lines, $index, $trailingState);
-    }
-
-    /**
-     * Collect the flush-left block attached by a list continuation marker.
-     *
-     * @param array<string> $lines All lines being parsed.
-     * @param int $i Index of the first line after the `+` marker.
-     * @param int $count Total line count.
-     * @param int $baseIndent The list's base column.
-     *
-     * @return array{0: int, 1: array<string>, 2: array<int, int>}
-     */
-    protected function collectListContinuationBlock(array $lines, int $i, int $count, int $baseIndent): array
-    {
-        return $this->collectListContinuationAtColumn($lines, $i, $count, $baseIndent, null);
-    }
-
-    /**
-     * @param array<string> $lines
-     * @param int $i
-     * @param int $count
-     * @param int $baseIndent
-     * @param int|null $contentIndent
-     *
-     * @return array{0: int, 1: array<string>, 2: array<int, int>}
-     */
-    private function collectListContinuationAtColumn(array $lines, int $i, int $count, int $baseIndent, ?int $contentIndent): array
-    {
-        $trailingState = new TrailingBlockState();
-        $attachedKind = self::ATTACHED_PENDING;
-        $pendingThrough = -1;
-        [$i, $attached, $attachedRawLineMap] = $this->collectAttachedBlock(
-            $lines,
-            $i,
-            $count,
-            function (string $line, int $index) use (&$trailingState, &$attachedKind, &$pendingThrough, $lines, $baseIndent, $contentIndent): bool {
-                $lineIndent = IndentationHelper::getLeadingColumns($line, $baseIndent + 1);
-                $trimmed = ltrim($line, " \t");
-                if (
-                    IndentationHelper::isBlankLine($line)
-                    // The attached block starts at document column zero even
-                    // when its marker sits in an indented list.
-                    || ($lineIndent < $baseIndent
-                        && ($this->listParser->parseListItemMarker($trimmed) !== null
-                            || $this->isContinuationMarker($trimmed)))
-                    || ($lineIndent === $baseIndent
-                        && $trailingState->fence === null
-                        && ($this->listParser->parseListItemMarker($trimmed) !== null || $this->isContinuationMarker($trimmed)))
-                ) {
-                    return true;
-                }
-                if (
-                    $attachedKind === self::ATTACHED_PARAGRAPH
-                    && $contentIndent !== null
-                    && $lineIndent > $baseIndent
-                    && IndentationHelper::getLeadingColumns($line, $contentIndent) < $contentIndent
-                    && $trailingState->fence === null
-                    && $this->isReferenceDefinitionLine($trimmed)
-                    && !$this->usesLegacyTrailingHook('attachedBlockHasEnded')
-                ) {
-                    return true;
-                }
-                // An unmarked indented line continues the open quoted
-                // paragraph. Its block-shaped text is not a new block here.
-                if (
-                    !($trailingState->quoteParagraph && $lineIndent > $baseIndent)
-                    && $this->trailingBlockHasEnded($attachedKind, $trimmed, $lines, $index, $trailingState)
-                ) {
-                    return true;
-                }
-                $content = IndentationHelper::stripLeadingColumns($line, $baseIndent);
-                $attachedKind = $this->advanceAttachedKind($attachedKind, $pendingThrough, $trimmed, $lines, $index);
-                $trailingState = $this->advanceTrailingState($trailingState, $content);
-
-                return false;
-            },
-            static fn (string $line): string => IndentationHelper::stripLeadingColumns($line, $baseIndent),
-        );
-        $attachedLineMap = array_map(fn (int $raw): int => $this->sourceLineFor($raw), $attachedRawLineMap);
-
-        return [$i, $attached, $attachedLineMap];
-    }
-
-    /**
-     * @param \MarkupCarve\Carve\Parser\TrailingBlockState $state
-     * @param string $line
-     *
-     * @return \MarkupCarve\Carve\Parser\TrailingBlockState
-     */
-    private function advanceFootnoteBodyFenceState(TrailingBlockState $state, string $line): TrailingBlockState
-    {
-        return $this->continuationsMapper()->advanceFootnoteBodyFenceState($state, $line);
-    }
-
-    /**
-     * @param string $line
-     * @param int $contentIndent
-     * @param \MarkupCarve\Carve\Parser\TrailingBlockState $trailingState
-     */
-    private function blankLineResidue(string $line, int $contentIndent, TrailingBlockState $trailingState): string
-    {
-        return $this->continuationsMapper()->blankLineResidue($line, $contentIndent, $trailingState);
-    }
-
-    /**
-     * @param array<string> $lines All lines being parsed.
-     * @param int $i Index of the first line after the marker line.
-     * @param int $count Total line count.
-     * @param int $baseIndent The list's base column.
-     * @param int $contentIndent The item's content column.
-     * @param array<string> $itemLines Collected item lines, appended in place.
-     * @param array<int, int> $itemLineMap Source-line map, appended in place.
-     * @param \MarkupCarve\Carve\Parser\TrailingBlockState $trailingState
-     * @param bool $leadIsBareContinuationMarker
-     * @param array<int, true> $authoredBaseEligible
-     * @param int|null $unclosedFenceBase
-     *
-     * @return array{0: int, 1: \MarkupCarve\Carve\Parser\TrailingBlockState}
-     */
-    private function collectPlainContinuationCore(
-        array $lines,
-        int $i,
-        int $count,
-        int $baseIndent,
-        int $contentIndent,
-        array &$itemLines,
-        array &$itemLineMap,
-        TrailingBlockState $trailingState,
-        bool $leadIsBareContinuationMarker = false,
-        array &$authoredBaseEligible = [],
-        ?int &$unclosedFenceBase = null,
-    ): array {
-        return $this->continuationsMapper()->collectPlainContinuationCore($lines, $i, $count, $baseIndent, $contentIndent, $itemLines, $itemLineMap, $trailingState, $leadIsBareContinuationMarker, $authoredBaseEligible, $unclosedFenceBase);
-    }
-
-    /**
-     * Length of a wrapped attribute block beginning in an item's normalized
-     * content stream, or null when the brace run is ordinary text.
-     *
-     * @param string $first
-     * @param array<string> $lines
-     * @param int $index
-     * @param int $count
-     * @param int $contentIndent
-     */
-    protected function wrappedItemAttributeLength(
-        string $first,
-        array $lines,
-        int $index,
-        int $count,
-        int $contentIndent,
-    ): ?int {
-        if (!str_starts_with($first, '{') || $this->isBlockAttributeLine($first)) {
-            return null;
-        }
-
-        $probe = [$first];
-        for ($i = $index; $i < $count; $i++) {
-            $line = $lines[$i];
-            if (
-                IndentationHelper::isBlankLine($line)
-                || IndentationHelper::getLeadingColumns($line, $contentIndent + 1) < $contentIndent
-            ) {
-                break;
-            }
-            $content = IndentationHelper::stripLeadingColumns($line, $contentIndent);
-            $probe[] = $content;
-            if (str_contains($content, '}')) {
-                break;
-            }
-        }
-
-        return $this->wrappedBlockAttributeLength($probe, 0);
-    }
-
-    /**
-     * @param int $nextIndent
-     * @param string $nextTrimmed
-     * @param int $baseIndent
-     * @param array<string>|null $lines
-     * @param int|null $index
-     */
-    protected function listContinuationEndsAtDedentedBlock(
-        int $nextIndent,
-        string $nextTrimmed,
-        int $baseIndent,
-        ?array $lines = null,
-        ?int $index = null,
-    ): bool {
-        return $nextIndent < $baseIndent
-            && (
-                $this->listParser->parseListItemMarker($nextTrimmed) !== null
-                || ($nextIndent === 0 && $this->flushLineEndsListContinuation($nextTrimmed, $lines, $index))
-            );
-    }
-
-    /**
-     * Does a line at the list's own column end the item's continuation?
-     *
-     * @param string $line
-     * @param array<string>|null $lines
-     * @param int|null $index
-     */
-    protected function flushLineEndsListContinuation(string $line, ?array $lines = null, ?int $index = null): bool
-    {
-        if ($this->isCaptionLine($line)) {
-            return false;
-        }
-        if ($this->isBlockAttributeLine($line)) {
-            return true;
-        }
-
-        return $this->isBlockElementStart($line, $lines, $index)
-            || $this->startsNewBlock($line, $lines, $index);
-    }
-
-    /**
-     * @param int $nextIndent
-     * @param string $nextTrimmed
-     * @param int $baseIndent
-     * @param array<string>|null $lines
-     * @param int|null $index
-     */
-    protected function listContinuationEndsAtBaseColumn(
-        int $nextIndent,
-        string $nextTrimmed,
-        int $baseIndent,
-        ?array $lines = null,
-        ?int $index = null,
-    ): bool {
-        if ($nextIndent !== $baseIndent) {
-            return false;
-        }
-
-        if ($this->listParser->parseListItemMarker($nextTrimmed) !== null || $this->isContinuationMarker($nextTrimmed)) {
-            return true;
-        }
-
-        return $baseIndent === 0
-            && $this->flushLineEndsListContinuation($nextTrimmed, $lines, $index);
-    }
-
-    /**
-     * Collect the body of a list item whose lead content (on the marker line)
-     * is itself a list marker, as a SINGLE block stream.
-     *
-     * @param array<string> $lines All lines being parsed.
-     * @param int $i Index of the first line AFTER the lead marker line.
-     * @param int $count Total line count.
-     * @param int $baseIndent The list's base column.
-     * @param int $contentIndent The item's content column.
-     * @param array<string> $itemLines Collected stream (lead marker line already present); appended in place.
-     * @param array<int, int> $itemLineMap Source-line map for $itemLines; appended in place.
-     * @param array<int, true> $authoredBaseEligible Entries this collector DEDENTED, by index; filled in place.
-     *
-     * @return int The index of the first line NOT consumed.
-     */
-    protected function collectMarkerLeadItem(
-        array $lines,
-        int $i,
-        int $count,
-        int $baseIndent,
-        int $contentIndent,
-        array &$itemLines,
-        array &$itemLineMap,
-        array &$authoredBaseEligible = [],
-    ): int {
-        // Trailing-block state over the stream, seeded with the lead marker line
-        // the caller already put there. A dedented line folds only where this
-        // says a paragraph is open, which is the same gate the plain-lead
-        // collector applies (PART 0 S4: no open paragraph, no lazy line).
-        $trailingState = new TrailingBlockState();
-        foreach ($itemLines as $seedLine) {
-            $trailingState = $this->advanceTrailingState($trailingState, $seedLine);
-        }
-        $lead = $itemLines[0] ?? '';
-        $bottom = $this->markerFreeContent(ltrim($lead, " \t"));
-        if ($bottom !== ltrim($lead, " \t") && $this->fencedBlockParser->parseDivFenceOpener($bottom) !== null) {
-            $trailingState->openParagraph = false;
-        }
-        $bareContinuationLead = $itemLines !== []
-            && $this->leadBottomIsContinuationMarker((string)$itemLines[0]);
-        $bareLeadQuoteState = null;
-        $bareLeadQuoteMemo = [];
-        $nestedFence = new NestedLeadFenceState();
-        $legacyNestedFence = $this->usesLegacyTrailingHook('nestedLeadFenceClosure')
-            || $this->usesLegacyTrailingHook('nestedLeadEndsInAClosedFence')
-            || $this->usesLegacyTrailingHook('nestedLeadParagraphOpenBelowAClosedFence');
-        $openCommentLength = null;
-        $openCommentColumn = 0;
-        while ($i < $count) {
-            $nextLine = $lines[$i];
-
-            if (IndentationHelper::isBlankLine($nextLine)) {
-                $bareLeadQuoteState = null;
-                // Keep the run for the child parser, including a fence that
-                // reaches the end of its item. The next content line still
-                // decides whether this item continues.
-                $itemLines[] = $this->blankLineResidue($nextLine, $contentIndent, $trailingState);
-                $itemLineMap[] = $this->sourceLineFor($i);
-                $trailingState = $this->advanceTrailingState($trailingState, '');
-                $i++;
-
-                continue;
-            }
-
-            $nextIndent = IndentationHelper::getLeadingColumns($nextLine, max($baseIndent, $contentIndent) + 1);
-            // A LAZY QUOTE LINE REACHES NO CONTENT COLUMN. It carries no `>`,
-            // so it extends an open paragraph and nothing else; the quote hands
-            // it down unstripped, which is the only reason its own indentation
-            // looks like it reaches this item. The plain-lead collector already
-            // asks this before dedenting - without it here, `> - - x` over an
-            // indented block opener opened the block inside the item where
-            // every other engine folds it.
-            $isBlockQuoteLazyLine = isset($this->state->session->blockQuoteLazySourceLines[$this->sourceLineFor($i)]);
-            if ($nextIndent < $contentIndent || $isBlockQuoteLazyLine) {
-                $nextTrimmed = ltrim($nextLine, " \t");
-                // A comment span's closing run is free of the column; a payload
-                // line that misses the item's prefix ends the item before the
-                // span is classified (`CARVE-P0-005`).
-                if ($openCommentLength !== null) {
-                    if (!$this->fencedBlockParser->isFencedCommentCloserAnyColumn($nextTrimmed, $openCommentLength)) {
-                        break;
-                    }
-                    $openCommentLength = null;
-                    $itemLines[] = $this->keptCommentDelimiter($nextLine);
-                    $itemLineMap[] = $this->sourceLineFor($i);
-                    $trailingState->openParagraph = false;
-                    $i++;
-
-                    continue;
-                }
-                // A sibling marker or a block opener at the base column belongs
-                // to the caller's loop, and a stream ending in a closed block
-                // has nothing to continue: both end the item.
-                // The deepest frame decides continuation after a closed fence
-                // in either host (markup-carve/carve#2895).
-                if (!$legacyNestedFence) {
-                    $this->advanceNestedLeadFenceState($nestedFence, $itemLines);
-                }
-                $lastItemLine = array_key_last($itemLines);
-                $closedNestedFence = $nextIndent === 0
-                    && $lastItemLine !== null
-                    && !IndentationHelper::isBlankLine($itemLines[$lastItemLine])
-                    && ($legacyNestedFence
-                        ? $this->nestedLeadEndsInAClosedFence($itemLines)
-                        : $nestedFence->closed && $nestedFence->onlyBlankBelow);
-                // A paragraph below the closer still takes a lazy line in the
-                // inner item (markup-carve/carve-php#2903).
-                $nestedLeadParagraphOpen = $nextIndent === 0
-                    && ($legacyNestedFence
-                        ? $this->nestedLeadParagraphOpenBelowAClosedFence($itemLines)
-                        : $nestedFence->closed && $nestedFence->trailing->openParagraph);
-                if (
-                    ((!$trailingState->openParagraph || $closedNestedFence || ($nestedFence->length > 0 && !$nestedFence->closed))
-                        && !$nestedLeadParagraphOpen
-                        && !($trailingState->afterComment && ($trailingState->nestedColumn > 0 || $trailingState->hasOpenDiv()) && $nextIndent > $baseIndent))
-                    || (!$isBlockQuoteLazyLine && $this->listContinuationEndsAtDedentedBlock($nextIndent, $nextTrimmed, $baseIndent, $lines, $i))
-                    || (!$isBlockQuoteLazyLine && $this->listContinuationEndsAtBaseColumn($nextIndent, $nextTrimmed, $baseIndent, $lines, $i))
-                ) {
-                    break;
-                }
-                // A BARE CONTINUATION MARKER LEAD FOLDS COLUMN 0 AND NOTHING
-                // ELSE (SS17 L3, carve#1436). The lead is an empty first-block
-                // item waiting for a flush-left block: the document-column-0
-                // line IS that block and has to reach the nested parse, and a
-                // line at any other column was never the marker's - it falls
-                // through to the ordinary column rules, which for a column
-                // below the item's own content column means no container holds
-                // it.
-                //
-                // Asked of the SOURCE line, because the fold below normalizes
-                // every below-column line to exactly ONE column: `* * +` over a
-                // column-0 line and over a column-1 line both arrive at the
-                // nested parse as ` x`, and by then they cannot be told apart.
-                if (
-                    $bareContinuationLead
-                    && !$this->continuationAttachesAtColumnZero($i)
-                ) {
-                    break;
-                }
-                // A DEFINITION AT THE FRAME'S BASE BELONGS TO THE ENCLOSING
-                // ITEM, exactly as it does on the plain-lead path. It is not a
-                // block element start, so neither dedent gate above ends the
-                // item over it, and folding it left `- - x` hiding a definition
-                // that `- x` hands out (markup-carve/carve#1896).
-                if (
-                    $nextIndent === 0
-                    && !$this->isBlockElementStart($nextTrimmed)
-                    && !$this->startsNewBlock($nextTrimmed)
-                    && $this->isDefinitionLineForEnclosingItem($nextTrimmed)
-                ) {
-                    break;
-                }
-                // Lazy continuation of the stream's own last paragraph. The
-                // line carries exactly ONE column instead of being dedented by
-                // the content column it never reached: below the sub-list's
-                // content column a block-shaped line is paragraph text, and the
-                // nested parse decides that from the column, so ` # H` folds as
-                // text where a flush-left `# H` would open a heading. Its OWN
-                // indentation is not enough - two columns in reached the nested
-                // list's content column and opened a list there (carve#603) -
-                // and one column can reach no content column at all.
-                //
-                // AN UNFINISHED FENCE ON THE LEAD OWNS THESE LINES INSTEAD
-                // (markup-carve/carve-php#1900, ruled on markup-carve/carve#1900).
-                // A fence at an item's block start runs to the end of its
-                // container, so a line this container folds in is the fence's
-                // body, and a closing run among them is body text because a
-                // fence's content is not re-scanned for structure. The clamp
-                // cannot say that: it leaves the line re-classifying at column
-                // 1, where the closer still closed and the body came back as a
-                // paragraph of the item ABOVE. Framed ONCE however many
-                // containers fold it, so the single strip in the body suffices.
-                // A line that continues below a closer joins the nested
-                // paragraph rather than the fence body.
-                $folded = str_starts_with($nextTrimmed, self::LAZY_FRAME)
-                    ? $nextTrimmed
-                    : ($this->leadBottomOpensFence((string)($itemLines[0] ?? '')) && !$nestedLeadParagraphOpen
-                        ? self::LAZY_FRAME . $nextTrimmed
-                        : ' ' . $nextTrimmed);
-                $itemLines[] = $folded;
-                $itemLineMap[] = $this->sourceLineFor($i);
-                // Tracked as the line the item RECEIVED, not as the source line.
-                // A framed closing run is body text, so it must not close the
-                // tracker's fence either - fed the source line, the tracker shut
-                // the fence at the closer and the run below it left the item.
-                $trailingState = $this->advanceTrailingState(
-                    $trailingState,
-                    str_starts_with($folded, self::LAZY_FRAME)
-                        ? $folded
-                        : ($this->itemFenceOpenerAt($nextTrimmed) !== null ? 'text' : $nextLine),
-                );
-                if (
-                    $bareContinuationLead
-                    && $trailingState->openParagraph
-                    && !$this->isContinuationMarker($nextTrimmed)
-                    && $this->advanceTrailingState(
-                        new TrailingBlockState(),
-                        str_starts_with($folded, self::LAZY_FRAME)
-                            ? $folded
-                            : ($this->itemFenceOpenerAt($nextTrimmed) !== null ? 'text' : $nextLine),
-                    )->openParagraph
-                ) {
-                    $bareContinuationLead = false;
-                }
-                $i++;
-
-                continue;
-            }
-
-            // The line REACHED this item's content column and was dedented by
-            // it, which is the only thing that distinguishes it from a line
-            // that reached no column at all once both arrive as one residual
-            // column. Recorded so the authored-base pass can tell them apart
-            // (markup-carve/carve#1896).
-            $stripped = IndentationHelper::stripLeadingColumns($nextLine, $contentIndent);
-            $inlineCodeCandidate = ltrim($stripped, " \t");
-            $inlineCodeOpener = $trailingState->openParagraph && !$trailingState->hasLiteralDiv()
-                && str_starts_with($inlineCodeCandidate, '````')
-                ? $this->fencedBlockParser->parseCodeFenceOpener($inlineCodeCandidate)
-                : null;
-            $inlineCodeWithoutCloser = $inlineCodeOpener !== null && strlen($inlineCodeOpener['fence']) >= 4 && $inlineCodeOpener['info'] !== ''
-                && !$this->continuationsMapper()->sourceFenceCloserInView($lines, $i, $inlineCodeOpener, $nextIndent);
-            $authoredBaseEligible[count($itemLines)] = true;
-            $itemLines[] = $stripped;
-            $itemLineMap[] = $this->sourceLineFor($i);
-            // AT OR PAST the content column, the same reading the plain-lead
-            // collector uses: an invisible block here ends the paragraph under
-            // it (carve-php#1866).
-            $inCommentSpan = $openCommentLength !== null;
-            if ($inCommentSpan || $trailingState->fence === null) {
-                $openCommentLength = $this->advanceItemCommentFence($openCommentLength, $stripped, $lines, $i);
-                if (!$inCommentSpan) {
-                    if ($openCommentLength !== null) {
-                        $openCommentColumn = IndentationHelper::getLeadingColumns($stripped);
-                    }
-                } elseif (
-                    $openCommentLength !== null
-                    && IndentationHelper::getLeadingColumns($stripped, $openCommentColumn + 1) < $openCommentColumn
-                ) {
-                    // Payload below the opener's own column: no span formed.
-                    $openCommentLength = null;
-                    $inCommentSpan = false;
-                }
-            }
-            if ($inCommentSpan && !$trailingState->hasLiteralDiv()) {
-                // Opaque payload, or the closer that travels with its opener.
-                $trailingState->openParagraph = false;
-            } elseif ($inlineCodeWithoutCloser || isset($this->state->session->blockQuoteInlineFenceSourceLines[$this->sourceLineFor($i)])) {
-                $trailingState = $this->advanceTrailingState($trailingState, 'x', true);
-            } else {
-                $trailingState = $trailingState->hasLiteralDiv()
-                    ? $this->continuationsMapper()->advanceLiteralStateWithSourceFenceLookahead($trailingState, $stripped, $lines, $i, $contentIndent)
-                    : $this->advanceTrailingState($trailingState, $stripped, true);
-            }
-            if (
-                !$inCommentSpan && !$inlineCodeWithoutCloser
-                && $trailingState->fence === null
-                && !$trailingState->hasLiteralDiv()
-                && str_starts_with(ltrim($stripped, " \t"), '[^')
-                && preg_match(self::FOOTNOTE_DEFINITION_PATTERN, ltrim($stripped, " \t")) === 1
-                && IndentationHelper::getLeadingColumns($nextLine) >= $contentIndent + self::FOOTNOTE_BODY_COLUMN
-            ) {
-                $trailingState->openParagraph = false;
-            }
-            if ($bareContinuationLead) {
-                $claimLine = ltrim($stripped, " \t");
-                $claimOpen = $this->advanceTrailingState(new TrailingBlockState(), $claimLine, true)->openParagraph;
-                $quoteWidth = ContainerPrefix::quoteMarkerWidth($claimLine, 0);
-                if ($quoteWidth !== null) {
-                    $bareLeadQuoteState ??= BlockQuoteBuilder::initialBlockQuoteLazyState();
-                    $this->quotesBuilder()->trackBlockQuoteLazyState(
-                        substr($claimLine, $quoteWidth),
-                        $bareLeadQuoteState,
-                        $lines,
-                        $i,
-                        $bareLeadQuoteMemo,
-                    );
-                    $claimOpen = $bareLeadQuoteState['paragraphOpen'];
-                } else {
-                    $bareLeadQuoteState = null;
-                }
-                if ($trailingState->openParagraph && $claimOpen && !$this->leadBottomIsContinuationMarker($claimLine)) {
-                    $bareContinuationLead = false;
-                }
-            }
-            $i++;
-        }
-
-        if (count($itemLines) > 1) {
-            $lead = $itemLines[0];
-            $offset = $this->listParser->innermostMarkerContentOffset($lead) ?? 0;
-            $bottom = substr($lead, $offset);
-            $emptyFence = $this->fencedBlockParser->parseCodeFenceOpener($bottom) !== null
-                || $this->fencedBlockParser->parseRawBlockOpener($bottom) !== null;
-            if ($emptyFence) {
-                foreach ($itemLines as $index => $line) {
-                    if ($index > 0 && !IndentationHelper::isBlankLine($line)) {
-                        $emptyFence = false;
-
-                        break;
-                    }
-                }
-            }
-            if ($emptyFence) {
-                $itemLines = [$lead];
-                $itemLineMap = [$itemLineMap[0]];
-            }
-        }
-
-        return $i;
-    }
-
-    /**
-     * Compatibility hook for a colon opener on an item's marker line.
-     * The source-view parameters remain available to parser subclasses.
-     *
-     * Used to keep a marker-line opener and its item-owned continuation lines
-     * in one block stream so the div/admonition parser captures its body.
-     *
-     * @param string $itemContent
-     * @param array<string> $lines
-     * @param int $i
-     * @param int $count
-     * @param int $contentIndent
-     */
-    protected function leadColonFenceHasBodyAtContentColumn(
-        string $itemContent,
-        array $lines,
-        int $i,
-        int $count,
-        int $contentIndent,
-    ): bool {
-        return $this->fencedBlockParser->parseDivFenceOpener($itemContent) !== null;
+        return $this->quotesBuilder()->tryParseBlockQuote($parent, $lines, $start);
     }
 
     /**
@@ -5358,9 +3694,6 @@ class BlockParser
         if (IndentationHelper::getLeadingColumns($lines[$ahead], $bodyColumn) >= $bodyColumn) {
             return $ahead;
         }
-        if ($allowContinuationMarker && preg_match('/^\+[ \t]*$/', $lines[$ahead]) === 1) {
-            return $ahead;
-        }
 
         return null;
     }
@@ -5396,12 +3729,13 @@ class BlockParser
         $count = count($lines);
 
         $bodyLines = [$content];
+        $termScan = null;
         $commentSpan = new CollectedCommentSpan();
         $bodyLineMap = [$this->sourceLineFor($start)];
         if (
             trim($content, " \t") === '+' && isset($lines[$i])
             && !IndentationHelper::isBlankLine($lines[$i])
-            && $this->continuationAttachesAtColumnZero($i)
+            && $this->continuationFollowerIsEligible($i)
         ) {
             [$end, $attached, $attachedLineMap] = $this->attachedFlushLeftBlock(
                 $lines,
@@ -5421,8 +3755,16 @@ class BlockParser
         // (CARVE-P11-016, PART 9 section 24 C5).
         $trailingState = $this->advanceFootnoteBodyFenceState(new TrailingBlockState(), $content);
         $retainedBelowComment = false;
-        while ($i < $count) {
-            $nextLine = $lines[$i];
+        $footnoteColumn = new IndentedContainerColumn(self::FOOTNOTE_BODY_COLUMN);
+        foreach (
+            IndentedContainerCollector::admissions(
+                $lines,
+                $i,
+                $count,
+                $footnoteColumn,
+            ) as $admission
+        ) {
+            $nextLine = $admission['line'];
             if (IndentationHelper::isBlankLine($nextLine)) {
                 $retainedBelowComment = false;
                 // A BLANK RUN continues the footnote when the body resumes
@@ -5455,7 +3797,17 @@ class BlockParser
             // Form B: a `+` continuation marker plus its attached flush-left
             // block (ends at a blank line, another `+`, or the next footnote
             // definition) - the same rebase the footnote body reader uses.
-            if (preg_match('/^\+[ \t]*$/', $nextLine)) {
+            $footnoteMarker = trim($nextLine, " \t") === '+';
+            $markerDecision = $footnoteMarker
+                ? $this->state->session->continuationMarkerDecision($this->state->source, $this->listParser, $this->sourceLineFor($i))
+                : null;
+            if (
+                $markerDecision !== null
+                && (new IndentedContainerColumn(self::FOOTNOTE_BODY_COLUMN))->ownsContinuation($markerDecision, 'footnote')
+            ) {
+                if (!$this->continuationFollowerIsEligible($i + 1)) {
+                    break;
+                }
                 $i++;
                 // ...AND THE NOTE ENDS WHERE A COMMENT ENDS IT
                 // (markup-carve/carve#1814). The gate below decides
@@ -5468,9 +3820,6 @@ class BlockParser
                 // before any extent is measured. The `+` is consumed
                 // either way, so the enclosing parse resumes on the
                 // line the marker did not take.
-                if (!$this->continuationAttachesAtColumnZero($i)) {
-                    break;
-                }
                 [$i, $attached, $attachedLineMap] = $this->attachedFlushLeftBlock(
                     $lines,
                     $i,
@@ -5501,16 +3850,36 @@ class BlockParser
             // placement depends on is left alone. carve-js#1666 and
             // carve-rs#1575 measure the same floor from the marker they were
             // written at.
-            $authoredFloor = $this->footnoteBodyDepth > 0
-                ? $this->authoredFootnoteBodyFloor($start, $lines[$start])
-                : null;
+            $authoredFloor = $parent->getType() === 'list_item' && $start === 0
+                ? null : $this->authoredFootnoteBodyFloor($start, $lines[$start]);
             $authoredNext = $this->authoredColumnOf($i, $nextLine);
-            $reaches = $authoredFloor === null || $authoredNext === null
-                ? IndentationHelper::getLeadingColumns($nextLine, self::FOOTNOTE_BODY_COLUMN) >= self::FOOTNOTE_BODY_COLUMN
-                : $authoredNext >= $authoredFloor;
+            $containerColumn = new IndentedContainerColumn(self::FOOTNOTE_BODY_COLUMN, $authoredFloor);
+            $reaches = $containerColumn->classify($nextLine, $authoredNext) === 'content';
             if ($reaches) {
                 $retainedBelowComment = false;
-                $bodyLine = IndentationHelper::stripLeadingColumns($nextLine, self::FOOTNOTE_BODY_COLUMN);
+                $bodyLine = $containerColumn->strip($nextLine);
+                // A marker at the column folds into the body's open paragraph
+                // (§10 I2) and opens no item, so it joins that line and leaves
+                // the next line measured against the body.
+                $lastBodyKey = array_key_last($bodyLines);
+                if (
+                    $bodyLines[$lastBodyKey] !== ''
+                    && IndentationHelper::getLeadingColumns($bodyLine) === 0
+                    && $trailingState->openParagraph
+                    && $trailingState->nestedColumn === 0
+                    && $trailingState->fence === null
+                    && !$trailingState->hasOpenDiv()
+                    && !$trailingState->absorbingFence
+                    && !$trailingState->inTable
+                    && !$trailingState->nestedListSeen
+                    && $this->listParser->parseListItemMarker($bodyLine) !== null
+                    && !$this->definitionsBuilder()->bodyTermIsOpen($bodyLines, $termScan, $lines, $i)
+                ) {
+                    $bodyLines[$lastBodyKey] .= "\n" . $bodyLine;
+                    $i++;
+
+                    continue;
+                }
                 $bodyLines[] = $bodyLine;
                 $bodyLineMap[] = $this->sourceLineFor($i);
                 $trailingState = $this->advanceFootnoteBodyFenceState($trailingState, $bodyLine);
@@ -5518,7 +3887,7 @@ class BlockParser
             } elseif (
                 // A COMMENT INSIDE A SPAN THE BODY ALREADY HOLDS IS NOT "A
                 // COMMENT BELOW THE COLUMN" (markup-carve/carve#2488).
-                // {@see self::linesLeaveACommentSpanOpen()}
+                // {@see self::collectedLinesLeaveACommentSpanOpen()}
                 $this->isCommentLineOrFence(ltrim($nextLine, " \t"))
                 && $this->collectedLinesLeaveACommentSpanOpen($bodyLines, $commentSpan)
             ) {
@@ -5527,7 +3896,24 @@ class BlockParser
                 $bodyLineMap[] = $this->sourceLineFor($i);
                 $trailingState = $this->advanceFootnoteBodyFenceState($trailingState, $bodyLine);
                 $i++;
-            } elseif ($trailingState->openParagraph && $this->isCommentLineOrFence(ltrim($nextLine, " \t"))) {
+            } elseif (
+                preg_match('/^[ \t]+%%(?!%)/', $nextLine) === 1
+                && ($this->definitionsBuilder()->bodyTermIsOpen($bodyLines, $termScan, $lines, $i)
+                    || preg_match('/^::[ \t]/', ltrim($bodyLines[0] ?? '', " \t")) === 1)
+            ) {
+                // The note's term keeps the comment's line break.
+                $bodyLines[] = ' ' . ltrim($nextLine, " \t");
+                $bodyLineMap[] = $this->sourceLineFor($i);
+                $retainedBelowComment = true;
+                $i++;
+            } elseif (
+                !($parent->getType() === 'list_item'
+                    && $authoredNext !== null
+                    && $authoredNext < ($this->authoredFootnoteBodyFloor($start, $line) ?? 0)
+                    && preg_match('/^%%(?!%)/', ltrim($this->state->source->sourceLines[$this->sourceLineFor($i)] ?? '', " \t")) !== 1)
+                && ($trailingState->openParagraph || $trailingState->inFootnoteBody)
+                && $this->isCommentLineOrFence(ltrim($nextLine, " \t"))
+            ) {
                 $holder = new Document();
                 $consumed = $this->tryParseFencedComment($holder, $lines, $i)
                     ?? $this->tryParseComment($holder, $lines, $i) ?? 1;
@@ -5535,7 +3921,8 @@ class BlockParser
                     break;
                 }
                 for ($end = $i + $consumed; $i < $end; $i++) {
-                    $bodyLines[] = ltrim($lines[$i], " \t");
+                    $bodyLines[] = $consumed > 1
+                        ? $this->keptCommentDelimiter($lines[$i]) : ltrim($lines[$i], " \t");
                     $bodyLineMap[] = $this->sourceLineFor($i);
                 }
                 $trailingState->openParagraph = false;
@@ -5544,7 +3931,6 @@ class BlockParser
                 $retainedBelowComment
                 && (IndentationHelper::getLeadingColumns($nextLine) > 0
                     || !$this->startsInterruptingBlock(ltrim($nextLine, " \t"), $lines, $i))
-                && !$this->fencedBlockParser->isCodeFenceHead(ltrim($nextLine, " \t"), 0)
             ) {
                 $bodyLine = ltrim($nextLine, " \t");
                 $bodyLines[] = $bodyLine;
@@ -5583,6 +3969,29 @@ class BlockParser
                 'lines' => $bodyLines,
                 'lineMap' => $bodyLineMap,
             ];
+        } elseif ($this->state->session->discoveringDefinitions && array_key_exists($key, $this->state->session->footnotes)) {
+            $bodyLines = $this->footnoteBodyDefinitionReach(
+                $this->rebaseOverindentedItemBlocks(
+                    $bodyLines,
+                    array_fill_keys(array_keys($bodyLines), true),
+                    includeSublists: true,
+                ),
+            );
+            foreach ($bodyLines as $bodyIndex => $bodyLine) {
+                $definition = $this->referenceDefinitionExtractor->matchDefinitionLine($bodyLine);
+                if ($definition === null) {
+                    continue;
+                }
+                $sourceLine = $bodyLineMap[$bodyIndex] ?? $this->sourceLineFor($start);
+                $this->state->session->references[LabelKey::normalize($definition['label'])] = new ReferenceDefinition(
+                    $definition['url'],
+                    $definition['attrs'],
+                    $sourceLine,
+                    $definition['title'],
+                    false,
+                    $definition['label'],
+                );
+            }
         }
 
         return $i - $start;
@@ -5597,7 +4006,6 @@ class BlockParser
     protected function tryParseReferenceDefinition(array $lines, int $start): ?int
     {
         $line = $lines[$start];
-
         // A definition-shaped lazy line in a quote remains the open
         // paragraph's text (carve-php#1908, PART 1 S4).
         if (isset($this->state->session->blockQuoteLazySourceLines[$this->sourceLineFor($start)])) {
@@ -5727,23 +4135,31 @@ class BlockParser
         /** @var list<string> $contentParts */
         $contentParts = [$content];
         $hasUnclaimedColonFenceLine = $this->paragraphHasUnclaimedColonFenceLine($content);
-        // Where each folded line's content sits, so a multi-line paragraph can
-        // still place its inlines: [line index, column in that line, length].
+        $foldedFenceColumn = null;
+        if ($this->fencedBlockParser->isCodeFenceHead(explode("\n", $content, 2)[0])) {
+            $foldedFenceColumn = $this->authoredColumnOf($start, $line)
+                ?? IndentationHelper::getLeadingColumns($line);
+        }
+        // With position tracking, record where each folded line's content sits:
+        // [line index, column in that line, length].
         // Nested content arrives PRE-JOINED: a list item hands its body over as
         // one entry containing newlines, so recording it as a single segment
         // would produce text that appears in no source line at all. Split it
         // back into physical lines, which is what the map resolves against.
         /** @var list<array{int, int, int, string}> $contentLines */
         $contentLines = [];
-        $indent = strlen($line) - strlen($content);
-        $firstSourceLine = $this->sourceLineFor($start);
-        $indent += $this->state->frame->currentContentColumns[$firstSourceLine] ?? 0;
-        $sourceTail = rtrim($this->state->source->sourceLines[$firstSourceLine] ?? '', " \t");
-        $contentTail = rtrim($content, " \t");
-        if ($contentTail !== '' && str_ends_with($sourceTail, $contentTail)) {
-            $indent = max($indent, strlen($sourceTail) - strlen($contentTail));
+        $trackPositions = $this->state->source->trackPositions;
+        if ($trackPositions) {
+            $indent = strlen($line) - strlen($content);
+            $firstSourceLine = $this->sourceLineFor($start);
+            $indent += $this->state->frame->currentContentColumns[$firstSourceLine] ?? 0;
+            $sourceTail = rtrim($this->state->source->sourceLines[$firstSourceLine] ?? '', " \t");
+            $contentTail = rtrim($content, " \t");
+            if ($contentTail !== '' && str_ends_with($sourceTail, $contentTail)) {
+                $indent = max($indent, strlen($sourceTail) - strlen($contentTail));
+            }
+            $this->appendParagraphContentLines($contentLines, $firstSourceLine, $indent, $content);
         }
-        $this->appendParagraphContentLines($contentLines, $firstSourceLine, $indent, $content);
 
         $i = $start + 1;
         $count = count($lines);
@@ -5772,17 +4188,27 @@ class BlockParser
             // Strip leading whitespace from continuation lines (matching JS reference)
             $rawNextLine = self::stripLazyFrame($nextLine);
             $nextLine = ltrim($rawNextLine, " \t");
-            $this->appendParagraphContentLines(
-                $contentLines,
-                $this->sourceLineFor($i),
-                strlen($rawNextLine) - strlen($nextLine)
-                    + ($this->state->frame->currentContentColumns[$this->sourceLineFor($i)] ?? 0),
-                $nextLine,
-            );
+            if ($foldedFenceColumn === null && $this->fencedBlockParser->isCodeFenceHead($nextLine)) {
+                $foldedFenceColumn = $this->authoredColumnOf($i, $rawNextLine)
+                    ?? IndentationHelper::getLeadingColumns($rawNextLine);
+            }
+            if ($trackPositions) {
+                $sourceLine = $this->sourceLineFor($i);
+                $this->appendParagraphContentLines(
+                    $contentLines,
+                    $sourceLine,
+                    strlen($rawNextLine) - strlen($nextLine)
+                        + ($this->state->frame->currentContentColumns[$sourceLine] ?? 0),
+                    $nextLine,
+                );
+            }
             $contentParts[] = $nextLine;
             $hasUnclaimedColonFenceLine = $hasUnclaimedColonFenceLine
                 || $this->paragraphHasUnclaimedColonFenceLine($nextLine);
             $i++;
+        }
+        if ($topLevel && !$itemBody) {
+            $this->recordUnclaimedDocumentPlus($lines, $start, $i);
         }
 
         $content = implode("\n", $contentParts);
@@ -5842,36 +4268,75 @@ class BlockParser
             $paragraph,
             $content,
             $start,
-            sourceMap: $this->foldedLinesMap($contentLines),
+            sourceMap: $trackPositions ? $this->foldedLinesMap($contentLines) : null,
         );
-        $placed = array_values(array_filter(
-            $paragraph->getChildren(),
-            static fn (Node $node): bool => $node->getPos() !== null,
-        ));
-        $measured = $this->foldedLinesSpan($contentLines);
-        if ($placed !== []) {
-            $first = $placed[0]->getPos();
-            $last = $placed[count($placed) - 1]->getPos();
-            if ($first !== null && $last !== null) {
-                if ($measured !== null && $measured->endOffset < $last->endOffset) {
-                    $last = new SourceSpan(
-                        startLine: $last->startLine,
-                        endLine: $measured->endLine,
-                        startColumn: $last->startColumn,
-                        endColumn: $measured->endColumn,
-                        startOffset: $last->startOffset,
-                        endOffset: $measured->endOffset,
-                    );
-                    $placed[count($placed) - 1]->setPos($last);
+        if ($foldedFenceColumn !== null) {
+            $textBeforeCode = false;
+            $hasCode = false;
+            foreach ($paragraph->getChildren() as $inline) {
+                if ($inline instanceof Text) {
+                    $textBeforeCode = true;
+                } elseif ($inline instanceof Code) {
+                    $hasCode = true;
+                    if ($textBeforeCode && str_contains($inline->getContent(), "\n")) {
+                        break;
+                    }
                 }
-                $paragraph->setPos(new SourceSpan(
-                    startLine: $first->startLine,
-                    endLine: $measured !== null ? $measured->endLine : $last->endLine,
-                    startColumn: $first->startColumn,
-                    endColumn: $measured !== null ? $measured->endColumn : $last->endColumn,
-                    startOffset: $first->startOffset,
-                    endOffset: $measured !== null ? $measured->endOffset : $last->endOffset,
-                ));
+            }
+            $itemContentColumn = $parent instanceof ListItem
+                ? $this->state->session->listItemContentColumn($parent) : null;
+            if (
+                $hasCode || $textBeforeCode && $itemContentColumn !== null
+                && $foldedFenceColumn > $itemContentColumn
+            ) {
+                $this->state->session->recordFoldedFenceColumn($paragraph, $foldedFenceColumn);
+                $lastContentPart = end($contentParts);
+                $lastContentLine = $lastContentPart === false ? ''
+                    : substr($lastContentPart, (int)strrpos("\n" . $lastContentPart, "\n"));
+                $lastRawLine = self::stripLazyFrame($lines[$i - 1]);
+                $lastPhysicalIndex = $this->sourceLineFor($i - 1) + substr_count($lastRawLine, "\n");
+                $lastPhysicalLine = $this->state->source->sourceLines[$lastPhysicalIndex] ?? $lastRawLine;
+                $lastPhysicalTail = substr($lastPhysicalLine, (int)strrpos("\n" . $lastPhysicalLine, "\n"));
+                $lastReach = ContainerPrefix::composedReach($lastPhysicalTail);
+                $lastColumn = $lastReach[count($lastReach) - 1]['to'];
+                if (
+                    $this->fencedBlockParser->isCodeFenceHead($lastContentLine)
+                    && $lastColumn < $foldedFenceColumn
+                ) {
+                    $this->state->session->recordFoldedCloserBelowBase($paragraph);
+                }
+            }
+        }
+        if ($trackPositions) {
+            $placed = array_values(array_filter(
+                $paragraph->getChildren(),
+                static fn (Node $node): bool => $node->getPos() !== null,
+            ));
+            $measured = $this->foldedLinesSpan($contentLines);
+            if ($placed !== []) {
+                $first = $placed[0]->getPos();
+                $last = $placed[count($placed) - 1]->getPos();
+                if ($first !== null && $last !== null) {
+                    if ($measured !== null && $measured->endOffset < $last->endOffset) {
+                        $last = new SourceSpan(
+                            startLine: $last->startLine,
+                            endLine: $measured->endLine,
+                            startColumn: $last->startColumn,
+                            endColumn: $measured->endColumn,
+                            startOffset: $last->startOffset,
+                            endOffset: $measured->endOffset,
+                        );
+                        $placed[count($placed) - 1]->setPos($last);
+                    }
+                    $paragraph->setPos(new SourceSpan(
+                        startLine: $first->startLine,
+                        endLine: $measured !== null ? $measured->endLine : $last->endLine,
+                        startColumn: $first->startColumn,
+                        endColumn: $measured !== null ? $measured->endColumn : $last->endColumn,
+                        startOffset: $first->startOffset,
+                        endOffset: $measured !== null ? $measured->endOffset : $last->endOffset,
+                    ));
+                }
             }
         }
         $this->applyPendingAttributes($paragraph);
@@ -6022,6 +4487,24 @@ class BlockParser
     ): bool {
         $line = $lines[$i];
 
+        if (
+            count($contentLines) === 1 && trim($contentLines[0], " \t") === '+'
+            && $this->listParser->parseListItemMarker(ltrim($line, " \t")) !== null
+        ) {
+            $prior = $this->sourceLineFor($i - 1);
+            if ($prior >= 0) {
+                $marker = $this->state->session->continuationMarkerDecision($this->state->source, $this->listParser, $prior);
+                if (
+                    ($marker['owner']['kind'] ?? null) === 'list' && $marker['reason'] === 'sibling'
+                ) {
+                    return true;
+                }
+                if (($marker['owner']['kind'] ?? null) === 'quote' && $marker['reason'] === 'sibling' && $marker['depth'] > 0) {
+                    return false;
+                }
+            }
+        }
+
         // A definition-shaped lazy line in a quote is paragraph
         // text, so it cannot break the run (carve-php#1908, PART 1 S4).
         if (
@@ -6121,41 +4604,11 @@ class BlockParser
     }
 
     /**
-     * Do these collected lines leave a comment span OPEN?
-     *
-     * Section 28 pairs a span's delimiters and indentation is part of neither
-     * (markup-carve/carve#2471), so a closer written BELOW a container's content
-     * column still belongs to the span the container already holds. Ending the
-     * container there split the span, the container's own parse then read an
-     * opener with no closer, section 28 made that one `%%` line comment, and the
-     * PAYLOAD reached the page while both delimiters did not
-     * (markup-carve/carve#2488, carve-php#2650).
-     *
-     * A code fence's payload is opaque, so a `%%%` written inside one opens
-     * nothing. BOTH DIRECTIONS LEAK: an invented opaque body hides a real
-     * opener, and a missed one invents a span that claims a real delimiter as
-     * its closer - hence the block-start flag rather than a stripped line
-     * everywhere (markup-carve/carve#2505). A list marker never interrupts
-     * (section 10 I2), so its line is walked off only where a block may begin;
-     * mid-paragraph the same characters are text.
-     *
-     * @param array<string> $lines Lines as the collector holds them.
-     */
-    protected function linesLeaveACommentSpanOpen(array $lines): bool
-    {
-        return $this->scanCollectedCommentSpan($lines, new CollectedCommentSpan());
-    }
-
-    /**
      * @param array<string> $lines
      * @param \MarkupCarve\Carve\Parser\CollectedCommentSpan $scan
      */
     private function collectedLinesLeaveACommentSpanOpen(array $lines, CollectedCommentSpan $scan): bool
     {
-        if ($this->usesLegacyTrailingHook('linesLeaveACommentSpanOpen')) {
-            return $this->linesLeaveACommentSpanOpen($lines);
-        }
-
         return $this->scanCollectedCommentSpan($lines, $scan);
     }
 
@@ -6361,7 +4814,7 @@ class BlockParser
      * Whether a block-attribute line could start at `$at`, by its first byte.
      *
      * The offset-side head for
-     * {@see self::parseSingleLineBlockAttributePayload()}, pinned against it by
+     * {@see WrappedBlockAttributeScanner::singleLinePayload()}, pinned against it by
      * `OffsetHeadsAgreeWithTheirParsersTest` for the reason
      * {@see \MarkupCarve\Carve\Parser\Block\TableParser::isTableRowHead()} gives.
      */
@@ -6397,11 +4850,18 @@ class BlockParser
      * the nested parse one entry holding a newline - which no longer matched the
      * term pattern, so the definition list was never built
      * (markup-carve/carve-php#2632).
+     *
+     * @param string $line
+     * @param array<string>|null $lines
+     * @param int|null $index
      */
-    protected function isFoldableInvisibleLine(string $line): bool
+    protected function isFoldableInvisibleLine(string $line, ?array $lines = null, ?int $index = null): bool
     {
         if (preg_match('/^[ \t]*%%/', $line) === 1) {
             return false;
+        }
+        if ($lines !== null && $index !== null && $this->startsWrappedBlockAttributes(ltrim($line, " \t"), $lines, $index)) {
+            return true;
         }
 
         return $this->isInvisibleOrAttributeLine($line, false);
@@ -6543,85 +5003,12 @@ class BlockParser
      */
     protected function parseSingleLineBlockAttributePayload(string $line): ?string
     {
-        // THE HEAD IS READ BEFORE THE COPY. `rtrim()` cannot move byte zero, so
-        // asking the head first answers the same question and skips copying the
-        // line for every one that is not an attribute block at all
-        // (markup-carve/carve-php#1437). Spelled inline rather than through
-        // `isBlockAttributeHead()` for the reason
-        // `IndentationHelper::isBlankFrom()` gives; the pair is pinned by
-        // `OffsetHeadsAgreeWithTheirParsersTest`.
-        if (($line[0] ?? '') !== '{') {
-            return null;
-        }
-
-        $line = rtrim($line, " \t");
-        $length = strlen($line);
-
-        $parts = [];
-        $pos = 0;
-        while ($pos < $length) {
-            if ($line[$pos] !== '{') {
-                return null;
-            }
-
-            $end = $this->findSingleLineAttributeBlockEnd($line, $pos);
-            if ($end === null) {
-                return null;
-            }
-
-            $part = trim(substr($line, $pos + 1, $end - $pos - 1), ' ');
-            if (!AttributeParser::inlineInteriorIsSpaceOnly($part)) {
-                return null;
-            }
-            // An EMPTY `{}` is not a block-attribute block, so a line holding
-            // one is not a block-attribute line - wherever it sits. Joining the
-            // payloads with a space made the empty one vanish silently, so
-            // `{}{x}` produced the payload `x` and the line was consumed;
-            // standalone that dropped the whole document, because there was no
-            // block to attach to. carve-js and carve-rs keep the line literal
-            // in every position (#638).
-            if ($part === '') {
-                return null;
-            }
-            $parts[] = $part;
-            $pos = $end + 1;
-        }
-
-        return trim(implode(' ', $parts));
+        return WrappedBlockAttributeScanner::singleLinePayload($line);
     }
 
     protected function findSingleLineAttributeBlockEnd(string $line, int $start): ?int
     {
-        $length = strlen($line);
-        $quote = null;
-        for ($i = $start + 1; $i < $length; $i++) {
-            $char = $line[$i];
-            if ($char === "\n") {
-                return null;
-            }
-            if ($char === '\\' && $i + 1 < $length) {
-                $i++;
-
-                continue;
-            }
-            if ($quote !== null) {
-                if ($char === $quote) {
-                    $quote = null;
-                }
-
-                continue;
-            }
-            if ($char === '"' || $char === "'") {
-                $quote = $char;
-
-                continue;
-            }
-            if ($char === '}') {
-                return $i;
-            }
-        }
-
-        return null;
+        return WrappedBlockAttributeScanner::findSingleLineAttributeBlockEnd($line, $start);
     }
 
     /**
@@ -6687,15 +5074,51 @@ class BlockParser
         // apart - the hosts are decided further down this method, on the block
         // this caption would attach to, and the distance is the same question
         // for every one of them.
-        $blankLines = $this->blankLineRunBefore($lines, $start);
+        $localBlankLines = $this->blankLineRunBefore($lines, $start);
+        $blankLines = $localBlankLines;
+        // Item chunks can begin at the caption and omit the separator. Count
+        // the authored run too, stripping quote markers at the caption's depth.
+        $sourceLine = $this->sourceLineFor($start);
+        $sourceBeforeSlot = null;
+        if ($sourceLine >= 0 && $sourceLine < count($this->state->source->sourceLines)) {
+            $sourceLines = $this->state->source->sourceLines;
+            $captionSource = ltrim($sourceLines[$sourceLine], " \t");
+            $quoteDepth = 0;
+            while (($inside = ContainerPrefix::quoteContent($captionSource)) !== null) {
+                $quoteDepth++;
+                $captionSource = ltrim($inside, " \t");
+            }
+            $sourceRun = 0;
+            for ($at = $sourceLine - 1; $at >= 0; $at--) {
+                $candidate = ltrim($sourceLines[$at], " \t");
+                for ($depth = 0; $depth < $quoteDepth; $depth++) {
+                    $candidate = ContainerPrefix::quoteContent($candidate);
+                    if ($candidate === null) {
+                        break;
+                    }
+                    $candidate = ltrim($candidate, " \t");
+                }
+                if ($candidate === null || !IndentationHelper::isBlankLine($candidate)) {
+                    $sourceBeforeSlot = $candidate;
+
+                    break;
+                }
+                $sourceRun++;
+            }
+            if ($sourceRun > $blankLines) {
+                $blankLines = $sourceRun;
+            }
+        }
         if ($blankLines > 1) {
             return null;
         }
         // An invisible interrupter still occupies its source line. It renders
         // nothing, but it is not caption_slot's optional blank line and a
         // caption cannot attach across it (carve#1028).
-        $lineBeforeSlot = $start - $blankLines - 1;
-        if ($lineBeforeSlot >= 0 && $this->isInvisibleOrAttributeLine($lines[$lineBeforeSlot])) {
+        $lineBeforeSlot = $start - $localBlankLines - 1;
+        $localInterrupter = $lineBeforeSlot >= 0 && $this->isInvisibleOrAttributeLine($lines[$lineBeforeSlot]);
+        $sourceInterrupter = $sourceBeforeSlot !== null && $this->isInvisibleOrAttributeLine($sourceBeforeSlot);
+        if ($localInterrupter || $sourceInterrupter) {
             return null;
         }
 
@@ -6734,7 +5157,7 @@ class BlockParser
             if ($this->isInvisibleOrAttributeLine($nextLine)) {
                 break;
             }
-            $captionLines[] = $nextLine;
+            $captionLines[] = BlockGrammar::stripLazyFrame($nextLine);
             $i++;
         }
 
@@ -7125,6 +5548,9 @@ class BlockParser
         if ($this->isInvisibleOrAttributeLine($line)) {
             return true;
         }
+        if ($lines !== null && $index !== null && $this->startsWrappedBlockAttributes(ltrim($line, " \t"), $lines, $index)) {
+            return true;
+        }
 
         return $this->startsNewBlock($line, $lines, $index);
     }
@@ -7156,6 +5582,44 @@ class BlockParser
         // (carve-php#1877, markup-carve/carve#1903). Removing it is what lets
         // that case answer, and it had never been reached before.
         return $this->startsInterruptingBlock($line, $lines, $index);
+    }
+
+    /**
+     * Whether `$line` (the trimmed `$lines[$index]`) opens a block attribute that closes on a later line.
+     *
+     * @param string $line
+     * @param array<string> $lines
+     * @param int $index
+     */
+    protected function startsWrappedBlockAttributes(string $line, array $lines, int $index): bool
+    {
+        if (!str_starts_with($line, '{') || !isset($lines[$index + 1]) || WrappedBlockAttributeScanner::singleLinePayload($line) !== null) {
+            return false;
+        }
+        // Copy only the run the scanner can read: up to a closing line, a blank or an invalid fragment.
+        $run = [$line];
+        for ($next = $index + 1; isset($lines[$next]); $next++) {
+            $run[] = $lines[$next];
+            if (
+                preg_match('/\}[ \t]*$/', $lines[$next]) === 1 || IndentationHelper::isBlankLine($lines[$next])
+                || !$this->inlineParser->isValidAttrPayload(ltrim($lines[$next], " \t"))
+            ) {
+                break;
+            }
+        }
+        $match = WrappedBlockAttributeScanner::scan($run, 0, $this->inlineParser);
+
+        return $match !== null && $match['length'] > 1
+            && preg_match('/^[.#:a-zA-Z_]/', $match['payload']) === 1;
+    }
+
+    public function descriptionContinuationOpener(string $line): string
+    {
+        if ($line === '' || !in_array($line[0], ['#', '>', '|'], true) || !$this->startsNewBlock($line)) {
+            return '';
+        }
+
+        return $line[0] === '#' ? substr($line, 0, strspn($line, '#')) : $line[0];
     }
 
     /**
@@ -7563,721 +6027,6 @@ class BlockParser
     }
 
     /**
-     * @param \MarkupCarve\Carve\Parser\TrailingBlockState $state
-     * @param string $line
-     * @param array<string> $lines
-     * @param int $index
-     * @param bool $atContentColumn
-     * @param int $stripColumns
-     * @param bool $closerKnownAhead
-     *
-     * @return \MarkupCarve\Carve\Parser\TrailingBlockState
-     */
-    private function advanceTrailingStateWithFenceLookaheadCore(
-        TrailingBlockState $state,
-        string $line,
-        array $lines,
-        int $index,
-        bool $atContentColumn = false,
-        int $stripColumns = 0,
-        bool $closerKnownAhead = false,
-    ): TrailingBlockState {
-        return $this->continuationsMapper()->advanceTrailingStateWithFenceLookaheadCore($state, $line, $lines, $index, $atContentColumn, $stripColumns, $closerKnownAhead);
-    }
-
-    /**
-     * @param string $line
-     *
-     * @return array{fence: string, length: int, char?: string}|null
-     */
-    private function itemFenceOpenerAt(string $line): ?array
-    {
-        return $this->continuationsMapper()->itemFenceOpenerAt($line);
-    }
-
-    /**
-     * Compact-list looseness scan over an item's collected (content-column
-     * dedented) sub-content lines. Mirrors carve-js: for each internal blank
-     * line, look at the next non-blank line. Content at or past the sub-list's
-     * content column belongs to that sub-list (its looseness is decided by its
-     * own recursive parse) and does not loosen THIS item; every other block
-     *
-     * @param array<string> $subLines The item's dedented sub-content lines.
-     * @param bool $sourceIsTheItemBody Whether these lines are the item's WHOLE
-     *   body rather than a chunk collected after a preceding block. A container
-     *   that is the whole body is not one block among several, so its interior
-     *   blank does separate two of the item's rendered blocks and loosens it
-     *   (markup-carve/carve#1602); the identical five lines reach this scan in
-     *   both shapes, so only the caller can tell them apart.
-     */
-    protected function subContentHasLooseningBlank(array $subLines, bool $sourceIsTheItemBody): bool
-    {
-        // The content column of the sub-list item the scan is in; content at or
-        // past it belongs to the sub-list, not this item. A marker at column 0
-        // opens a sibling sub-list item or a new sibling sub-list, whose own
-        // column then applies; one indented further folds into the open item
-        // (carve-php#2262, carve-js#1951). Markers inside a fence never count.
-        $subCol = -1;
-
-        $n = count($subLines);
-        // Track fenced-code regions: a blank line INSIDE an open fence is
-        // verbatim content, not an interior block separator, so it must not
-        // loosen the item (carve#326 case C; matches carve-rs / carve-js).
-        //
-        // ONE STATEFUL LEFT-TO-RIGHT PASS, not one scan per line: each closed
-        // span is jumped over whole and spans never overlap, so the walk stays
-        // linear in the number of lines.
-        $fenceChar = null;
-        $fenceLength = 0;
-        $fenceBase = 0;
-        $afterFenceCloser = false;
-        $k = 0;
-        while ($k < $n) {
-            $sl = $subLines[$k];
-            if ($fenceChar !== null) {
-                // A run below the authored base closes once its available
-                // prefix has been removed. A deeper run remains payload.
-                $closerColumn = IndentationHelper::getLeadingColumns($sl, $fenceBase + 1);
-                if (
-                    $closerColumn <= $fenceBase
-                    && $this->fencedBlockParser->isCodeFenceCloser(ltrim($sl, " \t"), $fenceChar, $fenceLength)
-                ) {
-                    $fenceChar = null;
-                    $afterFenceCloser = true;
-                }
-                $k++;
-
-                continue;
-            }
-            $authored = $sl;
-            if (
-                ($k === 0 || $subLines[$k - 1] === '' || $afterFenceCloser)
-                && ($subCol < 0 || IndentationHelper::getLeadingColumns($sl, $subCol) < $subCol)
-            ) {
-                // Normalize only a block-start line owned by this item. A
-                // nested item's closing run belongs to its own recursive scan.
-                $authored = ltrim($sl, " \t");
-            }
-            $afterFenceCloser = false;
-            $opener = $this->fencedBlockParser->parseCodeFenceOpener($authored)
-                ?? $this->fencedBlockParser->parseRawBlockOpener($authored);
-            if ($opener !== null) {
-                $fenceChar = $opener['fence'][0];
-                $fenceLength = $opener['length'];
-                $fenceBase = IndentationHelper::getLeadingColumns($sl);
-                $k++;
-
-                continue;
-            }
-            // THE COLON FAMILY IS ONE OPENER HERE. `parseDivFenceOpener()`
-            // answers for the bare div, the admonition and the line block
-            // alike, so the three spellings of the rule are one branch rather
-            // than three (carve-rs#1307 needed three).
-            $colon = $this->fencedBlockParser->parseDivFenceOpener($authored);
-            if ($colon !== null) {
-                $end = $this->colonSpanEndForLooseness($subLines, $k, $colon['length']);
-                $k = $end;
-
-                continue;
-            }
-            if ($sl !== '') {
-                // `=== 0` only needs to know whether the run reaches column 1,
-                // so the walk stops there. Unbounded it re-measures the whole
-                // indentation run of every body line at every nesting level,
-                // which is the quadratic shape NestedContainerRescanTest bounds
-                // (markup-carve/carve-php#2265, markup-carve/carve#752).
-                if (
-                    ($subCol < 0 || IndentationHelper::getLeadingColumns($sl, 1) === 0)
-                    && $this->listParser->parseListItemMarker(ltrim($sl, " \t")) !== null
-                ) {
-                    $subCol = $this->markerContentColumn($sl);
-                }
-                $k++;
-
-                continue;
-            }
-            $j = $k + 1;
-            while ($j < $n && $subLines[$j] === '') {
-                $j++;
-            }
-            if ($j >= $n) {
-                $k++;
-
-                continue;
-            }
-            if ($subCol >= 0 && IndentationHelper::getLeadingColumns($subLines[$j], $subCol) >= $subCol) {
-                // Belongs to the sub-list; its looseness is its own business.
-                $k++;
-
-                continue;
-            }
-            $candidate = $subLines[$j];
-            $authored = ltrim($candidate, " \t");
-            if (
-                $authored !== $candidate
-                && $this->listParser->parseListItemMarker($authored) === null
-                && $this->lineOpensBlockForLooseness($authored)
-            ) {
-                $candidate = $authored;
-            }
-            if (!$this->lineOpensBlockForLooseness($candidate)) {
-                return true;
-            }
-            $k++;
-        }
-
-        return false;
-    }
-
-    /**
-     * The line index just past a colon fence opened at `$openIdx`, for the
-     * looseness scan.
-     *
-     * The closer is an EXACT-length colon run ({@see
-     * \MarkupCarve\Carve\Parser\Block\FencedBlockParser::isDivFenceCloser()}),
-     * which is what makes the span skippable at all: a longer run below is a
-     * nested opener, not this one's end. With no closer at all everything
-     * below the opener IS its content, so the span runs to the end of the
-     * chunk - the same answer a closer written on the last line would give.
-     *
-     * A COLON RUN INSIDE VERBATIM PAYLOAD CLOSES NOTHING. This walk tracks the
-     * code fence for the same reason the caller does: a `:::` line inside a
-     * code block is that block's text, and reading it as the container's end
-     * put the span's end ABOVE the real closer - so the caller resumed on the
-     * code fence's own closing line, opened a fence there, and swallowed the
-     * item-level blank and the paragraph below the container with it.
-     *
-     * @param array<string> $subLines The item's dedented sub-content lines.
-     * @param int $openIdx The index of the opener line.
-     * @param int $fenceLength The opener's colon-run length.
-     */
-    protected function colonSpanEndForLooseness(array $subLines, int $openIdx, int $fenceLength): int
-    {
-        $n = count($subLines);
-        $base = IndentationHelper::getLeadingColumns($subLines[$openIdx]);
-        $fenceChar = null;
-        $fenceLen = 0;
-        for ($j = $openIdx + 1; $j < $n; $j++) {
-            $line = $subLines[$j];
-            // Capped for the same reason as the div gate in
-            // BlockContinuationScanner: only zero, `$base` and deeper are
-            // distinguished, so the walk stops one column past `$base`.
-            $column = IndentationHelper::getLeadingColumns($line, $base + 1);
-            if ($column !== 0 && $column !== $base) {
-                continue;
-            }
-            $line = ltrim($line, " \t");
-            if ($fenceChar !== null) {
-                if ($this->fencedBlockParser->isCodeFenceCloser($line, $fenceChar, $fenceLen)) {
-                    $fenceChar = null;
-                }
-
-                continue;
-            }
-            $opener = $this->fencedBlockParser->parseCodeFenceOpener($line);
-            if ($opener !== null) {
-                /** @var string $fenceChar */
-                $fenceChar = $opener['char'];
-                /** @var int $fenceLen */
-                $fenceLen = $opener['length'];
-
-                continue;
-            }
-            if ($this->fencedBlockParser->isDivFenceCloser($line, $fenceLength)) {
-                return $j + 1;
-            }
-        }
-
-        return $n;
-    }
-
-    /**
-     * The line index of a fenced comment span's closer, opened at `$openIdx`,
-     * for the looseness scan - or the last index when the item ends first.
-     *
-     * The caller's `continue` steps one further, so the last index lands past the
-     * end and the scan finds nothing visible. That is the right answer twice
-     * over. With no closer, PART 9 §28 gives the fence a body that recognizes no
-     * block construct, so every line below the opener is payload. And a span
-     * whose payload DEDENTS OUT of the item takes the item's end with it: the
-     * collector stops there, so a paragraph written below the closer is not the
-     * item's second one, and skipping to the closer regardless let an outside
-     * paragraph loosen the list.
-     *
-     * @param array<string> $lines
-     * @param int $openIdx The index of the opener line.
-     * @param int $fenceLength The opener's percent-run length.
-     * @param int $baseIndent The item's marker column.
-     * @param int $contentIndent The item's content column, bounding the measure.
-     */
-    protected function commentSpanEndForLooseness(
-        array $lines,
-        int $openIdx,
-        int $fenceLength,
-        int $baseIndent,
-        int $contentIndent,
-    ): int {
-        $n = count($lines);
-        for ($j = $openIdx + 1; $j < $n; $j++) {
-            if ($this->fencedBlockParser->isFencedCommentCloserAnyColumn($lines[$j], $fenceLength)) {
-                return $j;
-            }
-            if (
-                !IndentationHelper::isBlankLine($lines[$j])
-                && IndentationHelper::getLeadingColumns($lines[$j], $contentIndent) <= $baseIndent
-            ) {
-                return $n;
-            }
-        }
-
-        return $n;
-    }
-
-    /**
-     * The marker width of a list item, i.e. the column its content starts at
-     * relative to the marker's own indent.
-     *
-     * ORDERED and BULLET markers are measured without item metadata. An
-     * abutting attribute block contributes zero, as does a task checkbox:
-     * `-{#k} [ ] item` and `- item` both put the body at column 2
-     * (markup-carve/carve#1701, #1698).
-     *
-     * One helper rather than a copy per call site: the width is consulted by
-     * the list parser, by the implicit-heading pre-scan and by the looseness
-     * scan, and when those disagreed the pre-scan indexed a heading the
-     * renderer never emitted (carve-php#580).
-     *
-     * @param string $stripped The marker line with its leading indent removed.
-     * @param array{type: string, content: string, attributesWidth?: int} $info
-     *   Parsed marker info.
-     */
-    protected function listMarkerWidth(string $stripped, array $info): int
-    {
-        return $this->listMarkerWidthFor(
-            $info['type'],
-            strlen($stripped) - strlen($info['content']),
-            $info['attributesWidth'] ?? 0,
-        );
-    }
-
-    /**
-     * The content-column width of a marker whose head spans `$span` bytes.
-     *
-     * A TASK'S COLUMN IS ITS BULLET'S. Its head runs
-     * past the checkbox, because that is where its CONTENT starts, but the
-     * column a continuation line has to reach is the bullet's - which is why
-     * the two numbers are different here and only here. Spelled once so the
-     * offset walk in {@see self::headingReferenceScanLine()} and the copying
-     * one above cannot drift (markup-carve/carve-php#1463).
-     *
-     * An attribute block is item metadata, not marker width, so it is removed
-     * from every head. `$span` cannot answer this on its own: it has already
-     * counted the checkbox or attributes, and neither moves the column.
-     *
-     * @param string $type The marker head that matched.
-     * @param int $span Bytes from the marker's first byte to its content.
-     * @param int $attrsWidth Bytes of the abutting `{...}` block, 0 if none.
-     */
-    protected function listMarkerWidthFor(string $type, int $span, int $attrsWidth = 0): int
-    {
-        return $type === ListBlock::TYPE_TASK ? 2 : $span - $attrsWidth;
-    }
-
-    /**
-     * {@see \MarkupCarve\Carve\Parser\Block\ListParser::markerHeadAt()} asked
-     * of a copy, for a subject the offset form is not exact on.
-     *
-     * @return array{name: string, content: int, attrs: int}|null
-     */
-    protected function markerHeadFromCopy(string $line, int $at, int $length): ?array
-    {
-        if (LayoutWork::$on) {
-            LayoutWork::$prescan += $length - $at;
-        }
-        $stripped = substr($line, $at);
-        $info = $this->listParser->parseListItemMarker($stripped);
-        if ($info === null) {
-            return null;
-        }
-
-        return [
-            'name' => $info['type'],
-            'content' => $at + strlen($stripped) - strlen($info['content']),
-            'attrs' => $info['attributesWidth'] ?? 0,
-        ];
-    }
-
-    /**
-     * The content column of a list-marker line, mirroring THIS parser's own
-     * content-column model (see the `$markerWidth` computation in tryParseList),
-     * so the looseness scan's "belongs to the sub-list" test agrees with where
-     * the recursive parse actually places the content. Returns -1 when the line
-     * is not a list marker. See listMarkerWidth for the width rule.
-     */
-    protected function markerContentColumn(string $line): int
-    {
-        $stripped = ltrim($line, " \t");
-        $info = $this->listParser->parseListItemMarker($stripped);
-        if ($info === null) {
-            return -1;
-        }
-        $base = IndentationHelper::getLeadingColumns($line);
-
-        return $base + $this->listMarkerWidth($stripped, $info);
-    }
-
-    /**
-     * The first line after `$index` that renders something, skipping blanks and
-     * invisible lines, stripped to the item's content column - or null when the
-     * item ends first.
-     *
-     * §17 L1b asks what sits BEHIND an invisible line, because an invisible
-     * line neither is the second paragraph nor separates one from the blank
-     * before it.
-     *
-     * NEITHER L1 NOR L1b CARRIES A COLUMN TERM, so the band between the marker
-     * column and the content column is not where the item ends. A line written
-     * there folds as the item's own paragraph text - the collector keeps it, and
-     * the tree it builds is the content-column tree - so reading the item as
-     * ended at `$contentIndent` answered the tightness question for a document
-     * this parser does not produce: 54 of 180 band/content-column pairs whose
-     * layout trees were identical disagreed on tightness, every one of them a
-     * prose follower reading tight where its content-column twin read loose
-     * (markup-carve/carve#2558, corpus 517). The item ends at or below the
-     * MARKER column, which is where the collector detaches the line to document
-     * level.
-     *
-     * @param array<string> $lines
-     * @param int $baseIndent The item's marker column.
-     * @param int $contentIndent
-     * @param int $index
-     *
-     * @return string|null
-     */
-    protected function firstVisibleLineAfterInvisible(
-        array $lines,
-        int $index,
-        int $baseIndent,
-        int $contentIndent,
-    ): ?string {
-        $count = count($lines);
-        $sawBlank = false;
-        for ($j = $index + 1; $j < $count; $j++) {
-            $line = $lines[$j];
-            if (IndentationHelper::isBlankLine($line)) {
-                $sawBlank = true;
-
-                continue;
-            }
-
-            // Dedented out of the item: nothing of the item follows. The band
-            // reaches the item only as a LAZY line - once a blank has
-            // intervened the collected stream is closed, so a band line behind
-            // one detaches to document level and the content column is the floor
-            // again. Without that half `- t` / blank / `  %% c` / blank / ` z`
-            // loosened a list whose `z` is not in it.
-            $reach = IndentationHelper::getLeadingColumns($line, $contentIndent);
-            if ($reach <= $baseIndent || ($sawBlank && $reach < $contentIndent)) {
-                return null;
-            }
-
-            $stripped = IndentationHelper::stripLeadingColumns($line, $contentIndent);
-            // A FENCED PERCENT BLOCK IS ONE INVISIBLE BLOCK, so the scan steps
-            // over the whole span rather than over its opener. Its payload is
-            // not the second paragraph - returning the opener was the guard
-            // against reading `c` as one - but neither is the span the end of
-            // the item, and returning the opener said it was: the paragraph
-            // BELOW the closer never reached this scan, so corpus 517's `%%%`
-            // spelling read tight where its `%%` twin read loose. With no closer
-            // everything below is payload and the scan correctly finds nothing.
-            $commentFence = $this->fencedBlockParser->parseFencedCommentOpener($stripped);
-            if ($commentFence !== null) {
-                $j = $this->commentSpanEndForLooseness($lines, $j, $commentFence['length'], $baseIndent, $contentIndent);
-
-                continue;
-            }
-            // The second half of PART 12 §7's consequence. §7 recognizes an
-            // abbreviation definition only as a direct child of the document,
-            // and every line this scan walks sits in an ITEM BODY - so the same
-            // shape here is ordinary paragraph text that RENDERS. It is the
-            // visible line the scan exists to find, not a line to step over.
-            // The looseness predicate stopped counting it invisible in #1319;
-            // this scan is the OTHER site that carried the classification, and
-            // it answers a different shape: reached through a line that really
-            // is invisible, the abbreviation line was skipped like one more of
-            // them, and the item was reported as holding nothing behind the
-            // blank (markup-carve/carve#1269).
-            if ($this->isInvisibleOrAttributeLine($stripped, false)) {
-                continue;
-            }
-
-            $authored = ltrim($stripped, " \t");
-            if (
-                $authored !== $stripped
-                && $this->listParser->parseListItemMarker($authored) === null
-                && $this->lineOpensBlockForLooseness($authored)
-            ) {
-                return $authored;
-            }
-
-            return $stripped;
-        }
-
-        return null;
-    }
-
-    protected function lineOpensBlockForLooseness(
-        string $line,
-        bool $authoredBase = false,
-        bool $invisibleArms = true,
-    ): bool {
-        if ($this->listParser->parseListItemMarker(ltrim($line, " \t")) !== null) {
-            return true;
-        }
-
-        if ($invisibleArms) {
-            if ($this->isInvisibleOrAttributeLine($line, false)) {
-                return true;
-            }
-        } elseif (preg_match('/^[ \t]*%%/', $line) === 1) {
-            return true;
-        }
-
-        // A resolved direct image on its own line is a block image (§15), so a
-        // blank before it separates blocks rather than creating a second prose
-        // paragraph. This must be asked here as well as in the post-parse image
-        // promotion; otherwise list tightness changes while the HTML shape does
-        // not expose why (carve#1705, corpus 411-5/6).
-        if ($authoredBase && preg_match('/^!\[[^\]\r\n]*\]\([^()\r\n]*(?:\([^()\r\n]*\)[^()\r\n]*)*\)[ \t]*$/', $line) === 1) {
-            return true;
-        }
-
-        if (preg_match('/^:{3,} +\\\\[ \t]*$/', $line) === 1) {
-            return true;
-        }
-
-        return $this->isBlockElementStart($line);
-    }
-
-    /**
-     * Does this collected content produce no output at all?
-     *
-     * Only comments, definitions and attribute lines qualify - the constructs
-     * §15 A2a calls invisible. Blank lines do not disqualify it; a stream of
-     * nothing but invisible lines is still nothing.
-     *
-     * @param array<string> $lines
-     */
-    protected function contentRendersNothing(array $lines): bool
-    {
-        $sawLine = false;
-        foreach ($lines as $line) {
-            if (IndentationHelper::isBlankLine($line)) {
-                continue;
-            }
-            if (!$this->isInvisibleOrAttributeLine($line)) {
-                return false;
-            }
-            $sawLine = true;
-        }
-
-        return $sawLine;
-    }
-
-    /**
-     * Does this line open a TABLE, by the same rule the table parser uses?
-     *
-     * A complete row (`| a |`) always does. A row that opens a code span is
-     * only a row once a `+` continuation closes the span, so that shape needs
-     * the surrounding lines to answer; without them the incomplete row is
-     * treated as a row, which is what the block-boundary callers that have no
-     * line context assumed before this predicate existed.
-     *
-     * @param string $line
-     * @param array<string>|null $lines
-     * @param int|null $index
-     */
-    protected function isTableBlockStart(string $line, ?array $lines = null, ?int $index = null): bool
-    {
-        if ($this->tableParser->isTableRow($line)) {
-            return true;
-        }
-
-        if (!$this->tableParser->isPotentialTableRowWithUnclosedCodeSpan($line)) {
-            return false;
-        }
-
-        if ($lines === null || $index === null) {
-            return true;
-        }
-
-        return $this->canCloseCodeSpanWithContinuations($lines, $index, count($lines));
-    }
-
-    /**
-     * Check if line starts a block element that should terminate list content collection.
-     *
-     * This is different from startsNewBlock() which is about paragraph interruption.
-     * Block elements at column 0 (or less than list indent) should always break out
-     * of list content collection.
-     *
-     * @param string $line The trimmed line to check
-     * @param array<string>|null $lines
-     * @param int|null $index
-     */
-    protected function isBlockElementStart(string $line, ?array $lines = null, ?int $index = null): bool
-    {
-        // Headings: #{1,6}, a space, then non-empty content (a bare `#` / `# `
-        // is not a heading).
-        if (preg_match('/^#{1,6} .*' . StringUtil::NON_WHITESPACE_CLASS . '/', $line)) {
-            return true;
-        }
-
-        // Code fences (``` or ~~~). Only a fence with a closer ahead opens a
-        // block; an unterminated one stays paragraph text (PART 9 §10 I4). The
-        // same rule lives in startsNewBlock(), and for a long time only that
-        // copy had it - so the rule held at the top level and failed inside
-        // every container that reaches the decision through here (carve-php#642).
-        if (preg_match('/^[`~]{3,}/', $line)) {
-            return $this->hasClosingFenceAhead($line, $lines, $index);
-        }
-
-        // Fenced divs / admonitions (::: but not glued typed text like :::note)
-        if ($this->fencedBlockParser->parseDivFenceOpener($line) !== null) {
-            return true;
-        }
-
-        // Comment fences (%%%). Only a fence with an exact-width closer ahead
-        // opens a block; §28 degrades an unterminated one to the LINE form, and
-        // markup-carve/carve#1903 makes that classification total, ownership
-        // included - so it leaves a container's frame open exactly as `%%`
-        // does. The same rule already lives in `startsInterruptingBlock()`, and
-        // for a long time only that copy had it (carve-php#1877).
-        if ($this->fencedBlockParser->parseFencedCommentOpener($line) !== null) {
-            return $this->hasClosingCommentFenceAhead($line, $lines, $index);
-        }
-
-        // Thematic breaks (---, ***, ___): a contiguous col-0 run of >= 3
-        // IDENTICAL markers, no internal whitespace (§262). Spaced Markdown
-        // forms (`* * *`) are matched by the list arm below, not here.
-        if (preg_match('/^([-*_])\1{2,}[ \t]*$/', $line)) {
-            return true;
-        }
-
-        // Block quotes
-        if ($this->blockQuoteLineContent($line) !== null) {
-            return true;
-        }
-
-        if ($this->isTableBlockStart($line, $lines, $index)) {
-            return true;
-        }
-
-        // Definition list: only a term (`:: term`, not `:::` div) opens the
-        // list and thus counts as a block start (a def-list nests at an item's
-        // content column, §24 C3). A bare description line (`:  def`) is NOT an
-        // independent block start -- it only continues an already-open def-list,
-        // so it must never split off to document level when it follows a term
-        // at a mismatched indent (carve#295: match carve-js, which keeps the
-        // whole <dl> together rather than stranding the definition as a <p>).
-        if (preg_match(self::DEFINITION_TERM_LINE_PATTERN, $line)) {
-            return true;
-        }
-
-        // LIST MARKERS COME FROM THE MARKER PARSER, not from a copy of its
-        // patterns. Three hand-spelled arms stood here - bullet, ordered, task -
-        // and each had drifted from `ListParser::parseListItemMarker()`: neither
-        // the abutting `{...}` attribute block (grammar `item_attributes`) nor a
-        // multi-letter roman marker matched, so `-{} x` and `iv. x` opened a
-        // list everywhere a list is parsed while answering "not a block start"
-        // here. In a quote that answer decides laziness, so `> . a` over a lazy
-        // `.{} b` promoted the lazy line to a nested list where every other
-        // reader keeps it paragraph text (markup-carve/carve-php#2632).
-        return $this->listParser->parseListItemMarker($line) !== null;
-    }
-
-    /**
-     * Check if text has an unclosed brace (for attribute blocks)
-     */
-    protected function hasUnclosedBrace(string $text): bool
-    {
-        return $this->scanBraceState($text, self::INITIAL_BRACE_STATE)['depth'] > 0;
-    }
-
-    /**
-     * Scan a text segment for brace nesting, carrying state across segments.
-     *
-     * Used to detect an unclosed attribute brace in a paragraph (`text{a=x`)
-     * without re-scanning the whole accumulated content on every continuation
-     * line. Quote state, brace depth and a dangling backslash (an escape that
-     * straddles the segment boundary) are threaded through so scanning a string
-     * in one call or split across calls yields the identical result.
-     *
-     * @param string $segment
-     * @param array{depth: int, inQuote: bool, quoteChar: string, pendingEscape: bool} $state
-     *
-     * @return array{depth: int, inQuote: bool, quoteChar: string, pendingEscape: bool}
-     */
-    protected function scanBraceState(string $segment, array $state): array
-    {
-        $depth = $state['depth'];
-        $inQuote = $state['inQuote'];
-        $quoteChar = $state['quoteChar'];
-        $len = strlen($segment);
-        $i = 0;
-
-        // A backslash at the end of the previous segment escapes this segment's
-        // first character.
-        if ($state['pendingEscape'] && $len > 0) {
-            $i = 1;
-        }
-        $pendingEscape = false;
-
-        for (; $i < $len; $i++) {
-            $char = $segment[$i];
-
-            // Handle escape sequences
-            if ($char === '\\') {
-                if ($i + 1 < $len) {
-                    $i++;
-
-                    continue;
-                }
-
-                // Trailing backslash escapes the next segment's first character.
-                $pendingEscape = true;
-
-                break;
-            }
-
-            // Handle quotes
-            if (!$inQuote && ($char === '"' || $char === "'")) {
-                $inQuote = true;
-                $quoteChar = $char;
-
-                continue;
-            }
-
-            if ($inQuote && $char === $quoteChar) {
-                $inQuote = false;
-
-                continue;
-            }
-
-            // Count braces only outside quotes
-            if (!$inQuote) {
-                if ($char === '{') {
-                    $depth++;
-                } elseif ($char === '}') {
-                    $depth--;
-                }
-            }
-        }
-
-        return ['depth' => $depth, 'inQuote' => $inQuote, 'quoteChar' => $quoteChar, 'pendingEscape' => $pendingEscape];
-    }
-
-    /**
      * The text PART 12 §4 offsets are measured against: the source as given.
      *
      * Every site that turns an offset back into characters has to use the same
@@ -8302,339 +6051,6 @@ class BlockParser
         $this->state->source->positionIndex = $this->state->source->trackPositions ? new PositionIndex($source->original) : null;
 
         return $source->blockLines();
-    }
-
-    /**
-     * Validate reference definitions vs usage
-     * Generates warnings for unused references.
-     * Note: Undefined references are warned about inline during parsing.
-     */
-    protected function validateReferences(): void
-    {
-        // Check for unused reference definitions (defined but never used)
-        // Skip heading auto-references (URLs start with #)
-        // Skip footnote definitions (labels start with ^)
-        foreach ($this->state->session->references as $label => $def) {
-            if (
-                !isset($this->state->session->usedReferences[$label])
-                && !str_starts_with($def->url, '#')
-                && !str_starts_with($label, '^')
-            ) {
-                $this->addWarning(
-                    "Reference '{$label}' defined but never used",
-                    $def->line,
-                    1,
-                    false,
-                    'reference',
-                    null,
-                );
-            }
-        }
-    }
-
-    /**
-     * A tracker configured like the ones the parse passes use, so the ids the
-     * reference index points at are the ids the renderer will emit.
-     */
-    protected function headingIdTrackerForReferences(): HeadingIdTracker
-    {
-        $tracker = new HeadingIdTracker();
-        $tracker->setIdTransformer($this->headingIdTransformer);
-        $tracker->setLowercase($this->headingIdLowercase);
-
-        return $tracker;
-    }
-
-    /**
-     * The key `$label` enters the implicit heading index under (PART 9R R1).
-     *
-     * ONE DERIVATION FOR BOTH SIDES. The index is keyed by a heading's rendered
-     * plain text, and R1's "ON THIS PATH THE LABEL ENTERS AS ITS RENDERED PLAIN
-     * TEXT, the same string kind the heading side already enters as" makes that
-     * a single routine rather than two that have to be kept in step: this is
-     * HeadingReferenceCollector::register()'s own trim-and-collapse over
-     * HeadingIdTracker::getPlainText(), reached from the reference site instead
-     * of the heading. A second spelling here is what let `# an /em/ heading` go
-     * unreachable by `[an /em/ heading][]` (markup-carve/carve#1011).
-     *
-     * @param \MarkupCarve\Carve\Node\Node $label The label's PARSED inline nodes.
-     */
-    public function headingIndexKey(Node $label): string
-    {
-        return LabelKey::normalize($this->headingIndexLabel($label));
-    }
-
-    /**
-     * The label's DERIVED TEXT: the same extraction headingIndexKey() matches
-     * on, before the trim-and-collapse that only the MATCH needs.
-     *
-     * Two different strings, and PART 12 §3a publishes this one. `ref` is the
-     * resolution key in the sense markup-carve/carve#962 ruled - markup stripped, so
-     * `` [`code()` heading][] `` publishes `code() heading` and not its
-     * backticks, while `rawRef` keeps the authored spelling. It is NOT the
-     * lookup key: PART 9R R1 matches the heading index looser than it matches a
-     * definition, trimming, collapsing whitespace, NFC-normalizing and folding
-     * CASE, and no engine publishes a case-folded `ref`. Publishing the
-     * half-normalized middle - collapsed but not folded - names a string that
-     * appears nowhere in the resolution, and dropped an authored double space
-     * that carve-js and carve-rs both keep (markup-carve/carve#1023).
-     *
-     * @param \MarkupCarve\Carve\Node\Node $label The label's PARSED inline nodes.
-     */
-    public function headingIndexLabel(Node $label): string
-    {
-        $this->referenceLabelTracker ??= new HeadingIdTracker();
-
-        return $this->referenceLabelTracker->getPlainText($label);
-    }
-
-    /**
-     * Re-run the parse with the tree-derived heading index seeded.
-     *
-     * Resets exactly the state `parse()` resets, so the second pass starts
-     * from the same place the first did and cannot double-count warnings,
-     * footnotes or used-reference bookkeeping. The seed is applied AFTER the
-     * extract passes, so a real link definition still wins the tie (R1).
-     *
-     * @param array<string> $lines
-     * @param array<string, array{0: string, 1: \MarkupCarve\Carve\Parser\ReferenceDefinition}> $headingReferences
-     * @param int $sourceLength
-     */
-    protected function reparseWithHeadingReferences(
-        array $lines,
-        array $headingReferences,
-        int $sourceLength,
-    ): Document {
-        $this->resetParseState();
-
-        $document = new Document();
-        $this->extractDefinitions($lines, $this->state->source->normalizedSource);
-        // ARMED THE SAME WAY parse() ARMS IT. The definitions are collected by
-        // the structural walk below, and only while discovery is on. The first
-        // pass turns it OFF before finishing, so without this the second walk
-        // collected no definitions at all and every reference in the rebuilt
-        // tree was unresolvable (carve-php#1937).
-        $this->state->session->discoveringDefinitions = true;
-        $this->extractHeadingReferences($lines);
-        $this->seedHeadingReferences($headingReferences);
-        $this->parseBlocks($document, $lines, 0, topLevel: true);
-        // THE SECOND PASS HAS TO FINISH THE SAME WAY THE FIRST ONE DOES.
-        //
-        // Inline parsing resolves a reference against the definitions
-        // collected SO FAR, so a definition written below its use is still
-        // missing when the link is built. `parse()` repairs that afterwards by
-        // running this same block - but on the tree the FIRST pass produced,
-        // which this pass has just replaced. So the rebuilt tree kept every
-        // forward reference unresolved and rendered it as its source text:
-        // `[text][ref]` written above `[ref]: /target` came out literally
-        // (carve-php#1937).
-        //
-        // Calling the whole finish rather than the forward-reference walk
-        // alone is deliberate: the work the walk defers - footnote bodies
-        // discovered mid-walk, caption slots, the collected definitions
-        // themselves - has to land before anything can be resolved against it.
-        $this->state->session->discoveringDefinitions = false;
-        $this->finishIntegratedDefinitionPass($document, $lines);
-        $document->setSourceLength($sourceLength);
-
-        return $document;
-    }
-
-    public function getReference(string $label): ?ReferenceDefinition
-    {
-        if (!LabelKey::isSingleLine($label)) {
-            return null;
-        }
-
-        return $this->state->session->references[LabelKey::normalize($label)] ?? null;
-    }
-
-    public function getCollapsedReference(string $label): ?ReferenceDefinition
-    {
-        if (!LabelKey::isSingleLine($label)) {
-            return null;
-        }
-
-        return $this->state->session->references[LabelKey::normalize($label)] ?? $this->state->session->headingReferencesByFoldedLabel[$this->headingLabelKey($label)] ?? null;
-    }
-
-    /**
-     * The line pre-scan no longer feeds the implicit-reference index.
-     */
-    protected function registerHeadingReference(string $label, ReferenceDefinition $reference): void
-    {
-        $this->state->session->headingReferencesByFoldedLabel[$this->headingLabelKey($label)] ??= $reference;
-    }
-
-    /**
-     * The heading-index key: NFC-normalized, case exact (PART 9R R1,
-     * CARVE-P9R-010). The second copy of HeadingReferenceCollector::labelKey()
-     * - both must agree, or a reference resolves on one path and not the other.
-     */
-    protected function headingLabelKey(string $label): string
-    {
-        return StringUtil::normalizeNfc($label);
-    }
-
-    /**
-     * Mark a reference as used (for validation warnings)
-     * Only tracks when collectWarnings is enabled.
-     */
-    public function markReferenceUsed(string $label, int $line): void
-    {
-        if ($this->collectWarnings && !isset($this->state->session->usedReferences[$label])) {
-            $this->state->session->usedReferences[$label] = $line;
-        }
-    }
-
-    public function hasFootnote(string $label): bool
-    {
-        return LabelKey::isSingleLine($label) && isset($this->state->session->footnotes[LabelKey::normalize($label)]);
-    }
-
-    /**
-     * Get all abbreviation definitions
-     *
-     * @return array<string, string> Map of abbreviation text to definition
-     */
-    public function getAbbreviations(): array
-    {
-        return $this->state->session->abbreviations;
-    }
-
-    /**
-     * Get the definition for a specific abbreviation
-     */
-    public function getAbbreviation(string $abbr): ?string
-    {
-        return $this->state->session->abbreviations[$abbr] ?? null;
-    }
-
-    /**
-     * Record that a collapsed `[text][]` reference found no definition.
-     *
-     * Called from the inline parser wherever a reference found no definition.
-     * The second pass only runs when this fired, so a document whose
-     * references all resolved parses exactly once.
-     */
-    public function markCollapsedReferenceUnresolved(string $label = ''): void
-    {
-        $this->state->session->sawUnresolvedCollapsedReference = true;
-        if ($label === '') {
-            // An inline parser outside this package may not pass one.
-            $this->state->session->unresolvedReferenceLabelUnknown = true;
-
-            return;
-        }
-
-        $this->state->session->unresolvedReferenceLabels[$this->headingLabelKey(
-            trim((string)preg_replace('/\s+/', ' ', $label)),
-        )] = true;
-    }
-
-    /**
-     * Heading references collected from the PARSED TREE, keyed by folded
-     * heading text (PART 11 R1).
-     *
-     * @param array<string, array{0: string, 1: \MarkupCarve\Carve\Parser\ReferenceDefinition}> $references
-     */
-    public function seedHeadingReferences(array $references): void
-    {
-        foreach ($references as $folded => [, $reference]) {
-            $this->state->session->headingReferencesByFoldedLabel[$folded] ??= $reference;
-        }
-    }
-
-    public function addUndefinedReferenceWarning(string $ref, int $line, int $column): void
-    {
-        $this->addWarning(
-            "Undefined reference '{$ref}'",
-            $line,
-            $column,
-            false,
-            'reference',
-            "Define with [{$ref}]: url or use inline link",
-        );
-    }
-
-    /**
-     * Add warning for undefined footnote (called from InlineParser)
-     */
-    public function addUndefinedFootnoteWarning(string $label, int $line, int $column): void
-    {
-        $this->addWarning("Undefined footnote '{$label}'", $line, $column, false);
-    }
-
-    /**
-     * Track an anchor link for validation (called from InlineParser)
-     * Only tracks when collectWarnings is enabled.
-     */
-    public function trackAnchorLink(string $fragment, int $line, int $column): void
-    {
-        if ($this->collectWarnings) {
-            $this->state->session->anchorLinks[] = [
-                'fragment' => $fragment,
-                'line' => $line,
-                'column' => $column,
-            ];
-        }
-    }
-
-    /**
-     * Validate anchor links point to existing IDs in the document
-     *
-     * Checks all links with `#fragment` destinations against:
-     * - Heading IDs (from heading auto-references)
-     * - Explicit `{#id}` attributes on any element
-     */
-    protected function validateAnchorLinks(Document $document): void
-    {
-        if ($this->state->session->anchorLinks === []) {
-            return;
-        }
-
-        // Collect all known anchor targets
-        $knownIds = $this->state->session->headingIds;
-
-        // From explicit {#id} attributes on any node in the AST
-        $this->collectExplicitIds($document, $knownIds);
-
-        // Validate each tracked anchor link. Matching is exact (case-sensitive):
-        // a plain `[link](#fragment)` href is emitted verbatim and HTML fragment
-        // navigation is case-sensitive, so a `#my-heading` link to a
-        // case-preserved `My-Heading` id is genuinely broken and must warn.
-        foreach ($this->state->session->anchorLinks as $anchor) {
-            if (!isset($knownIds[$anchor['fragment']])) {
-                $this->addWarning(
-                    "Broken anchor link '#{$anchor['fragment']}' — no element with this ID exists",
-                    $anchor['line'],
-                    $anchor['column'],
-                    false,
-                    'anchor',
-                    null,
-                );
-            }
-        }
-    }
-
-    /**
-     * Recursively collect explicit {#id} attributes from the AST
-     *
-     * @param \MarkupCarve\Carve\Node\Node $node
-     * @param array<string, bool> $ids
-     */
-    protected function collectExplicitIds(Node $node, array &$ids): void
-    {
-        if ($node->hasAttribute('id')) {
-            $id = $node->getAttribute('id');
-            if ($id !== null && $id !== '') {
-                $ids[$id] = true;
-            }
-        }
-
-        foreach ($node->getChildren() as $child) {
-            $this->collectExplicitIds($child, $ids);
-        }
     }
 
     /**
@@ -8672,85 +6088,9 @@ class BlockParser
         return strpbrk($text, '\\`*_[{^~<$:!"\'-.\n/,=') === false;
     }
 
-    /**
-     * @param array{openParagraph: bool, inFence: bool, fenceChar: string, fenceLength: int, fenceColumn: int, fenceHostColumn: int, inDiv: bool, divFenceLength: int, divColumn: int, absorbingFence: bool, divDepth: int, isLead: bool, inTable: bool, afterInvisible: bool, afterComment: bool, inFootnoteBody: bool, quotedTable: bool, quoteParagraph: bool, nestedColumn: int, nestedIsQuote: bool} $state
-     * @param bool $atContentColumn
-     * @param string $line
-     *
-     * @return array{openParagraph: bool, inFence: bool, fenceChar: string, fenceLength: int, fenceColumn: int, fenceHostColumn: int, inDiv: bool, divFenceLength: int, divColumn: int, absorbingFence: bool, divDepth: int, isLead: bool, inTable: bool, afterInvisible: bool, afterComment: bool, inFootnoteBody: bool, quotedTable: bool, quoteParagraph: bool, nestedColumn: int, nestedIsQuote: bool}
-     */
-    protected function advanceTrailingBlockState(array $state, string $line, bool $atContentColumn = false): array
-    {
-        return $this->advanceTrailingStateCore(TrailingBlockState::fromArray($state), $line, $atContentColumn)->toArray();
-    }
-
     private function advanceTrailingState(TrailingBlockState $state, string $line, bool $atContentColumn = false): TrailingBlockState
     {
-        if ($this->usesLegacyTrailingHook('advanceTrailingBlockState')) {
-            return TrailingBlockState::fromArray($this->advanceTrailingBlockState($state->toArray(), $line, $atContentColumn));
-        }
-
         return $this->advanceTrailingStateCore($state, $line, $atContentColumn);
-    }
-
-    /**
-     * @param array{openParagraph: bool, inFence: bool, fenceChar: string, fenceLength: int, fenceColumn: int, fenceHostColumn: int, inDiv: bool, divFenceLength: int, divColumn: int, absorbingFence: bool, divDepth: int, isLead: bool, inTable: bool, afterInvisible: bool, afterComment: bool, inFootnoteBody: bool, quotedTable: bool, quoteParagraph: bool, nestedColumn: int, nestedIsQuote: bool} $state
-     * @param string $line
-     * @param array<string> $lines
-     * @param bool $closerKnownAhead
-     * @param int $stripColumns
-     * @param bool $atContentColumn
-     * @param int $index
-     *
-     * @return array{openParagraph: bool, inFence: bool, fenceChar: string, fenceLength: int, fenceColumn: int, fenceHostColumn: int, inDiv: bool, divFenceLength: int, divColumn: int, absorbingFence: bool, divDepth: int, isLead: bool, inTable: bool, afterInvisible: bool, afterComment: bool, inFootnoteBody: bool, quotedTable: bool, quoteParagraph: bool, nestedColumn: int, nestedIsQuote: bool}
-     */
-    protected function advanceTrailingBlockStateWithFenceLookahead(
-        array $state,
-        string $line,
-        array $lines,
-        int $index,
-        bool $atContentColumn = false,
-        int $stripColumns = 0,
-        bool $closerKnownAhead = false,
-    ): array {
-        return $this->advanceTrailingStateWithFenceLookaheadCore(TrailingBlockState::fromArray($state), $line, $lines, $index, $atContentColumn, $stripColumns, $closerKnownAhead)->toArray();
-    }
-
-    /**
-     * @param \MarkupCarve\Carve\Parser\TrailingBlockState $state
-     * @param string $line
-     * @param array<string> $lines
-     * @param bool $closerKnownAhead
-     * @param int $stripColumns
-     * @param bool $atContentColumn
-     * @param int $index
-     */
-    private function advanceTrailingStateWithFenceLookahead(
-        TrailingBlockState $state,
-        string $line,
-        array $lines,
-        int $index,
-        bool $atContentColumn = false,
-        int $stripColumns = 0,
-        bool $closerKnownAhead = false,
-    ): TrailingBlockState {
-        if ($this->usesLegacyTrailingHook('advanceTrailingBlockStateWithFenceLookahead')) {
-            return TrailingBlockState::fromArray($this->advanceTrailingBlockStateWithFenceLookahead($state->toArray(), $line, $lines, $index, $atContentColumn, $stripColumns, $closerKnownAhead));
-        }
-
-        return $this->advanceTrailingStateWithFenceLookaheadCore($state, $line, $lines, $index, $atContentColumn, $stripColumns, $closerKnownAhead);
-    }
-
-    /**
-     * @param string $kind
-     * @param string $line
-     * @param array<string> $lines
-     * @param int $index
-     * @param array{openParagraph: bool, inFence: bool, fenceChar: string, fenceLength: int, fenceColumn: int, fenceHostColumn: int, inDiv: bool, divFenceLength: int, divColumn: int, absorbingFence: bool, divDepth: int, isLead: bool, inTable: bool, afterInvisible: bool, afterComment: bool, inFootnoteBody: bool, quotedTable: bool, quoteParagraph: bool, nestedColumn: int, nestedIsQuote: bool} $trailingState
-     */
-    protected function attachedBlockHasEnded(string $kind, string $line, array $lines, int $index, array $trailingState): bool
-    {
-        return $this->trailingBlockHasEndedCore($kind, $line, $lines, $index, TrailingBlockState::fromArray($trailingState));
     }
 
     /**
@@ -8762,83 +6102,7 @@ class BlockParser
      */
     private function trailingBlockHasEnded(string $kind, string $line, array $lines, int $index, TrailingBlockState $trailingState): bool
     {
-        if ($this->usesLegacyTrailingHook('attachedBlockHasEnded')) {
-            return $this->attachedBlockHasEnded($kind, $line, $lines, $index, $trailingState->toArray());
-        }
-
         return $this->trailingBlockHasEndedCore($kind, $line, $lines, $index, $trailingState);
-    }
-
-    /**
-     * Collect continuation lines for a normal list item.
-     *
-     * @param array<string> $lines All lines being parsed.
-     * @param int $i Index of the first line after the marker line.
-     * @param int $count Total line count.
-     * @param int $baseIndent The list's base column.
-     * @param int $contentIndent The item's content column.
-     * @param array<string> $itemLines Collected item lines, appended in place.
-     * @param array<int, int> $itemLineMap Source-line map, appended in place.
-     * @param \MarkupCarve\Carve\Parser\TrailingBlockState $trailingState
-     * @param bool $leadIsBareContinuationMarker
-     * @param array<int, true> $authoredBaseEligible
-     * @param int|null $unclosedFenceBase
-     *
-     * @return array{0: int, 1: \MarkupCarve\Carve\Parser\TrailingBlockState}
-     */
-    private function collectPlainContinuation(
-        array $lines,
-        int $i,
-        int $count,
-        int $baseIndent,
-        int $contentIndent,
-        array &$itemLines,
-        array &$itemLineMap,
-        TrailingBlockState $trailingState,
-        bool $leadIsBareContinuationMarker = false,
-        array &$authoredBaseEligible = [],
-        ?int &$unclosedFenceBase = null,
-    ): array {
-        if ($this->usesLegacyTrailingHook('collectPlainListItemContinuation')) {
-            [$next, $state] = $this->collectPlainListItemContinuation($lines, $i, $count, $baseIndent, $contentIndent, $itemLines, $itemLineMap, $trailingState->toArray(), $leadIsBareContinuationMarker, $authoredBaseEligible);
-
-            return [$next, TrailingBlockState::fromArray($state)];
-        }
-
-        return $this->collectPlainContinuationCore($lines, $i, $count, $baseIndent, $contentIndent, $itemLines, $itemLineMap, $trailingState, $leadIsBareContinuationMarker, $authoredBaseEligible, $unclosedFenceBase);
-    }
-
-    /**
-     * Collect continuation lines for a normal list item.
-     *
-     * @param array<string> $lines All lines being parsed.
-     * @param int $i Index of the first line after the marker line.
-     * @param int $count Total line count.
-     * @param int $baseIndent The list's base column.
-     * @param int $contentIndent The item's content column.
-     * @param array<string> $itemLines Collected item lines, appended in place.
-     * @param array<int, int> $itemLineMap Source-line map, appended in place.
-     * @param array{openParagraph: bool, inFence: bool, fenceChar: string, fenceLength: int, fenceColumn: int, fenceHostColumn: int, inDiv: bool, divFenceLength: int, divColumn: int, absorbingFence: bool, divDepth: int, isLead: bool, inTable: bool, afterInvisible: bool, afterComment: bool, inFootnoteBody: bool, quotedTable: bool, quoteParagraph: bool, nestedColumn: int, nestedIsQuote: bool} $trailingState
-     * @param bool $leadIsBareContinuationMarker
-     * @param array<int, true> $authoredBaseEligible
-     *
-     * @return array{0: int, 1: array{openParagraph: bool, inFence: bool, fenceChar: string, fenceLength: int, fenceColumn: int, fenceHostColumn: int, inDiv: bool, divFenceLength: int, divColumn: int, absorbingFence: bool, divDepth: int, isLead: bool, inTable: bool, afterInvisible: bool, afterComment: bool, inFootnoteBody: bool, quotedTable: bool, quoteParagraph: bool, nestedColumn: int, nestedIsQuote: bool}}
-     */
-    protected function collectPlainListItemContinuation(
-        array $lines,
-        int $i,
-        int $count,
-        int $baseIndent,
-        int $contentIndent,
-        array &$itemLines,
-        array &$itemLineMap,
-        array $trailingState,
-        bool $leadIsBareContinuationMarker = false,
-        array &$authoredBaseEligible = [],
-    ): array {
-        [$next, $state] = $this->collectPlainContinuationCore($lines, $i, $count, $baseIndent, $contentIndent, $itemLines, $itemLineMap, TrailingBlockState::fromArray($trailingState), $leadIsBareContinuationMarker, $authoredBaseEligible);
-
-        return [$next, $state->toArray()];
     }
 
     private function sourceMapper(): BlockSourceMapper
@@ -8873,10 +6137,8 @@ class BlockParser
             \Closure::fromCallable([$this, 'advanceAttachedKind']),
             \Closure::fromCallable([$this, 'advanceItemCommentFence']),
             \Closure::fromCallable([$this, 'advanceItemDefinitionBody']),
-            $this->usesLegacyTrailingHook('advanceTrailingBlockState') ? \Closure::fromCallable([$this, 'advanceTrailingState']) : null,
-            $this->usesLegacyTrailingHook('advanceTrailingBlockStateWithFenceLookahead') ? \Closure::fromCallable([$this, 'advanceTrailingStateWithFenceLookahead']) : null,
             \Closure::fromCallable([$this, 'commentFenceSpanEnd']),
-            \Closure::fromCallable([$this, 'continuationAttachesAtColumnZero']),
+            \Closure::fromCallable([$this, 'continuationFollowerIsEligible']),
             \Closure::fromCallable([$this, 'continuationMarkerHasIndentedFollower']),
             \Closure::fromCallable([$this, 'definitionBodyContinuesPastBlank']),
             \Closure::fromCallable([$this, 'entryOpensContainer']),
@@ -8899,8 +6161,22 @@ class BlockParser
             $this->sourceMapper(),
             \Closure::fromCallable([$this, 'spanningConstruct']),
             \Closure::fromCallable([$this, 'startsNewBlock']),
-            $this->usesLegacyTrailingHook('attachedBlockHasEnded') ? \Closure::fromCallable([$this, 'trailingBlockHasEnded']) : null,
             \Closure::fromCallable([$this, 'wrappedItemAttributeLength']),
+            \Closure::fromCallable([$this, 'advanceNestedLeadFenceState']),
+            \Closure::fromCallable([$this, 'leadBottomIsContinuationMarker']),
+            \Closure::fromCallable([$this, 'leadBottomOpensFence']),
+            \Closure::fromCallable([$this, 'keptCommentDelimiter']),
+            fn (): BlockQuoteBuilder => $this->quotesBuilder(),
+        );
+    }
+
+    private function nestedLeadFenceScanner(): NestedLeadFenceScanner
+    {
+        return $this->nestedLeadFenceService ??= new NestedLeadFenceScanner(
+            fn (): ListParser => $this->listParser,
+            fn (): FencedBlockParser => $this->fencedBlockParser,
+            \Closure::fromCallable([$this, 'listMarkerWidthFor']),
+            \Closure::fromCallable([$this, 'advanceTrailingState']),
         );
     }
 
@@ -8914,14 +6190,11 @@ class BlockParser
             getListParser: fn (): ListParser => $this->listParser,
             getTableParser: fn (): TableParser => $this->tableParser,
             advanceItemCommentFenceCallback: \Closure::fromCallable([$this, 'advanceItemCommentFence']),
-            advanceTrailingStateCallback: $this->usesLegacyTrailingHook('advanceTrailingBlockState') ? \Closure::fromCallable([$this, 'advanceTrailingState']) : null,
-            advanceTrailingStateWithFenceLookaheadCallback: $this->usesLegacyTrailingHook('advanceTrailingBlockStateWithFenceLookahead') ? \Closure::fromCallable([$this, 'advanceTrailingStateWithFenceLookahead']) : null,
             attachListContinuationCallback: \Closure::fromCallable([$this, 'attachListContinuation']),
             blockQuoteExtentThroughDefinitionCallback: \Closure::fromCallable([$this, 'blockQuoteExtentThroughDefinition']),
             blockQuoteLineContentCallback: \Closure::fromCallable([$this, 'blockQuoteLineContent']),
             collectListContinuationBlockCallback: \Closure::fromCallable([$this, 'collectListContinuationBlock']),
             collectMarkerLeadItemCallback: \Closure::fromCallable([$this, 'collectMarkerLeadItem']),
-            collectPlainContinuationCallback: $this->usesLegacyTrailingHook('collectPlainListItemContinuation') ? \Closure::fromCallable([$this, 'collectPlainContinuation']) : null,
             consumeLooseKeyCallback: \Closure::fromCallable([$this, 'consumeLooseKey']),
             containerExtentBeforeADefinitionCallback: \Closure::fromCallable([$this, 'containerExtentBeforeADefinition']),
             contentRendersNothingCallback: \Closure::fromCallable([$this, 'contentRendersNothing']),
@@ -8930,7 +6203,6 @@ class BlockParser
             indentedContinuationOpensBlockCallback: \Closure::fromCallable([$this, 'indentedContinuationOpensBlock']),
             isBlockElementStartCallback: \Closure::fromCallable([$this, 'isBlockElementStart']),
             isCommentLineOrFenceCallback: \Closure::fromCallable([$this, 'isCommentLineOrFence']),
-            isContinuationMarkerCallback: \Closure::fromCallable([$this, 'isContinuationMarker']),
             isFoldableInvisibleLineCallback: \Closure::fromCallable([$this, 'isFoldableInvisibleLine']),
             keptCommentDelimiterCallback: \Closure::fromCallable([$this, 'keptCommentDelimiter']),
             leadBottomIsContinuationMarkerCallback: \Closure::fromCallable([$this, 'leadBottomIsContinuationMarker']),
@@ -8941,9 +6213,9 @@ class BlockParser
             markerFreeContentCallback: \Closure::fromCallable([$this, 'markerFreeContent']),
             parseBlocksCallback: \Closure::fromCallable([$this, 'parseBlocks']),
             startsNewBlockCallback: \Closure::fromCallable([$this, 'startsNewBlock']),
-            subContentHasLooseningBlankCallback: \Closure::fromCallable([$this, 'subContentHasLooseningBlank']),
             wrappedBlockAttributeLengthCallback: \Closure::fromCallable([$this, 'wrappedBlockAttributeLength']),
             isBlockAttributeLineCallback: \Closure::fromCallable([$this, 'isBlockAttributeLine']),
+            startsWrappedBlockAttributesCallback: \Closure::fromCallable([$this, 'startsWrappedBlockAttributes']),
             parseItemBlocksCallback: static::class !== self::class ? \Closure::fromCallable([$this, 'parseItemBlocks']) : null,
             canRepairParagraphLocallyCallback: fn (): bool => $this->blockMatchers === [],
         );
@@ -8958,10 +6230,9 @@ class BlockParser
             getFencedBlockParser: fn (): FencedBlockParser => $this->fencedBlockParser,
             getInlineParser: fn (): InlineParser => $this->inlineParser,
             getListParser: fn (): ListParser => $this->listParser,
-            advanceTrailingStateWithFenceLookaheadCallback: $this->usesLegacyTrailingHook('advanceTrailingBlockStateWithFenceLookahead') ? \Closure::fromCallable([$this, 'advanceTrailingStateWithFenceLookahead']) : null,
             applyPendingAttributesCallback: \Closure::fromCallable([$this, 'applyPendingAttributes']),
             consumeLooseKeyCallback: \Closure::fromCallable([$this, 'consumeLooseKey']),
-            continuationAttachesAtColumnZeroCallback: \Closure::fromCallable([$this, 'continuationAttachesAtColumnZero']),
+            continuationFollowerIsEligibleCallback: \Closure::fromCallable([$this, 'continuationFollowerIsEligible']),
             endContainerAttributeScopeCallback: \Closure::fromCallable([$this, 'endContainerAttributeScope']),
             endsDefinitionTermCallback: \Closure::fromCallable([$this, 'endsDefinitionTerm']),
             isBlockAttributeLineCallback: \Closure::fromCallable([$this, 'isBlockAttributeLine']),
@@ -9025,14 +6296,12 @@ class BlockParser
             getFencedBlockParser: fn (): FencedBlockParser => $this->fencedBlockParser,
             getListParser: fn (): ListParser => $this->listParser,
             getTableParser: fn (): TableParser => $this->tableParser,
-            advanceTrailingStateCallback: $this->usesLegacyTrailingHook('advanceTrailingBlockState') ? \Closure::fromCallable([$this, 'advanceTrailingState']) : null,
             endContainerAttributeScopeCallback: \Closure::fromCallable([$this, 'endContainerAttributeScope']),
             endsBlockQuoteCallback: \Closure::fromCallable([$this, 'endsBlockQuote']),
             hasClosingCommentFenceAheadInBlockQuoteCallback: \Closure::fromCallable([$this, 'hasClosingCommentFenceAheadInBlockQuote']),
             isAbbreviationDefinitionLineCallback: \Closure::fromCallable([$this, 'isAbbreviationDefinitionLine']),
             isBlockAttributeLineCallback: \Closure::fromCallable([$this, 'isBlockAttributeLine']),
             isCommentLineOrFenceCallback: \Closure::fromCallable([$this, 'isCommentLineOrFence']),
-            isContinuationMarkerCallback: \Closure::fromCallable([$this, 'isContinuationMarker']),
             isDefinitionLineForEnclosingItemCallback: \Closure::fromCallable([$this, 'isDefinitionLineForEnclosingItem']),
             isReferenceDefinitionLineCallback: \Closure::fromCallable([$this, 'isReferenceDefinitionLine']),
             listMarkerWidthCallback: \Closure::fromCallable([$this, 'listMarkerWidth']),

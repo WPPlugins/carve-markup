@@ -7,6 +7,7 @@ namespace MarkupCarve\Carve\Converter;
 use Closure;
 use InvalidArgumentException;
 use MarkupCarve\Carve\CarveConverter;
+use MarkupCarve\Carve\Converter\Bbcode\Mark;
 use MarkupCarve\Carve\Node\Inline\Emphasis;
 use MarkupCarve\Carve\Node\Inline\EscapedText;
 use MarkupCarve\Carve\Node\Inline\HardBreak;
@@ -23,6 +24,7 @@ use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Inline\Underline;
 use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Renderer\Utility\DocumentSentinels;
+use MarkupCarve\Carve\Util\StringUtil;
 
 /**
  * Converts BBCode markup to Carve
@@ -61,6 +63,11 @@ class BbcodeToCarve
     protected array $codeSentinels = ['', ''];
 
     /**
+     * @var array<int, array{attribution: string, dropped: array<int, array{field: string, unnamed: bool}>}>
+     */
+    protected array $quoteFieldDrops = [];
+
+    /**
      * The preferred first code point of the run picked for the list boundary.
      *
      * @var int
@@ -93,6 +100,8 @@ class BbcodeToCarve
                 'BBCode input exceeds maximum length of ' . self::MAX_INPUT_LENGTH . ' bytes',
             );
         }
+        $this->quoteFieldDrops = [];
+        $bbcode = StringUtil::toValidUtf8($bbcode);
 
         // A U+0000 IN THE INPUT IS REPLACED BY U+FFFD, before anything reads the
         // text. An importer is the same boundary as an ingest, and PART 12 §21
@@ -166,7 +175,60 @@ class BbcodeToCarve
 
     public function convertWithFidelityReport(string $bbcode): MigrationResult
     {
-        return $this->assessedMigrationResult($bbcode, $this->convert($bbcode), 'bbcode');
+        $value = $this->convert($bbcode);
+        $source = str_replace(["\r\n", "\r"], "\n", StringUtil::toValidUtf8($bbcode));
+        $result = $this->assessedMigrationResult($source, $value, 'bbcode');
+        $diagnostics = $result->diagnostics;
+        $visible = $source;
+        foreach (
+            [
+                '/\[code(?:=[^\]]*)?\][\s\S]*?\[\/code\]/i',
+                '/\[(?:c|icode)\][\s\S]*?\[\/(?:c|icode)\]/i',
+                '/\[noparse\][\s\S]*?\[\/noparse\]/i',
+            ] as $pattern
+        ) {
+            $visible = preg_replace_callback(
+                $pattern,
+                static fn (array $match): string => preg_replace('/[^\n]/', ' ', $match[0]) ?? $match[0],
+                $visible,
+            ) ?? $visible;
+        }
+        preg_match_all('/\[quote(?:[= ]([^\]]*))?\]/i', $visible, $quotes, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
+        $tags = [];
+        $line = 1;
+        $scanned = 0;
+        foreach ($quotes as $quote) {
+            $offset = $quote[0][1];
+            $line += substr_count($visible, "\n", $scanned, $offset - $scanned);
+            $scanned = $offset;
+            $tags[] = ['line' => $line, 'attribution' => str_replace('\\', '', $quote[1][0] ?? '')];
+        }
+        $next = 0;
+        foreach ($this->quoteFieldDrops as $quoteDrop) {
+            $wanted = str_replace('\\', '', $quoteDrop['attribution']);
+            $found = $next;
+            while (isset($tags[$found]) && $tags[$found]['attribution'] !== $wanted) {
+                $found++;
+            }
+            $at = isset($tags[$found]) ? $found : min($next, count($tags) - 1);
+            if (isset($tags[$found])) {
+                $next = $found + 1;
+            }
+            foreach ($quoteDrop['dropped'] as $drop) {
+                $diagnostics[] = new MigrationDiagnostic(
+                    'bbcode-quote-field-dropped',
+                    $drop['unnamed']
+                        ? 'Dropped the unnamed quote attribution text "' . $drop['field'] . '", which an explicit name= replaced.'
+                        : 'Dropped the quote attribution field ' . $drop['field'] . '.',
+                    'warning',
+                    'dropped',
+                    'exact',
+                    'line:' . ($tags[$at]['line'] ?? 1),
+                );
+            }
+        }
+
+        return new MigrationResult($value, 'bbcode', $diagnostics);
     }
 
     /**
@@ -345,6 +407,9 @@ class BbcodeToCarve
         $text = preg_replace_callback('/\[(?:c|icode)\].*?\[\/(?:c|icode)\]/is', $protect, $text) ?? $text;
         $text = preg_replace_callback('/\[url\].*?\[\/url\]/is', $protect, $text) ?? $text;
         $text = preg_replace_callback('/\[img(?:=[^\]]*)?\].*?\[\/img\]/is', $protect, $text) ?? $text;
+        // A quote opener with its fields after a space (`[quote name="bob"]`) is a
+        // tag too; the pattern below only sees `[tag=...]`.
+        $text = preg_replace_callback('/\[quote [^\]]*\]/i', $protect, $text) ?? $text;
         $text = preg_replace_callback('/\[\/?[a-z][a-z0-9]*(?:=[^\]]*)?\]/i', $protect, $text) ?? $text;
         // `[*]` is the list-item tag, and the pattern above cannot see it - it
         // requires a letter after the bracket. Left unprotected, two of them on
@@ -413,11 +478,11 @@ class BbcodeToCarve
      * innermost open one stays literal text, and so does an open tag never
      * closed (marked, and unwound by flattenSameKind()).
      *
-     * @return array<int, string|\MarkupCarve\Carve\Converter\BbcodeMark>
+     * @return array<int, string|\MarkupCarve\Carve\Converter\Bbcode\Mark>
      */
     protected function parseMarks(string $text): array
     {
-        $root = new BbcodeMark('', '');
+        $root = new Mark('', '');
         $stack = [$root];
         $from = 0;
         preg_match_all('/\[(\/?)(b|i|u|s)\]/i', $text, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
@@ -428,7 +493,7 @@ class BbcodeToCarve
             $top->children[] = substr($text, $from, $offset - $from);
             $from = $offset + strlen($whole);
             if ($match[1][0] === '') {
-                $node = new BbcodeMark($kind, $whole);
+                $node = new Mark($kind, $whole);
                 $top->children[] = $node;
                 $stack[] = $node;
             } elseif ($top->kind === $kind) {
@@ -453,14 +518,14 @@ class BbcodeToCarve
      * nesting depth is the author's; with four kinds the tree left behind is at
      * most four deep, which keeps writeMarks() recursion bounded.
      *
-     * @param array<int, string|\MarkupCarve\Carve\Converter\BbcodeMark> $pieces
+     * @param array<int, string|\MarkupCarve\Carve\Converter\Bbcode\Mark> $pieces
      *
-     * @return array<int, string|\MarkupCarve\Carve\Converter\BbcodeMark>
+     * @return array<int, string|\MarkupCarve\Carve\Converter\Bbcode\Mark>
      */
     protected function flattenSameKind(array $pieces): array
     {
-        $root = new BbcodeMark('', '');
-        /** @var array<int, array{src: array<int, string|\MarkupCarve\Carve\Converter\BbcodeMark>, i: int, out: \MarkupCarve\Carve\Converter\BbcodeMark, open: array<string, true>}> $frames */
+        $root = new Mark('', '');
+        /** @var array<int, array{src: array<int, string|\MarkupCarve\Carve\Converter\Bbcode\Mark>, i: int, out: \MarkupCarve\Carve\Converter\Bbcode\Mark, open: array<string, true>}> $frames */
         $frames = [['src' => $pieces, 'i' => 0, 'out' => $root, 'open' => []]];
         while ($frames !== []) {
             $last = count($frames) - 1;
@@ -480,7 +545,7 @@ class BbcodeToCarve
             } elseif (isset($frame['open'][$piece->kind])) {
                 $frames[] = ['src' => $piece->children, 'i' => 0, 'out' => $frame['out'], 'open' => $frame['open']];
             } else {
-                $node = new BbcodeMark($piece->kind, $piece->open);
+                $node = new Mark($piece->kind, $piece->open);
                 $frame['out']->children[] = $node;
                 $frames[] = ['src' => $piece->children, 'i' => 0, 'out' => $node, 'open' => $frame['open'] + [$piece->kind => true]];
             }
@@ -493,7 +558,7 @@ class BbcodeToCarve
      * For each piece, the first character written after it, or '' when nothing
      * is. One pass from the right, so a run of empty tags costs nothing per tag.
      *
-     * @param array<int, string|\MarkupCarve\Carve\Converter\BbcodeMark> $pieces
+     * @param array<int, string|\MarkupCarve\Carve\Converter\Bbcode\Mark> $pieces
      *
      * @return array<int, string>
      */
@@ -523,7 +588,7 @@ class BbcodeToCarve
      * read back, or that the writer would brace, takes the braced form, as does
      * a `/` around content that would read back as bold-italic.
      *
-     * @param array<int, string|\MarkupCarve\Carve\Converter\BbcodeMark> $pieces
+     * @param array<int, string|\MarkupCarve\Carve\Converter\Bbcode\Mark> $pieces
      * @param string $outerNext
      * @param string $prev
      *
@@ -802,7 +867,8 @@ class BbcodeToCarve
         $copy = '';
         $origin = [];
         $from = 0;
-        preg_match_all('/\[(\/?)(\*|[a-z][a-z0-9]*)(=[^\]\n]*)?\]/i', $text, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
+        // A quote opener also takes its fields after a space (`[quote name="bob"]`).
+        preg_match_all('/\[(\/?)(\*|[a-z][a-z0-9]*)(=[^\]\n]*|(?<=\[quote) [^\]\n]*)?\]/i', $text, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
         foreach ($matches as $match) {
             [$whole, $at] = $match[0];
             if ($at > 0 && $text[$at - 1] === '\\') {
@@ -984,6 +1050,11 @@ class BbcodeToCarve
             }
 
             if (preg_match('/\\G\[quote(?:[= ]([^\]]*))?\]/i', $text, $m, 0, $i)) {
+                $dropped = [];
+                if (!empty($m[1])) {
+                    $this->formatAttribution($m[1], $dropped);
+                }
+                $this->quoteFieldDrops[] = ['attribution' => $m[1] ?? '', 'dropped' => $dropped ?? []];
                 $contents[] = '';
                 $authors[] = $m[1] ?? null;
                 $top++;
@@ -1042,76 +1113,197 @@ class BbcodeToCarve
         // Ensure blank line before blockquote for proper Carve block separation
         $output = "\n\n" . implode("\n", $quoted) . "\n";
 
-        if ($author !== null && $author !== '') {
-            $output .= '^ ' . $this->formatAttribution($author) . "\n";
+        $caption = $author === null ? '' : $this->formatAttribution($author);
+        if ($caption !== '') {
+            $output .= '^ ' . $caption . "\n";
         }
 
         return $output . "\n";
     }
 
     /**
-     * Parse BBCode quote attribution and format as "name (datetime) #id".
+     * Split an attribution into `key=value` fields, quoted texts and bare words.
      *
-     * Handles formats like:
-     * - username
-     * - username date="2024-01-01"
-     * - "9" name="user" date="2024-01-01 12:30"
-     * - id="9" name="user" date="2024-01-01"
+     * @return array<int, array{kind: string, key: string, value: string, quoted: bool, index: int}>
      */
-    protected function formatAttribution(string $attribution): string
+    protected function attributionParts(string $attribution): array
     {
-        $attribution = trim($attribution);
-        $remaining = $attribution;
+        $parts = [];
+        $length = strlen($attribution);
+        // ASCII whitespace only, so every engine splits an attribution at the same places.
+        $space = " \t\n\r\f";
+        $quotedEnd = static function (int $from) use ($attribution, $length): int {
+            if ($from >= $length || ($attribution[$from] !== '"' && $attribution[$from] !== "'")) {
+                return -1;
+            }
+            $close = strpos($attribution, $attribution[$from], $from + 1);
+
+            return $close === false ? -1 : $close;
+        };
+        $i = 0;
+        while ($i < $length) {
+            if (str_contains($space, $attribution[$i])) {
+                $i++;
+
+                continue;
+            }
+            $index = count($parts);
+            if (preg_match('/\G[A-Za-z_][A-Za-z0-9_-]*=/', $attribution, $key, 0, $i) === 1) {
+                $from = $i + strlen($key[0]);
+                $close = $quotedEnd($from);
+                if ($close === -1) {
+                    $to = $from + strcspn($attribution, $space, $from);
+                    $value = substr($attribution, $from, $to - $from);
+                    $i = $to;
+                } else {
+                    $value = substr($attribution, $from + 1, $close - $from - 1);
+                    $i = $close + 1;
+                }
+                $parts[] = ['kind' => 'field', 'key' => substr($key[0], 0, -1), 'value' => $value, 'quoted' => false, 'index' => $index];
+
+                continue;
+            }
+            $close = $quotedEnd($i);
+            if ($close !== -1) {
+                $parts[] = ['kind' => 'text', 'key' => '', 'value' => substr($attribution, $i + 1, $close - $i - 1), 'quoted' => true, 'index' => $index];
+                $i = $close + 1;
+
+                continue;
+            }
+            $to = $i + strcspn($attribution, $space, $i);
+            $parts[] = ['kind' => 'text', 'key' => '', 'value' => substr($attribution, $i, $to - $i), 'quoted' => false, 'index' => $index];
+            $i = $to;
+        }
+
+        return $parts;
+    }
+
+    /**
+     * Read a quote attribution into its `name (date) #id` caption and collect the
+     * parts it drops, in source order. docs/format-bridges.md, "BBCode quote
+     * attribution reading", is the contract.
+     *
+     * @param string $attribution
+     * @param array<int, array{field: string, unnamed: bool}>|null $droppedFields
+     */
+    protected function formatAttribution(string $attribution, ?array &$droppedFields = null): string
+    {
+        $parts = $this->attributionParts($attribution);
+        /** @var array<int, array{field: string, unnamed: bool, index: int}> $drops */
+        $drops = [];
+        /** @var array<string, array{kind: string, key: string, value: string, quoted: bool, index: int}> $first */
+        $first = [];
+        $texts = [];
+        foreach ($parts as $part) {
+            if ($part['kind'] === 'text') {
+                if ($part['value'] !== '') {
+                    $texts[] = $part;
+                }
+
+                continue;
+            }
+            $kind = strtolower($part['key']);
+            if ($kind === 'author') {
+                $kind = 'name';
+            }
+            $known = in_array($kind, ['name', 'post_id', 'id', 'date', 'time'], true);
+            $usable = $part['value'] !== '' && (($kind !== 'post_id' && $kind !== 'id') || preg_match('/^[0-9]+$/', $part['value']) === 1);
+            if (!$known || !$usable || isset($first[$kind])) {
+                $drops[] = ['field' => $part['key'], 'unnamed' => false, 'index' => $part['index']];
+            } else {
+                $first[$kind] = $part;
+            }
+        }
 
         $id = null;
-        $name = null;
-        $datetime = null;
-
-        // Extract id="..." or bare "..." at start (post/message ID)
-        if (preg_match('/^["\'](\d+)["\']/', $remaining, $m)) {
-            $id = $m[1];
-            $remaining = trim(substr($remaining, strlen($m[0])));
-        } elseif (preg_match('/\bid=["\']?(\d+)["\']?/i', $remaining, $m)) {
-            $id = $m[1];
-            $remaining = str_replace($m[0], '', $remaining);
+        $leadingId = $texts !== [] && $texts[0]['quoted'] && $texts[0]['index'] === 0 && preg_match('/^[0-9]+$/', $texts[0]['value']) === 1
+            ? array_shift($texts)
+            : null;
+        if (isset($first['post_id'])) {
+            $id = $first['post_id']['value'];
+            if (isset($first['id'])) {
+                $drops[] = ['field' => $first['id']['key'], 'unnamed' => false, 'index' => $first['id']['index']];
+            }
+        } elseif (isset($first['id'])) {
+            $id = $first['id']['value'];
+        } elseif ($leadingId !== null) {
+            $id = $leadingId['value'];
+        }
+        // A leading `"9"` that a field outranks is reported under the field it stands for.
+        if ($leadingId !== null && (isset($first['post_id']) || isset($first['id']))) {
+            $drops[] = ['field' => 'id', 'unnamed' => false, 'index' => $leadingId['index']];
         }
 
-        // Extract name="..."
-        if (preg_match('/\bname=["\']([^"\']+)["\']/i', $remaining, $m)) {
-            $name = $m[1];
-            $remaining = str_replace($m[0], '', $remaining);
+        $text = implode(' ', array_column($texts, 'value'));
+        if ($id === null && preg_match('/^(.+);([0-9]+)$/s', $text, $m) === 1) {
+            $text = $m[1];
+            $id = $m[2];
+            foreach ($texts as $index => $part) {
+                if ($index === count($texts) - 1) {
+                    $part['value'] = preg_replace('/;[0-9]+$/', '', $part['value']) ?? '';
+                    $texts[$index] = $part;
+                }
+            }
         }
 
-        // Extract date="..." (may include time)
-        if (preg_match('/\bdate=["\']([^"\']+)["\']/i', $remaining, $m)) {
-            $datetime = $m[1];
-            $remaining = str_replace($m[0], '', $remaining);
+        $name = isset($first['name']) ? $first['name']['value'] : $text;
+        if (isset($first['name'])) {
+            $run = null;
+            foreach ($texts as $part) {
+                if ($part['quoted'] || $run === null || $part['index'] !== $run['last'] + 1) {
+                    if ($run !== null) {
+                        $drops[] = ['field' => $run['value'], 'unnamed' => true, 'index' => $run['index']];
+                    }
+                    $run = null;
+                    if ($part['value'] !== '') {
+                        if ($part['quoted']) {
+                            $drops[] = ['field' => $part['value'], 'unnamed' => true, 'index' => $part['index']];
+                        } else {
+                            $run = ['value' => $part['value'], 'index' => $part['index'], 'last' => $part['index']];
+                        }
+                    }
+                } else {
+                    $run['value'] .= ' ' . $part['value'];
+                    $run['last'] = $part['index'];
+                }
+            }
+            if ($run !== null) {
+                $drops[] = ['field' => $run['value'], 'unnamed' => true, 'index' => $run['index']];
+            }
         }
 
-        // Extract time="..." separately if present
-        if (preg_match('/\btime=["\']([^"\']+)["\']/i', $remaining, $m)) {
-            $datetime = $datetime !== null ? $datetime . ' ' . $m[1] : $m[1];
-            $remaining = str_replace($m[0], '', $remaining);
+        $date = isset($first['date']) ? $first['date']['value'] : null;
+        if (isset($first['time'])) {
+            $time = $first['time']['value'];
+            if (preg_match('/^[0-9]{9,11}$/', $time) === 1) {
+                if (isset($first['date'])) {
+                    $drops[] = ['field' => $first['date']['key'], 'unnamed' => false, 'index' => $first['date']['index']];
+                }
+                $date = gmdate('Y-m-d', (int)$time);
+            } else {
+                $date = $date !== null ? $date . ' ' . $time : $time;
+            }
         }
 
-        // If no name attribute found, use remaining text as name
-        $remaining = trim($remaining);
-        if ($name === null && $remaining !== '') {
-            $name = $remaining;
+        if ($droppedFields !== null) {
+            usort($drops, static fn (array $a, array $b): int => $a['index'] <=> $b['index']);
+            foreach ($drops as $drop) {
+                $droppedFields[] = ['field' => $drop['field'], 'unnamed' => $drop['unnamed']];
+            }
         }
 
-        // Build output: name (datetime) #id
-        $output = $name ?? '';
-
-        if ($datetime !== null) {
-            $output .= ' (' . $datetime . ')';
+        $caption = [];
+        if ($name !== '') {
+            $caption[] = $name;
         }
-
+        if ($date !== null) {
+            $caption[] = '(' . $date . ')';
+        }
         if ($id !== null) {
-            $output .= ' #' . $id;
+            $caption[] = '#' . $id;
         }
 
-        return trim($output);
+        return implode(' ', $caption);
     }
 
     /**

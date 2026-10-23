@@ -184,6 +184,7 @@
     // The closer a block glues to is not an escaped character: `x\]{.c}` is text.
     var afterEscape = '(?<!(?<!\\\\)(?:\\\\\\\\){0,32}\\\\[^\\n])';
     var noCommentRun = '(?<!\\{%(?:[^%\\n]|%(?!\\})|\\n(?![ \\t\\r]*\\n)){0,4096}%\\}(?:[ \\t]{0,64}\\{[^{}\\n]{0,512}\\}){1,64})';
+    var linkDestinationBeforeAttr = '(?:(?=\\{)(?<=(?<!\\\\)(?:\\\\\\\\){0,32}\\[(?:[^\\[\\]\\\\\\n]|\\\\.){0,4096}\\]\\((?:[^()\\n]|\\([^()\\n]{0,256}\\)|\\([^()\\n]{0,256}\\([^()\\n]{0,256}\\)[^()\\n]{0,256}\\)){0,2048}\\))|(?=\\{)(?<=(?:^(?<![^\\r\\n])|\\n)[^\\[\\]\\n]{0,4096}(?<!(?<!\\\\)(?:\\\\\\\\){0,32}\\\\)\\]\\((?:[^()\\n]|\\([^()\\n]{0,256}\\)|\\([^()\\n]{0,256}\\([^()\\n]{0,256}\\)[^()\\n]{0,256}\\)){0,2048}\\)))';
     var attributes = {
         // TWO ROLES, ONE TOKEN. A standalone attribute LINE may span lines; an
         // INLINE block glued to a construct may not - `attributes` pads and
@@ -200,11 +201,13 @@
         // hard-break rule - Prism applies a pattern to the remaining text chunk,
         // so `^` matches at a chunk boundary rather than a real line start.
         pattern: RegExp(
+            // `(?=\{)` first: every branch starts at `{`, and checking it before the
+            // line-prefix lookbehinds keeps a long run of spaces linear.
             // A block at a line start must fill its line: `{.c} para` and `- {.c} text` are text.
-            '(?<=(?:^(?<![^\\r\\n])|\\n)[ \\t]*)\\{(?!__\\})\\s*' + attrItem + '(?:\\s+' + attrItem + ')*\\s*\\}' + '(?=(?:[ \\t]*\\{(?:"(?:\\\\.|[^"\\\\\\n])*"|\'(?:\\\\.|[^\'\\\\\\n])*\'|[^{}"\'\\n])*\\})*[ \\t]*(?:\\n|$(?![^\\r\\n])))'
-            + '|(?<=[*/_~=`>}:)\\]$<|])' + afterEscape + '\\{(?!__\\})[ \\t]*' + attrItem + '(?:[ \\t]+' + attrItem + ')*[ \\t]*\\}' + noCommentRun
+            '(?=\\{)(?:(?<=(?:^(?<![^\\r\\n])|\\n)[ \\t]*)\\{(?!__\\})\\s*' + attrItem + '(?:\\s+' + attrItem + ')*\\s*\\}' + '(?=(?:[ \\t]*\\{(?:"(?:\\\\.|[^"\\\\\\n])*"|\'(?:\\\\.|[^\'\\\\\\n])*\'|[^{}"\'\\n])*\\})*[ \\t]*(?:\\n|$(?![^\\r\\n])))'
+            + '|(?:(?<=[*/_~=`>}:\\]$<|])|' + linkDestinationBeforeAttr + ')' + afterEscape + '\\{(?!__\\})[ \\t]*' + attrItem + '(?:[ \\t]+' + attrItem + ')*[ \\t]*\\}' + noCommentRun
             + '|(?<=(?:^(?<![^\\r\\n])|\\n)[ \\t]*(?:[-+*]|\\d{1,9}[.)]|[A-Za-z]{1,8}[.)]|\\.))' + '\\{(?!__\\})[ \\t]*' + attrItem + '(?:[ \\t]+' + attrItem + ')*[ \\t]*\\}'
-            + '|(?<=(?:^(?<![^\\r\\n])|\\n)[ \\t]*(?:[-+*]|\\d{1,9}[.)]|[A-Za-z]{1,8}[.)]|\\.)(?:\\{[^{}\\n]*\\})?(?:[ \\t]+\\[[ xX]\\])?[ \\t]+)' + '\\{(?!__\\})\\s*' + attrItem + '(?:\\s+' + attrItem + ')*\\s*\\}' + '(?=[ \\t]*(?:\\n|$(?![^\\r\\n])))',
+            + '|(?<=(?:^(?<![^\\r\\n])|\\n)[ \\t]*(?:[-+*]|\\d{1,9}[.)]|[A-Za-z]{1,8}[.)]|\\.)(?:\\{[^{}\\n]*\\})?(?:[ \\t]+\\[[ xX]\\])?[ \\t]+)' + '\\{(?!__\\})\\s*' + attrItem + '(?:\\s+' + attrItem + ')*\\s*\\}' + '(?=[ \\t]*(?:\\n|$(?![^\\r\\n])))' + ')',
         ),
         greedy: true,
         alias: 'attr-value',
@@ -226,7 +229,7 @@
     // A block-attribute line as a whole body, such as the `{empty}` sentinel.
     var bodyAttributes = function (marker) {
         return {
-            pattern: RegExp('(?<=(?:^(?<![^\\r\\n])|\\n)(?:(?<![\\s\\S])\\uFEFF)?[ \\t]*' + marker + '[ \\t]+)'
+            pattern: RegExp('(?=\\{)(?<=(?:^(?<![^\\r\\n])|\\n)(?:(?<![\\s\\S])\\uFEFF)?[ \\t]*' + marker + '[ \\t]+)'
                 + '\\{(?!__\\})[ \\t]*' + attrItem + '(?:[ \\t]+' + attrItem + ')*[ \\t]*\\}(?=[ \\t]*(?:\\r?\\n|$(?![^\\r\\n])))'),
             greedy: true,
             alias: 'attr-value',
@@ -259,25 +262,41 @@
     var listMarkerBeforeBlock =
         '[ \\t]*(?:(?:[-*] +)*[-*] +(?:\\[[ xX\\-_>?]\\] +)?'
         + '|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)] +|\\. +)';
+    var markerCodeForms = [];
+    for (var depth = 1; depth <= 8; depth++) {
+        markerCodeForms.push([Array(depth).fill('[-*] ').join(''), depth * 2]);
+        markerCodeForms.push([Array(depth).fill('[-*] ').join('') + '\\[[ xX\\-_>?]\\] ', depth * 2]);
+    }
+    for (var digits = 1; digits <= 9; digits++) {
+        markerCodeForms.push(['[0-9]{' + digits + '}[.)] ', digits + 2]);
+    }
+    for (var roman = 2; roman <= 6; roman++) {
+        markerCodeForms.push(['(?:[ivxlcdm]{' + roman + '}|[IVXLCDM]{' + roman + '})[.)] ', roman + 2]);
+    }
+    markerCodeForms.push(['[A-Za-z][.)] ', 3], ['\\. ', 2]);
 
     // A list marker does not interrupt a paragraph: a marker line whose block
     // began with a plain unindented line (after a blank line, the start, or a
     // one-line block) continues that paragraph. Indented lines stay ambiguous.
     // 'list' is greedy so this lookbehind reads the real lines, not a fragment.
-    var oneLineBlock = '[ \\t]*(?:> ?)*(?:#{1,6} |\\+[ \\t\\r]*(?=\\n)|(?:-{3,}|\\*{3,}|_{3,})[ \\t\\r]*(?=\\n)|\\||:{2,}|`{3,}|~{3,}|\\{|%%|\\^ |\\*?\\[[^\\]\\n]*\\]: )';
+    var lonePlusBlock = '(?:\\+|[ \\t]*(?:> )+\\+)[ \\t\\r]*(?=\\n)';
+    var lonePlusLine = '(?:\\+|[ \\t]*(?:> )+\\+)[ \\t\\r]*\\n';
+    var oneLineBlock = '(?:[ \\t]*(?:> ?)*(?:#{1,6} |(?:-{3,}|\\*{3,}|_{3,})[ \\t\\r]*(?=\\n)|\\||:{2,}|`{3,}|~{3,}|\\{|%%|\\^ |\\*?\\[[^\\]\\n]*\\]: )|' + lonePlusBlock + ')';
     var markerLine = '(?:: +|[-*][ {]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)][ {]|\\.[ {])';
     // A lone `+` line, and an attribute line right after one, attach the next
     // block to the container, so neither starts a paragraph run.
     // A lookbehind matches right to left, so each line start is asserted right
     // after its `[^\n]*`: a mid-line split then fails at once.
     var notParagraphContinuation = '(?<!(?:(?<![\\s\\S])|(?<![^\\n])[ \\t\\r>]*\\n'
-        + '|(?![ \\t]*\\+[ \\t\\r]*\\n)(?!(?<=(?<![^\\n])[ \\t]*\\+[ \\t\\r]*\\n)[ \\t]*\\{)(?=' + oneLineBlock + ')(?<![^\\n])[^\\n]*\\n)'
+        + '|(?!' + lonePlusLine + ')(?!(?<=(?<![^\\n])' + lonePlusLine + ')[ \\t]*\\{)(?=' + oneLineBlock + ')(?<![^\\n])[^\\n]*\\n)'
         + '(?![ \\t\\r]|' + markerLine + '|' + oneLineBlock + ')(?<![^\\n])[^\\n]+\\n'
         + '(?:(?![ \\t\\r]*\\n)(?!' + oneLineBlock + ')(?<![^\\n])[^\\n]*\\n){0,16})';
 
     // A fence does not interrupt a paragraph: one at column 0 opens a block only
-    // at the start, after a blank line or after a one-line block.
-    var fenceAfterBlock = '(?:(?<![\\s\\S])\\uFEFF?(?=[`~]{3})|(?=[`~]{3})(?<=(?<![^\\n])(?:[ \\t\\r]*|' + oneLineBlock + '[^\\n]{0,4096})\\n))';
+    // at the start, after a blank line, after a one-line block, or after a list
+    // item whose only content is a comment (a marker line that continues a
+    // paragraph is that paragraph's text).
+    var fenceAfterBlock = '(?:(?<![\\s\\S])\\uFEFF?(?=[`~]{3})|(?=[`~]{3})(?<=(?<![^\\n])(?:[ \\t\\r]*|(?:' + oneLineBlock + '|' + notParagraphContinuation + listMarkerBeforeBlock + '%%)[^\\n]{0,4096})\\n))';
 
     // A caption needs a host above it, past any blank lines: an image alone on
     // its line, a table row, a code fence, a `$$` math line, a quote line, or
@@ -324,12 +343,68 @@
 
     // Cache opener tails in one forward pass. Looking backward to the start
     // of the line at every comment opener makes long comment runs quadratic.
+    /*
+     * A candidate (`head`, group 1 its lookbehind) taken through to its line end
+     * unless its line opens a block. The regex form tested that with a
+     * lookbehind walking back to the line start at every candidate, which is
+     * quadratic on a line of many `%%` runs; here the prefix is read once per
+     * line. A line holding a bare `\r` keeps the exact per-candidate test.
+     */
+    var BLOCK_OPENER_PREFIX = '[ \\t]*(?:> )*(?:(?::{3,}(?: +[a-zA-Z0-9_][\\w-]*)?|#{1,6}|[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)|\\||\\^)';
+    function toLineEndOutsideBlockOpeners(head) {
+        var opener = RegExp(BLOCK_OPENER_PREFIX, 'y');
+        var exact = RegExp('(?<!^(?<![^\\r\\n])' + BLOCK_OPENER_PREFIX + '[^\\n]*)', 'my');
+        var line = { source: null, start: 0, end: -1, stop: -1, bareReturn: false, openerEnd: -1 };
+        var gated = RegExp(head.source, head.flags.includes('g') ? head.flags : head.flags + 'g');
+        gated.exec = function (source) {
+            var match;
+            while ((match = RegExp.prototype.exec.call(this, source))) {
+                var at = match.index + match[1].length;
+                if (line.source !== source || at < line.start || at > line.end) {
+                    line.source = source;
+                    line.start = source.lastIndexOf('\n', at - 1) + 1;
+                    line.end = source.indexOf('\n', at);
+                    if (line.end === -1) line.end = source.length;
+                    // A CRLF line's own `\r` ends the run, as the regex's `[^\r\n]*` did.
+                    line.stop = source[line.end - 1] === '\r' && source[line.end] === '\n' ? line.end - 1 : line.end;
+                    line.bareReturn = source.slice(line.start, line.stop).indexOf('\r') !== -1;
+                    opener.lastIndex = line.start;
+                    line.openerEnd = opener.test(source) ? opener.lastIndex : -1;
+                }
+                var blocked;
+                if (!line.bareReturn && line.openerEnd === -1) blocked = false;
+                else if (!line.bareReturn && at >= line.openerEnd) blocked = true;
+                else {
+                    exact.lastIndex = at;
+                    blocked = !exact.test(source);
+                }
+                if (blocked) {
+                    this.lastIndex = match.index + 1;
+                    continue;
+                }
+                var end = line.stop;
+                if (line.bareReturn) {
+                    var cr = source.indexOf('\r', at);
+                    if (cr !== -1 && cr < end) end = cr;
+                }
+                var result = [source.slice(match.index, end), match[1]];
+                result.index = match.index;
+                result.input = source;
+                this.lastIndex = end;
+                return result;
+            }
+            return null;
+        };
+        return gated;
+    }
+
     function outsideContainerMetadata(pattern) {
         var filtered = RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : pattern.flags + 'g');
+        var baseExec = Object.prototype.hasOwnProperty.call(pattern, 'exec') ? pattern.exec : RegExp.prototype.exec;
         filtered.exec = function (source) {
             var ranges = metadataRanges(source);
             var match;
-            while ((match = RegExp.prototype.exec.call(this, source))) {
+            while ((match = baseExec.call(this, source))) {
                 var offset = match.index + (match[1] ? match[1].length : 0);
                 var low = 0;
                 var high = ranges.length;
@@ -398,7 +473,6 @@
     };
     var destChar = '\\\\[()\\\\]|\\\\(?![()\\\\])|[^ \\t\\r\\n()\\\\]';
     var destination = '(?:' + destChar + '|\\((?:' + destChar + '|\\((?:' + destChar + '){0,256}\\)){0,256}\\)){0,2048}';
-    // A destination is never empty (carve#2070): `[x]()` and `[x]( "t")` are text.
     var nonEmptyDestination = '(?![ \\t\\r\\n)])' + destination;
     var titled = function (quote) {
         return quote + '(?:\\\\' + quote + '|\\\\(?!' + quote + ')|[^' + quote + '\\\\\\r\\n]){0,512}' + quote;
@@ -412,9 +486,10 @@
     // character is one code point rather than a surrogate pair.
     var urlCharUnicode = urlChar.replace(/\(\?!\\uD804.*?\)(?=\[\^)/,
         '(?![\\u{110BD}\\u{110CD}\\u{13430}-\\u{1343F}\\u{1BCA0}-\\u{1BCA3}\\u{1D173}-\\u{1D17A}\\u{E0001}\\u{E0020}-\\u{E007F}])');
-    var linkTail = '\\]\\(' + nonEmptyDestination + '(?: (?:' + titled('"') + '|' + titled('\'') + '))?\\)';
+    var linkTail = '\\]\\((?:' + nonEmptyDestination + '(?: (?:' + titled('"') + '|' + titled('\'') + '))?'
+        + '|[ \\t]*(?=\\))| (?:' + titled('"') + '|' + titled('\'') + ')[ \\t]*)\\)';
     // Only a title directly before the closing `)` is a string.
-    var linkTitle = /(?<= )(?:"(?:\\"|\\(?!")|[^"\\\r\n])*"|'(?:\\'|\\(?!')|[^'\\\r\n])*')(?=\)$(?![^\r\n]))/;
+    var linkTitle = /(?<= )(?:"(?:\\"|\\(?!")|[^"\\\r\n])*"|'(?:\\'|\\(?!')|[^'\\\r\n])*')(?=[ \t]*\)$(?![^\r\n]))/;
     var opaqueInline = '(?:' + opaqueBracedInline
         + '|\\[' + opaqueLabel + linkTail
         + '|<[a-zA-Z][a-zA-Z0-9+.\\-]{0,2047}:' + urlChar + '{1,2048}>'
@@ -855,8 +930,83 @@
     var dlMarker = '[ \\t]*::? +' + dlBlankEnd;
     var dlLazy = '\\n(?![ \\t\\r]*(?:\\n|$))(?!' + otherBlockOpener + ')(?!' + dlMarker + ')[^\\n]*';
     var dlTerm = '[ \\t]*:: +' + dlBlankEnd + '[^\\n]*(?:' + dlLazy + ')*';
-    var dlDescription = '([ \\t]*):( +)' + dlBlankEnd + '[^\\n]*(?:' + dlLazy
+    // A description marker sits at the column of a term or description within
+    // 64 lines above it, which may follow list or description markers on its
+    // line (markup-carve/carve#3458); any other `:` line is no marker.
+    var dlAligned = (function () {
+        var unit = '(?:[ \\t]|[-*+] |[0-9A-Za-z]+[.)] |\\[[ xX\\-_>?]\\] |::? )';
+        var lines = '[^\\n]*\\n(?:[^\\n]*\\n){0,64}';
+        var at = ['\\1::? '];
+        // n columns, a tab running to the next multiple of 4.
+        var cols = function (n, ch) {
+            return '(?:' + ch + '{4}|' + ch + '{0,3}\\t){' + (n >> 2) + '}' + ch + '{' + (n & 3) + '}';
+        };
+        for (var n = 0; n <= 12; n++) {
+            at.push(unit + '*(?=:)(?<=(?<![^\\n])(?:(?<![\\s\\S])\\uFEFF)?' + cols(n, '[^\\t\\n]') + ')::? ' + lines + cols(n, ' ') + '(?<![^\\n]' + cols(n, ' ') + ')');
+        }
+        // Past 64 lines with no marker line the column cannot be read: accept it.
+        at.push('(?:(?![ \\t]*::? )[^\\n]*\\n){64}[ \\t]*');
+        // A term at the start of the text may be a fragment after a list marker
+        // (`- :: t`), whose column Prism cannot see. A list marker takes two
+        // columns at least, and the first description sets the column for the
+        // rest. A document that opens on a term reads the same text, so there a
+        // description indented two or more columns is accepted too.
+        var first = '(?<![\\s\\S])\\uFEFF?:: [^\\n]*\\n(?:(?![ \\t]*: )[^\\n]*\\n){0,64}';
+        at.push(first + '[ \\t]{2,}', first + '(?=[ \\t]{2})\\1: ' + lines + '\\1');
+        return '(?<=(?<![^\\n])(?:(?<![\\s\\S])\\uFEFF)?(?:' + at[0] + lines + '\\1|' + at.slice(1).join('|') + '))';
+    })();
+    // Inside a two-column container (`- x`, `: d`) a tab is measured from the
+    // container's column, so `  \t:: t` stands at its column 4 and a description
+    // at 4 columns or a tab is not its column (PART 9 §24 C5).
+    var dlRelativeTab = '(?<=(?<![^\\n])(?:: |[-*] )(?! )[^\\n]*\\n(?:[ \\t]+(?![ \\t]|[-*] |\\w+[.)] |::? )[^\\n]*\\n|\\r?\\n){0,64}  \\t:: [^\\n]*\\n'
+        + '(?:[ \\t]+(?!::? )[^ \\t\\n][^\\n]*\\n|[ \\t]*\\r?\\n){0,64}(?: {4}|\\t))';
+    var dlDescription = '([ \\t]*)(?=:)' + dlAligned + ':( +)' + dlBlankEnd + '[^\\n]*(?:' + dlLazy
         + '|(?:\\n[ \\t\\r]*(?=\\n))+\\n(?=\\1 \\2[ \\t]*[^\\s])(?!' + otherBlockOpener + ')[^\\n]*)*';
+    // A term indented past column 0 opens a list only at or right of the
+    // content column of a list item or description above it whose lines reach
+    // down to it;
+    // anywhere else the engines fold it into a paragraph. One branch per
+    // column, each checked right after the indentation.
+    var dlTermHosted = (function () {
+        var list = '(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?: \\[[ xX\\-_>?]\\])?';
+        // A description hosts only at column 0 or after list markers on its line.
+        var hostLead = '(?:[ \\t]*' + list + ' +|(?:' + list + ' +)*: +)';
+        // A column-0 lazy line right under a non-blank line keeps the item open.
+        var dlHostLazy = '(?=[^ \\t\\r\\n])(?<=[^ \\t\\r\\n][^\\r\\n]*\\r?\\n)(?!' + otherBlockOpener + ')(?!:: |\\{[^\\n]*\\}[ \\t]*\\r?(?![^\\n]))[^ \\t\\r\\n][^\\n]*';
+        // A marker line right under paragraph text is that paragraph's lazy
+        // text, so it hosts only below a blank or block line, or at the top.
+        var prevOk = '(?=[^\\n])(?<=(?:(?<![\\s\\S])|(?<![^\\n])(?=(?:> ?)*[ \\t]*(?:[\\r\\n]|(?:-{3,}|\\*{3,}|_{3,})[ \\t]*(?=\\r?\\n)|%%|[`~]{3}|(?::{3}|::? )|#{1,6} |\\[[^\\]^\\n]*\\]:(?=\\s)|'
+            + '(?:\\|.*\\||\\{.*\\})(?=[ \\t]*\\r?\\n))|(?:(?:> ?)*\\[\\^|[ \\t]+\\S).*\\n[ \\t]*[-*\\d]).*\\n)'
+            + '(?:[ \\t]*(?:[-*.] |\\w+[.)] ).*\\n(?!:))*)';
+        // n columns of indentation, a tab running to the next multiple of 4.
+        var wsCols = function (n) {
+            return '(?: {4}| {0,3}\\t){' + (n >> 2) + '} {' + (n & 3) + '}';
+        };
+        var at = [];
+        for (var n = 1; n <= 12; n++) {
+            at.push('(?=::)(?<=(?<![^\\n])(?=[^\\n]{0,' + n + '}(?=[^ \\t\\r\\n])(?<=' + prevOk + '(?<![^\\n])' + hostLead + ')[^ \\t\\r\\n])'
+                + '[^\\n]*\\n(?:(?:[ \\t]*\\r?|[ \\t]+[^ \\t\\r\\n][^\\n]*|' + dlHostLazy + ')\\n){0,64}' + wsCols(n) + ')');
+        }
+        // Past column 12 the column is not compared (a branch per column costs
+        // too much): any host above accepts it.
+        at.push('(?=::)(?<=' + prevOk + '(?<![^\\n])' + hostLead + '[^\\n]*\\n(?:(?:[ \\t]*\\r?|[ \\t]+[^ \\t\\r\\n][^\\n]*|' + dlHostLazy + ')\\n){0,64}' + wsCols(12) + '[ \\t]+)');
+        // Past 64 lines with nothing that ends a container the host cannot be
+        // read: accept the term.
+        at.push('(?=::)(?<=(?<![^\\n])(?:(?:[ \\t]*\\r?|[ \\t]+[^ \\t\\r\\n][^\\n]*|' + dlHostLazy + ')\\n){64}[ \\t]+)');
+        // A footnote body holds blocks at any indentation.
+        at.push('(?=::)(?<=(?<![^\\n])\\[\\^[^\\]\\r\\n]+\\]:[^\\n]*\\n(?:(?:[ \\t]*\\r?|[ \\t]+[^ \\t\\r\\n][^\\n]*|%%[^\\n]*)\\n){0,64}(?:  | ?\\t)[ \\t]*)');
+        // A column-0 comment line closes a column-0 description's paragraph,
+        // and the description then holds a term at any indent.
+        at.push('(?=::)(?<=(?<![^\\n]): +[^\\n]*\\n(?:(?:[ \\t]*\\r?|[ \\t]+[^ \\t\\r\\n][^\\n]*|' + dlHostLazy + ')\\n){0,64}%%[^\\n]*\\n[ \\t]+)');
+        return '(?:' + at.join('|') + ')';
+    })();
+    // A refused term and the lines it folds: a paragraph, matched greedily
+    // ahead of 'definition-list' so that rule never sees it as an entry.
+    var refusedTermPattern = RegExp(
+        '^(?<![^\\r\\n])(?:(?<![\\s\\S])\\uFEFF)?[ \\t]+(?=:: +' + dlBlankEnd + ')(?!' + dlTermHosted + ')[^\\n]*'
+        + '(?:\\n(?![ \\t\\r]*(?:\\n|$))(?!' + otherBlockOpener + ')(?!::)(?![ \\t]+:: )[^\\n]*)*',
+        'm',
+    );
     var definitionListPattern = RegExp(
         '^(?<![^\\r\\n])(?:(?<![\\s\\S])\\uFEFF)?' + dlTerm
         + '(?:(?:\\n[ \\t\\r]*(?=\\n))*\\n(?:' + dlTerm + '|' + dlDescription + '))*(?:\\n(?![\\s\\S]))?',
@@ -954,6 +1104,163 @@
     var continuationInside = {
         'punctuation': /\+/,
     };
+
+    // The continuation marker at RELATIVE column 0 (markup-carve/carve#3445,
+    // CARVE-P9-031). A lone `+` is the marker only where the lines around it
+    // prove it: it sits at the marker column of an item, quote, description or
+    // footnote opened above and still open, and the next line starts at that
+    // column. Everything else is text. Lookbehinds read right to left, so a
+    // group is captured on the `+` line before the lines above it are read;
+    // the `(?=\+)` in front of each keeps them off every other position.
+    function relativePlusSource(g) {
+        var item = '(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)';
+        var notItem = '(?!' + item + '(?:[ \\t]|\\r?$|\\{))';
+        // A list item does not interrupt a paragraph, so one under prose opens nothing.
+        var notUnderProse = '(?<!(?<![^\\n])[^ \\t\\r\\n>|#:`~*\\-+\\d[{%][^\\n]*\\n)';
+        var listOpener = notUnderProse + item + '(?:[ \\t]|\\{)';
+        var holderOpener = '(?:>|:[ \\t]|\\[\\^[^\\]\\r\\n]+\\]:[ \\t])';
+        var opener = '(?:' + listOpener + '|' + holderOpener + ')';
+        var comment = '[ \\t]*%%[^\\n]*';
+        // `(?=[^\\r\\n])` is each inner lookbehind's sentinel: these lines are never empty.
+        var underText = '(?=[^\\r\\n])(?<=(?<![^\\n])[ \\t>]*[^ \\t\\r\\n>][^\\n]*\\n)';
+        var lazyText = '(?!#{1,6}(?:[ \\t]|\\r?$)|[>|:{]|%%|\\^[ \\t]|[`~]{3}|\\$\\$|\\[\\^|[-*+](?:[ \\t]|\\r?$)|(?:[-*_][ \\t]*){3,}\\r?$)[^ \\t\\r\\n][^\\n]*';
+        var lineAt = '(?<![^\\n])(?:(?<![\\s\\S])\\uFEFF)?((?:> )*)( *)';
+        var lone = '\\+[ \\t]*(?=\\r?\\n';
+        // The lines between the opener and the `+` that keep the container
+        // open, for quote prefix `q` and column `s`. The classes are disjoint,
+        // so a run that reaches no opener fails once rather than once per way
+        // of splitting it. A list item stays open across a blank line and a
+        // comment; the other containers take neither. Bounded twice: 512 lines
+        // between two `+` and 8 earlier `+` lines, so a document of `+` lines
+        // costs a constant per line.
+        var run = function (q, s, list) {
+            var deeper = q + s + '[ \\t]+[^ \\t\\r\\n][^\\n]*';
+            var sibling = q + s + opener + '[^\\n]*';
+            var lazy = underText + q + '(?!' + s + opener + ')' + lazyText;
+            var plus = q + s + '\\+[ \\t]*\\r?';
+            // The lines of the block an earlier `+` attached, up to a blank line.
+            var attached = '(?=[^\\r\\n])(?<=(?<![^\\n])' + plus + '\\n(?:[ \\t>]*[^ \\t\\r\\n>][^\\n]*\\n){0,64})'
+                + '(?!' + deeper + '|' + sibling + '|' + plus + '\\n|' + comment + '|' + lazy + ')[ \\t>]*[^ \\t\\r\\n>][^\\n]*';
+            var kept = '(?<![^\\n])(?:' + deeper + '|' + sibling + '|' + lazy + '|' + attached
+                + (list ? '|[ \\t]*\\r?|[ \\t]*(?:>[ \\t]*)+\\r?|' + underText + q + '(?!' + s + opener + ')' + comment : '') + ')\\n';
+            return '(?:(?:' + kept + '){0,512}(?<![^\\n])' + plus + '\\n){0,8}(?:' + kept + '){0,512}';
+        };
+        var at = function (n) { return { q: '\\' + n, s: '\\' + (n + 1) }; };
+        // Under a list item, a list item below is a sibling, not the attached block.
+        var a = at(g);
+        var listed = '(?=\\+)(?<=(?<![^\\n])' + a.q + a.s + listOpener + '[^\\n]*\\n' + run(a.q, a.s, true) + lineAt + ')'
+            + lone + a.q + a.s + '(?![ \\t])' + notItem + '[^\\r\\n])';
+        var b = at(g + 2);
+        var held = '(?=\\+)(?<=(?<![^\\n])' + b.q + b.s + holderOpener + '[^\\n]*\\n' + run(b.q, b.s, false) + lineAt + ')'
+            + lone + b.q + b.s + '(?![ \\t])[^\\r\\n])';
+        // A quote's own first line (`> +`, `> > +`), one branch per depth k: the
+        // line above is no quote line of depth k or more, and the line below has
+        // fewer than k `> ` prefixes before its block, indented freely after at
+        // least one of them. Every `>` needs its space
+        // (markup-carve/carve#3421): `>+`, `>>+`, `>> +` are text.
+        var opened = [];
+        for (var k = 1; k <= 8; k++) {
+            var deep = '(?:> ){' + (k - 1) + '}>[ \\r\\n]';
+            opened.push('(?=\\+)(?<=(?:(?<![\\s\\S])\\uFEFF?|(?<![^\\n])(?!' + deep + ')[^\\n]*\\n)(?:> ){' + k + '})'
+                + lone + '(?:' + (k > 1 ? '(?:> ){1,' + (k - 1) + '} +|' : '') + '(?:> ){0,' + (k - 1) + '}(?!>(?: |\\r?$)))(?![ \\t])' + notItem + '[^\\r\\n])');
+        }
+        opened = opened.join('|');
+        // A quote's own first line inside a list item or description (`- a` /
+        // `  > +`), at or right of the item's content column and under no quote
+        // line: the follower is lazy text at the host's column 0, or a non-list
+        // block at the quote's column with fewer `> ` prefixes (depth 8 at most).
+        // The host may itself sit in a quote (`> - a` / `>   > +`), up to two
+        // levels. One branch per prefix, indent and depth, so no group is captured.
+        // An opening fence with no closer ahead is lazy text too (carve-js 0.1.13
+        // folds it into the quote paragraph); a closed one is a block. The closer
+        // scan is bounded to 32 KB.
+        // A closer must carry the opener's own prefix `P`, no more and no less.
+        // Group `f` captures the opening run. Past 32 KB with neither a closer nor
+        // the end of its container the fence counts as closed.
+        var unclosedFence = function (P, f) {
+            return '(`{3,}(?!`)|~{3,}(?!~))(?=[\\s\\S]{0,32768}?(?:$(?![\\s\\S])|\\n(?!' + P + ')))(?![^\\n]*\\r?\\n[\\s\\S]{0,32768}?(?<![^\\n])' + P + '[ \\t]*\\' + f + '(?:(?<=`)`|(?<=~)~)*[ \\t]*\\r?(?:\\n|$(?![\\s\\S])))[^\\r\\n]*';
+        };
+        // `base` is the number of the first group this branch captures: the
+        // prefix of a quote holding the host (often empty). The `+` line's own
+        // prefixes are captured too, so a follower with fewer of them is one
+        // check rather than one branch per depth.
+        var hostedAt = function (base) {
+            var next = base;
+            var P = '\\' + next++;
+            // The host sits in a quote: the captured prefix is not empty.
+            var held = '(?!' + P + '(?<![^\\n]))';
+            var pf = '\\' + next++;
+            var f = next++;
+            var hosted = [];
+            var follow = [];
+            // An indented quote with fewer `> ` than the `+` line attaches too.
+            var q = next++;
+            var quoteFollow = held + '(?= )(?<=(?<![^\\n])' + P + ' +((?:> ){2,})\\+[ \\t]*\\r?\\n' + P + ') +(?!\\' + q + ')(?:> )+(?![ \\t>])' + notItem + '[^\\r\\n]|';
+            for (var n = 1; n <= 12; n++) {
+                var host = '(?=[^\\n]{0,' + n + '}(?=[^ \\t\\r\\n])(?<=(?<![^\\n])' + P + '[ \\t]*(?:' + item + '|(?=:)(?<=(?<![^\\n])' + P + '[ \\t]*::?[ \\t][^\\n]*\\n' + P + '[ \\t]*):)[ \\t]+)[^ \\t\\r\\n])';
+                hosted.push('(?=\\+)(?<=(?<![^\\n])' + P + host + '[^\\n]*\\n(?:' + P + '(?:[ \\t]*\\r?|[ \\t]+[^ \\t\\r\\n][^\\n]*)\\n){0,64}' + P + ' {' + n + '}(?:> )+)'
+                    + '(?=\\+)(?<=(?<![^\\n])' + P + '(?![ \\t]*(?:' + item + '[ \\t]+)*>)[^\\n]*\\n' + P + ' {' + n + '}(?:> )+)');
+                var k = next++;
+                follow.push('(?= {' + n + '})(?<=(?<![^\\n])' + P + ' {' + n + '}((?:> )+)\\+[ \\t]*\\r?\\n' + P + ') {' + n + '}(?!\\' + k + ')(?:> )*');
+            }
+            // Under an outer quote, lazy text and an unclosed fence may drop
+            // prefixes, and any non-list block indented past the prefix attaches.
+            return '(?=\\+)(?<=[ ]> )(?=\\+)(?<=(?<![^\\n])((?:> )*) +(?:> )+)(?:' + hosted.join('|') + ')' + lone
+                + '(?:(?!' + P + '> )((?:> )*)(?:' + lazyText + '|' + unclosedFence(pf, f) + ')|' + P
+                + '(?:' + held + ' +(?!>(?: |\\r?$))' + notItem + '[^ \\t\\r\\n]|' + quoteFollow + '(?:' + follow.join('|') + ')(?![ \\t>])' + notItem + '[^\\r\\n])))';
+        };
+        // Openers on one line with a quote innermost (`- > +`): the block
+        // below starts at column 0 or at that line's column.
+        // Every `>` needs its space: `- >+`, `- > >+` and `- >> +` are item text.
+        var d = at(g + 4);
+        var stacked = '(?=\\+)(?<=' + lineAt + '(?:(?:[-*] +(?:\\[[ xX\\-_>?]\\] +)?|' + item + ' +)+)(?:> )+)'
+            + lone + '(?:' + d.q + d.s + ')?(?![ \\t])' + notItem + '[^\\r\\n])';
+        // The hosted branches capture groups numbered after all of the above.
+        var groups = function (source) { return RegExp(source + ')|').exec('').length - 1; };
+        var before = '(?:' + listed + '|' + held + '|' + opened + '|' + stacked;
+        return before + '|' + hostedAt(g + groups(before)) + ')';
+    }
+
+    var plusListMarker = '(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)';
+    // A `+ ... |` line is a row only directly under a row at its indent: a
+    // table row, not the separator under a header, or a `+` row continuing one.
+    var plusRowSeparator = '[ \\t]*\\|(?:[ \\t]*:?-+:?[ \\t]*\\|)+[ \\t\\r]*\\n';
+    // Group 1 is empty for a row at column 0, group 2 the indent of a row inside a
+    // list item or description; the rule spells the indent as `\1\2`.
+    var plusRowLine = '\\|[^\\n]*\\|(?:\\{[^{}\\r\\n]*\\})?[ \\t\\r]*\\n';
+    var plusRowAbove = '(?<=(?<![^\\n])(?!' + plusRowSeparator + '(?<=\\|[ \\t\\r]*\\n[^\\n]*\\n))'
+        + '(?:()' + plusRowLine
+        + '|(?<=(?<![^\\n])[ \\t]*(?:' + plusListMarker + '|:)[ \\t]+[^ \\t\\r\\n][^\\n]*\\n'
+        + '(?:(?<![^\\n])(?:[ \\t\\r]*|[ \\t]+[^ \\t\\r\\n][^\\n]*)\\n){0,256})([ \\t]+)' + plusRowLine + '))';
+    var plusRowOnMarker = '(?<=(?<![^\\n])[ \\t]*(?:(?:[-*:]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.) +)+'
+        + '\\|[^\\n]*\\|(?:\\{[^{}\\r\\n]*\\})?[ \\t\\r]*\\n)';
+    var plusRowTail = '\\+[^\\r\\n]*\\|[ \\t]*(?![^\\r\\n])';
+
+    function delimitedBody(separator) {
+        var escaped = separator === ',' ? ',' : '\\t';
+        var string = {
+            // A field opens at a separator or a row start; the row-start indent is a container's.
+            pattern: new RegExp('(?<=(?:^|\\n)' + (separator === ',' ? '[ \\t]*' : ' *') + '|' + escaped + ')"(?:[^"]|"")*"(?!")'),
+            greedy: true,
+            inside: { escape: { pattern: /""/, alias: 'char' } },
+        };
+        var punctuation = { pattern: new RegExp(escaped), alias: 'operator' };
+        return {
+            header: {
+                pattern: /(?<![\s\S])[^\r\n]+/,
+                inside: {
+                    string: string,
+                    separator: punctuation,
+                    field: { pattern: new RegExp('[^' + escaped + '\\r\\n]+'), alias: 'property' },
+                },
+            },
+            string: string,
+            separator: punctuation,
+            field: { pattern: new RegExp('[^' + escaped + '\\r\\n]+'), alias: 'string' },
+        };
+    }
+    var csvBody = delimitedBody(',');
+    var tsvBody = delimitedBody('\t');
 
     Prism.languages.carve = {
         // Block comments %%% ... %%% and line comments %% ...
@@ -1095,29 +1402,6 @@
                 greedy: true,
             },
             {
-                // IN A TABLE ROW THE RUN ENDS AT THE CELL. A cell is an inline
-                // run of its own (`CARVE-P9-041`), so `| a %% h | b |` keeps two
-                // cells - corpus
-                // `518-a-trailing-comment-takes-a-tab-a-run-start-and-its-whole-separator-6`
-                // pins it. Reaching the line end swallowed every later boundary
-                // and the row lost its structure (carve-grammars#576).
-                //
-                // ANY run width, not just `%%`: the engine keeps both cells for
-                // `| a %%% h | b |` as well, and a `%%%` fence cannot open here
-                // because the fence rules need the run at the line start.
-                // THE ROW TEST SITS AFTER THE RUN, not before it. As a leading
-                // lookbehind the assertion runs at EVERY space in the line and
-                // walks back to the line start each time, making ordinary long
-                // lines quadratic. Behind the percent run it checks only
-                // possible comments. Dense comment openers still repeat the
-                // prefix scan; the performance sweep measures that residual.
-                // Consume internal whitespace runs together so the closing
-                // lookahead does not rescan a long whitespace body at each byte.
-                pattern: /([ \t])%{2,}(?<=^(?<![^\r\n])[ \t]*\|[^\n]*)(?:\\.|[^\\|\r\n \t]|[ \t]+(?![ \t]|\||$(?![^\r\n])))*(?=[ \t]*(?:\||$(?![^\r\n])))/m,
-                lookbehind: true,
-                greedy: true,
-            },
-            {
                 // trailing comment after whitespace (Prism lookbehind, no JS
                 // lookbehind: the leading space is captured and excluded).
                 // An unterminated percent run degrades to a line comment,
@@ -1174,12 +1458,10 @@
                  * before the test: `> y` + backtick continues a paragraph, while
                  * `> # a` behind the same marker opens a block.
                  */
-                pattern: outsideContainerMetadata(RegExp(
-                    '((?<!^(?<![^\\r\\n])[ \\t]*(?::{3,}(?: +[a-zA-Z0-9_][\\w-]*)?|#{1,6}|[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)) |\\t)%%(?!%)'
-                    + '(?<!^(?<![^\\r\\n])[ \\t]*(?:> )*(?:(?::{3,}(?: +[a-zA-Z0-9_][\\w-]*)?|#{1,6}|[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)|\\||\\^)[^\\n]*)'
-                    + '[^\\r\\n]*$(?![^\\r\\n])',
+                pattern: outsideContainerMetadata(toLineEndOutsideBlockOpeners(RegExp(
+                    '((?<!^(?<![^\\r\\n])[ \\t]*(?::{3,}(?: +[a-zA-Z0-9_][\\w-]*)?|#{1,6}|[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)) |\\t)%%(?!%)',
                     'm',
-                )),
+                ))),
                 lookbehind: true,
                 greedy: true,
             },
@@ -1243,6 +1525,22 @@
             },
         ],
 
+        // A fence opened on a list marker line leaves the marker to the list rule.
+        'code-block-on-marker-line': markerCodeForms.map(function (form) {
+            return {
+                pattern: RegExp('^(?<![^\\r\\n])' + notParagraphContinuation
+                    + '((?:(?<![\\s\\S])\\uFEFF)?([ \\t]*)' + form[0] + ')'
+                    + '((`|~)\\4{2,})[ \\t]*[^\\n]{0,512}\\n'
+                    + '(?:[ \\t]*\\r?\\n|\\2[ ]{' + form[1]
+                    + '}[ \\t]*[^ \\t\\r\\n][^\\r\\n]*\\r?\\n)*?'
+                    + '\\2[ ]{' + form[1] + '}\\3\\4*[ \\t]*\\r?$(?![^\\r\\n])', 'm'),
+                lookbehind: true,
+                greedy: true,
+                alias: 'code-block',
+                inside: null,
+            };
+        }),
+
         // Fenced code blocks: ``` lang ... ``` or ~~~ lang ... ~~~
         'code-block': {
             // Anchored `^[ \t]*` on purpose - no container model here, see the
@@ -1274,6 +1572,16 @@
             inside: {
                 // An info string's quoted title and bracketed label, on the
                 // opener line only.
+                'csv-body': {
+                    pattern: /(^\uFEFF?[ \t]*(?:`{3,}|~{3,})[ \t]?[cC][sS][vV](?![^\s"\[])[^\n]*\n)[\s\S]*(?=\n[^\n]*$)/,
+                    lookbehind: true,
+                    inside: csvBody,
+                },
+                'tsv-body': {
+                    pattern: /(^\uFEFF?[ \t]*(?:`{3,}|~{3,})[ \t]?[tT][sS][vV](?![^\s"\[])[^\n]*\n)[\s\S]*(?=\n[^\n]*$)/,
+                    lookbehind: true,
+                    inside: tsvBody,
+                },
                 'string': { pattern: /(^[^\n]*?)"[^"\n]*"/, lookbehind: true },
                 'symbol': { pattern: /(^[^\n]*?)\[(?:[^\]\n`]|`[^`\n]*`)*\]/, lookbehind: true },
                 // BEFORE `punctuation`, which consumes the opening fence this
@@ -1501,9 +1809,23 @@
         // A CLOSER IS REQUIRED). Greedy, so it runs over the bare colon lines the
         // div rule took as openers. An indented or quoted fence may sit in a list
         // or quote, so it is left alone.
+        //
+        // Nested containers are flat here, so a div's body string can hold the
+        // fence's real host further down. The first branch finds that host: the
+        // nearest opener (typed, or the string's first line) with only closed
+        // containers and non-colon lines between it and the fence, and ends the
+        // fence at the host's own width (corpus 597). The lookbehind runs right
+        // to left, so a nested pair captures its closer (group 2) before its
+        // opener refers back to it, and it is tried only where a fence starts.
+        // Where no host is found, the second branch runs to the string's final
+        // closer of its first line's width.
         'code-block-unclosed': {
-            pattern: RegExp(fenceAfterBlock + '(?:`{3,}|~{3,})(?: ?(?:' + codeFenceInfo + '))?[ \\t]*$(?![^\\r\\n])'
-                + '[\\s\\S]*?(?=\\n[ \\t]*(:{3,})[ \\t]*$(?![\\s\\S])(?<=^(?<![\\s\\S])[^\\n]*?(?<!:)\\1(?!:)[^\\n]*\\n[\\s\\S]*)|$(?![\\s\\S]))', 'm'),
+            pattern: RegExp(fenceAfterBlock + '(?<=(?:^(?<![\\s\\S])|^(?=[ \\t]*:{3,}(?: +[^ \\t\\n]| *\\[)))[ \\t]*(:{3,})(?!:)[^\\n]*\\n'
+                + '(?:[ \\t]*\\2(?!:)[^\\n]*\\n(?:(?![ \\t]*\\2[ \\t]*\\n)[^\\n]*\\n){0,512}?[ \\t]*(:{3,})[ \\t]*\\n|(?![ \\t]*:{3})[^\\n]*\\n){0,512})'
+                + '(?:`{3,}|~{3,})(?: ?(?:' + codeFenceInfo + '))?[ \\t]*$(?![^\\r\\n])'
+                + '[\\s\\S]*?(?=\\n[ \\t]*\\1[ \\t]*$(?![^\\r\\n])|$(?![\\s\\S]))'
+                + '|' + fenceAfterBlock + '(?:`{3,}|~{3,})(?: ?(?:' + codeFenceInfo + '))?[ \\t]*$(?![^\\r\\n])'
+                + '[\\s\\S]*?(?=\\n[ \\t]*(:{3,})[ \\t]*$(?![\\s\\S])(?<=^(?<![\\s\\S])[^\\n]*?(?<!:)\\3(?!:)[^\\n]*\\n[\\s\\S]*)|$(?![\\s\\S]))', 'm'),
             greedy: true,
             alias: 'code-block',
             inside: {
@@ -1554,11 +1876,14 @@
         // 63-table-multi-line-cell-continuation). It has to end in `|`, so
         // `one + two` in prose stays literal.
         'table-continuation': {
-            pattern: /^(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*\+[^\n]*\|[ \t]*$(?![^\r\n])/m,
+            pattern: RegExp('^(?<![^\\r\\n])(?=[ \\t]*\\+[^\\r\\n]*\\|[ \\t]*$(?![^\\r\\n]))(?:'
+                + plusRowAbove + '\\1\\2' + plusRowTail + '(?:\\r?\\n\\1\\2' + plusRowTail + ')*'
+                + '|' + plusRowOnMarker + '([ \\t]+)' + plusRowTail + '(?:\\r?\\n\\3' + plusRowTail + ')*)', 'm'),
+            greedy: true,
             inside: Object.assign({
                 'code': /(?!)/,
                 'escape': /(?!)/,
-                'table-operator': /^(?<![^\r\n])\uFEFF?[ \t]*\+/,
+                'table-operator': /^(?<![^\r\n])\uFEFF?[ \t]*\+/m,
                 'table-boundary': /\|/,
             }, inline),
         },
@@ -1659,7 +1984,14 @@
         // non-blank flush-left line follows (markup-carve/carve#3105).
         'continuation-marker': [
             {
-                pattern: /^(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*\+[ \t]*$(?![^\r\n])/m,
+                pattern: RegExp(relativePlusSource(1), 'm'),
+                greedy: true,
+                inside: continuationInside,
+            },
+            // On a list marker line once 'list' has the marker (`- +`).
+            {
+                pattern: /(?=\+)(?<=(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*(?:[-*] +(?:\[[ xX\-_>?]\] +)?|(?:(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\.) +)+)\+[ \t]*$(?![^\r\n])/m,
+                greedy: true,
                 inside: continuationInside,
             },
             // After a marker glued to an attribute block (`-{.c} +`): 'list'
@@ -1673,15 +2005,7 @@
                 inside: continuationInside,
             },
             {
-                // Greedy so the lookahead reads the next line even when an
-                // earlier rule (a table, a fence) has already tokenized it.
-                pattern: /(^(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?(?:> )+)\+[ \t]*(?=\r?\n[^ \t\r\n>])/m,
-                lookbehind: true,
-                greedy: true,
-                inside: continuationInside,
-            },
-            {
-                pattern: /(^(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?\[\^[^\]\r\n]+\]: +)\+[ \t]*(?=\r?\n[^ \t\r\n])/m,
+                pattern: /(^(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?\[\^[^\]\r\n]+\]: +)\+[ \t]*(?=\r?\n(?!(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\.)(?:[ \t]|\r?$|\{))[^ \t\r\n])/m,
                 lookbehind: true,
                 greedy: true,
                 inside: continuationInside,
@@ -1772,17 +2096,36 @@
         // through lines that are not some OTHER block opener (see
         // `otherBlockOpener` above `Prism.languages.carve`), and past a blank
         // line only into another entry or an indented description line.
+        'refused-term': {
+            pattern: refusedTermPattern,
+            greedy: true,
+            inside: inline,
+        },
+        // A description line the relative tab rule refuses is text. Greedy, so
+        // it reads the list marker that 'list' has already split off.
+        'refused-description': {
+            pattern: RegExp('^(?<![^\\r\\n])(?: {4}|\\t)(?=: +[^ \\t\\r\\n])' + dlRelativeTab + '[^\\r\\n]*', 'm'),
+            greedy: true,
+            inside: inline,
+        },
         'definition-list': {
             pattern: definitionListPattern,
             inside: {
-                'definition-term': definitionTerm,
                 // The description marker itself; the body text is left for
                 // the inline rules to tokenize as ordinary content, same as
-                // it was when this lived in 'list'.
-                'punctuation': /^(?<![^\r\n])[ \t]*: +(?![ \t]*$(?![^\r\n]))/m,
+                // it was when this lived in 'list'. It runs before the term
+                // rule splits the entry and matches greedily, so its lookbehind
+                // sees the terms.
+                'punctuation': {
+                    pattern: RegExp('^(?<![^\\r\\n])([ \\t]*)(?=:)' + dlAligned + ': +(?![ \\t]*$(?![^\\r\\n]))', 'm'),
+                    greedy: true,
+                },
+                'definition-term': definitionTerm,
                 'description-attributes': bodyAttributes(':'),
                 'continuation-marker': {
-                    pattern: /^(?<![^\r\n])\+[ \t]*$(?![^\r\n])/m,
+                    // On its own line under the relative-column rule, or right after a description marker.
+                    pattern: RegExp(relativePlusSource(1) + '|(?=\\+)(?<=(?<![^\\r\\n])[ \\t]*: +)\\+[ \\t]*$(?![^\\r\\n])', 'm'),
+                    greedy: true,
                     inside: continuationInside,
                 },
             },
@@ -1792,7 +2135,7 @@
         // Anchored at end of line (grammar.ebnf `reference_definition`):
         // `[a]: /u zzz` is prose, not a definition (#533).
         'reference-definition': {
-            pattern: /^(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*\[(?!@|\^[^\]])[^\]]+\]: [^\S\n]*(?:\S|\uFEFF)+(?: (?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))?(?: \{[^{}\n]*\})?[ \t]*$(?![^\r\n])/m,
+            pattern: /^(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*\[(?!@|\^[^\]])(?!\^\]:[ \t]*$)[^\]]+\]:(?: [^\S\n]*(?:\S|\uFEFF)+(?: (?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))?(?: \{[^{}\n]*\})?)?[ \t]*$(?![^\r\n])/m,
             alias: 'url',
             inside: {
                 'constant': /^(?<![^\r\n])\uFEFF?[ \t]*\[[^\]]+\]:/,
@@ -2076,7 +2419,9 @@
                     // `@`, so `@shift:1@lines:1-8` is two options and never
                     // one whose value is `1@lines:1-8`. A value that needs an
                     // `@` takes the quoted form.
-                    pattern: /@[A-Za-z_][\w-]*:(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s}@]+)/,
+                    // THE VALUE IS OPTIONAL: a bare `@code` (I1c) is an
+                    // option too. `@k:` with nothing after the colon is not.
+                    pattern: /@[A-Za-z_][\w-]*(?::(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s}@]+)|(?![\w:-]))/,
                     inside: {
                         'include-option-name': {
                             pattern: /^(?<![^\r\n])@[A-Za-z_][\w-]*/,
@@ -2235,6 +2580,12 @@
         // (`[x]{}` -> <span>x</span>). A bare `{}` in prose is literal text
         // (corpus 123). Must precede 'span', which would otherwise consume the
         // `]` this rule anchors on.
+        'escaped-bracket-literal': {
+            pattern: new RegExp('(?=\\\\\\[)(?<!\\[(?:[^\\[\\]\\\\\\n]|\\\\.){0,4096})(?<!(?<!\\\\)(?:\\\\\\\\){0,32}\\\\)\\\\\\[(?:[^\\[\\]\\\\\\n]|\\\\.)*\\]\\{[ \\t]*(?:' + attrItem + '(?:[ \\t]+' + attrItem + ')*[ \\t]*)?\\}'),
+            greedy: true,
+            inside: { 'escape': /\\\[/, 'bold': inline.bold, 'italic': inline.italic, 'code': /(?<!`)(`{1,2})(?!`)[^`\n]+\1(?!`)/ },
+        },
+
         'span-empty-attrs': spanEmptyAttrs,
 
         // Bracketed span with attributes: [text]{.class}
@@ -2277,7 +2628,16 @@
         'forced-strike': inline['forced-strike'],
 
         // Attribute blocks attached to the preceding element
-        'attributes': attributes,
+        'attributes': [{
+            pattern: new RegExp('(?=\\{)(?<=(?<!\\\\)(?:\\\\\\\\){0,32}\\[(?:[^\\]\\n\\\\]|\\\\[^\\n])+\\])(?<!\\!\\[[^\\]\\n]+\\])(?<!\\]\\[[^\\]\\n]+\\])\\{(?=(?:[ \t]*' + attrItem + '[ \t]+)*[ \t]*(?:kbd(?=[ \t}])|(?:abbr|time)=))[ \t]*' + attrItem + '(?:[ \t]+' + attrItem + ')*[ \t]*\\}'),
+            greedy: true,
+            alias: 'attr-value',
+            inside: {
+                'string': attributes.inside.string,
+                'builtin': { pattern: /(^|[\s{])(?:kbd(?=[\s}])|(?:abbr|time)(?==))/, lookbehind: true },
+                ...Object.fromEntries(Object.entries(attributes.inside).filter(([name]) => name !== 'string')),
+            },
+        }, attributes],
 
         // Inline emphasis family (must come after code/links/attributes)
         'bold-italic': inline['bold-italic'],
@@ -2589,7 +2949,8 @@
         const rest = { ...quoteLine.inside };
         delete rest.punctuation;
         quoteLine.inside = Object.assign({
-            'punctuation': /^(?<![^\r\n])\uFEFF?[ \t]*>(?: >(?= |$))*/m,
+            // A `>` glued to a `+` is text (`> >+`, markup-carve/carve#3421).
+            'punctuation': /^(?<![^\r\n])\uFEFF?[ \t]*>(?: >(?= |$))*(?!\+)/m,
             // A heading opens only right after the prefix (`>  # h` is prose),
             // while a list marker may stand further in, as at the top level.
             'title': {
@@ -2629,9 +2990,47 @@
     // comments it then covers are restored first.
     Prism.languages.carve.table.inside = Object.assign({
         'comment': Prism.languages.carve.comment.filter(function (entry) {
-            return entry.pattern.source === bracedCommentPattern.source || entry.pattern.source.indexOf('(?<=^(?<![^\\r\\n])[ \\t]*\\|') !== -1;
-        }),
+            return entry.pattern.source === bracedCommentPattern.source;
+        }).concat([{
+            // IN A TABLE ROW THE RUN ENDS AT THE CELL. A cell is an inline run
+            // of its own (`CARVE-P9-041`), so `| a %% h | b |` keeps two cells
+            // (corpus 518-...-6, carve-grammars#576). Any run width: `%%%`
+            // cannot open a fence here. Only the row's own text reaches this
+            // rule, so it needs no line-prefix test; internal whitespace runs
+            // are consumed together so the closing lookahead stays linear.
+            pattern: /([ \t])%{2,}(?:\\.|[^\\|\r\n \t]|[ \t]+(?![ \t]|\||$(?![^\r\n])))*(?=[ \t]*(?:\||$(?![^\r\n])))/m,
+            lookbehind: true,
+            greedy: true,
+        }]),
     }, Prism.languages.carve.table.inside);
+
+    // A quoted term indented past the quote's column 0 opens a list only at or
+    // right of the content column of a quoted list item or description above
+    // it at the same quote prefix, as `TERM_HOSTED` reads an unquoted one. Each
+    // call names its groups by `tag`, since one regex may hold several.
+    function quotedTermHostedSource(tag, opener) {
+        var list = '(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?: \\[[ xX\\-_>?]\\])?';
+        // A description hosts only at column 0 or after list markers on its
+        // line, and two blank lines end it.
+        var leads = ['[ \\t]*' + list + ' +', '(?:' + list + ' +)*: +'];
+        var at = [];
+        for (var h = 0; h < 2; h++) {
+            for (var n = 1; n <= 12; n++) {
+                var g = 'qh' + tag + h + 'n' + n;
+                var prefix = '(?:\\k<' + g + '>|[ \\t]*(?:[-*]|[0-9]+[.)]) +>(?: >)*)';
+                var host = '(?<![^\\n])(?:(?<![\\s\\S])\\uFEFF)?' + prefix + ' (?=[^\\n]{0,' + n + '}(?=[^ \\t\\r\\n])(?<=(?<![^\\n])(?:(?<![\\s\\S])\\uFEFF)?'
+                    + prefix + ' ' + leads[h] + ')[^ \\t\\r\\n])[^\\n]*\\n';
+                var line = '(?<![^\\n])\\k<' + g + '>(?:[ \\t]*\\r?'
+                    + '| ' + (n > 1 ? '(?! {1,' + (n - 1) + '}:: )' : '') + '[ \\t]+[^ \\t\\r\\n][^\\n]*'
+                    + '| (?=[^ \\t\\r\\n])(?<![ \\t>]\\r?\\n\\k<' + g + '> )(?!' + opener + ')(?!::? )[^\\n]*)\\n'
+                    + (h ? '(?<!(?<![^\\n])\\k<' + g + '>[ \\t]*\\r?\\n\\k<' + g + '>[ \\t]*\\r?\\n)' : '');
+                at.push('(?=::)(?<=' + host + '(?:' + line + '){0,64}(?<![^\\n])(?:(?<![\\s\\S])\\uFEFF)?(?<' + g + '>[ \\t]*>(?: >)*) {' + (n + 1) + '})');
+            }
+        }
+        // Any quoted host within reach first: most quoted terms have none.
+        var any = '(?=::)(?<=(?<![^\\n])(?:(?<![\\s\\S])\\uFEFF)?[ \\t]*(?:(?:[-*]|[0-9]+[.)]) +)?>(?: >)* (?:' + leads.join('|') + ')[^\\n]*\\n(?:[^\\n]*\\n){0,64}[ \\t]*>(?: >)*   +)';
+        return any + '(?:' + at.join('|') + ')';
+    }
 
     // Tables, colon containers and definition lists inside a quote, read after
     // the `> ` prefix at any quote depth. A container needs its closer at the
@@ -2675,7 +3074,29 @@
                 },
                 'punctuation': [
                     { pattern: /(^\uFEFF?[ \t]*(?:> )*> ):(?= )/m, lookbehind: true },
+                    // An indented `:` at the column of a term or description above it.
+                    { pattern: /(?=:)(?<=(?<![^\r\n])\uFEFF?[ \t]*(?:> )*> (?:\1: |\1:: (?<=> :: )|(?:(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\.)(?: \[[ xX\-_>?]\])? +[^\n]*\n(?:[^\r\n]*\n){0,64}|(?:(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\.)(?: \[[ xX\-_>?]\])? +)*: +[^\n]*\n(?:[^\r\n]*\n(?<!(?<![^\n])[ \t]*(?:> )*>[ \t]*\n(?<![^\n])[ \t]*(?:> )*>[ \t]*\n)){0,64})(?<![^\r\n])\uFEFF?[ \t]*(?:> )*> (?=  )\1:: )[^\r\n]*\n(?:[^\r\n]*\n){0,64}(?<![^\r\n])\uFEFF?[ \t]*(?:> )*> ( +)):(?= )/m, greedy: true },
                     /^\uFEFF?[ \t]*>(?: >(?= |$))*/m,
+                ],
+            }, inline),
+        });
+        // A term indented under a quoted list item or description that hosts
+        // it, with its descriptions at the term's column.
+        Prism.languages.carve.blockquote.splice(1, 0, {
+            pattern: RegExp('^(?<![^\\r\\n])(?:(?<![\\s\\S])\\uFEFF)?([ \\t]*(?:> )*>) {3,}(?=::)' + quotedTermHostedSource('p', otherBlockOpener)
+                + ':: +(?![ \\t]*$(?![^\\r\\n]))[^\\r\\n]*'
+                + '(?:\\r?\\n\\1 (?: +::? +|(?!' + otherBlockOpener + ')(?!::? ))(?![ \\t]*$(?![^\\r\\n]))[^\\r\\n]*)*', 'm'),
+            greedy: true,
+            inside: Object.assign({
+                'definition-term': {
+                    pattern: /(?=::)(?<=(?<![^\r\n])\uFEFF?[ \t]*(?:> )*> +)::[^\r\n]*/,
+                    greedy: true,
+                    alias: 'title',
+                    inside: Object.assign({ 'punctuation': /^::/ }, inline),
+                },
+                'punctuation': [
+                    { pattern: /(?=:)(?<=(?<![\s\S])\uFEFF?[ \t]*(?:> )*>\1::[^]*\n[ \t]*(?:> )*>( +)):(?= )/, greedy: true },
+                    { pattern: /(?<![^\r\n])\uFEFF?[ \t]*>(?: >)*/, greedy: true },
                 ],
             }, inline),
         });
@@ -2690,6 +3111,38 @@
             Prism.languages.carve['definition-list'].inside,
             pick(['comment'].concat(keys.slice(keys.indexOf('math'))))
         );
+    }
+
+    // A `+` behind a quote prefix reads the quoted lines above it at the same
+    // prefix (group 1): a lone `+` as at the top level, a `+ ... |` line only
+    // directly under a quoted row. Ahead of the quote-line rule, which tokenizes
+    // each line alone.
+    {
+        const quotePrefix = /^(?<![^\r\n])\uFEFF?[ \t]*>(?: ?>)*/m;
+        Prism.languages.carve.blockquote.unshift({
+            pattern: RegExp('^(?<![^\\r\\n])(?:(?<![\\s\\S])\\uFEFF)?(?:> )+ *(?=' + relativePlusSource(1) + ')\\+[ \\t]*', 'm'),
+            greedy: true,
+            inside: {
+                'punctuation': quotePrefix,
+                'continuation-marker': { pattern: /\+/, inside: continuationInside },
+            },
+        }, {
+            pattern: RegExp('^(?<![^\\r\\n])(?=[ \\t]*(?:>[ \\t]?)+[ \\t]*\\+[^\\r\\n]*\\|[ \\t]*$(?![^\\r\\n]))'
+                + '(?<=(?<![^\\n])[^\\n>]*((?:>[ \\t]?)+)(?:' + plusListMarker + ' +)*(?!' + plusRowSeparator + ')' + plusRowLine + ')'
+                + '[ \\t]*\\1[ \\t]*' + plusRowTail + '(?:\\r?\\n[ \\t]*\\1[ \\t]*' + plusRowTail + ')*', 'm'),
+            greedy: true,
+            inside: {
+                'punctuation': quotePrefix,
+                'table-continuation': {
+                    pattern: /\+[^\r\n]*\|[ \t]*$(?![^\r\n])/m,
+                    inside: Prism.languages.carve['table-continuation'].inside,
+                },
+            },
+        });
+    }
+
+    for (var markerFence of Prism.languages.carve['code-block-on-marker-line']) {
+        markerFence.inside = Prism.languages.carve['code-block'].inside;
     }
 
     // Allow Carve to be embedded and to embed itself (e.g. inside ```carve).

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Converter;
 
 use LogicException;
+use MarkupCarve\Carve\Converter\Html\ImportSession;
 
 // phpcs:disable SlevomatCodingStandard.Namespaces.FullyQualifiedClassNameInAnnotation -- These are PHPStan aliases, not class names.
 /**
@@ -32,7 +33,7 @@ final class HtmlAstBuildResult
      * @phpstan-param DocumentTree $tree
      *
      * @param array $tree
-     * @param \MarkupCarve\Carve\Converter\HtmlImportSession $session
+     * @param \MarkupCarve\Carve\Converter\Html\ImportSession $session
      * @param bool $sourceSafe
      * @param bool $retainCarrierEscapes
      */
@@ -44,7 +45,7 @@ final class HtmlAstBuildResult
         /**
          * @readonly
          */
-        public HtmlImportSession $session,
+        public ImportSession $session,
         /**
          * @readonly
          */

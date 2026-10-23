@@ -5,6 +5,11 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Parser;
 
 use MarkupCarve\Carve\Ast\SourceSpan;
+use MarkupCarve\Carve\Node\Block\Div;
+use MarkupCarve\Carve\Node\Block\ListItem;
+use MarkupCarve\Carve\Node\Block\Paragraph;
+use MarkupCarve\Carve\Parser\Block\ListParser;
+use WeakMap;
 
 /**
  * State owned by one document parse.
@@ -13,6 +18,211 @@ use MarkupCarve\Carve\Ast\SourceSpan;
  */
 final class BlockParseSession
 {
+    /**
+     * Physical opener column of a folded fence inside a parsed paragraph.
+     *
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Block\Paragraph, int>|null
+     */
+    private ?WeakMap $foldedFenceColumns = null;
+
+    /**
+     * Authored content column of each parsed list item.
+     *
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Block\ListItem, int>|null
+     */
+    private ?WeakMap $listItemContentColumns = null;
+
+    public function recordListItemContentColumn(ListItem $item, int $column): void
+    {
+        $this->listItemContentColumns ??= new WeakMap();
+        $this->listItemContentColumns[$item] = $column;
+    }
+
+    public function listItemContentColumn(ListItem $item): ?int
+    {
+        return $this->listItemContentColumns[$item] ?? null;
+    }
+
+    public function recordFoldedFenceColumn(Paragraph $paragraph, int $column): void
+    {
+        $this->foldedFenceColumns ??= new WeakMap();
+        $this->foldedFenceColumns[$paragraph] = $column;
+    }
+
+    public function foldedFenceColumn(Paragraph $paragraph): ?int
+    {
+        return $this->foldedFenceColumns[$paragraph] ?? null;
+    }
+
+    /**
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Block\Paragraph, bool>|null
+     */
+    private ?WeakMap $foldedCloserBelowBase = null;
+
+    public function recordFoldedCloserBelowBase(Paragraph $paragraph): void
+    {
+        $this->foldedCloserBelowBase ??= new WeakMap();
+        $this->foldedCloserBelowBase[$paragraph] = true;
+    }
+
+    public function foldedCloserBelowBase(Paragraph $paragraph): bool
+    {
+        return $this->foldedCloserBelowBase[$paragraph] ?? false;
+    }
+
+    /**
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Block\Div, int>|null
+     */
+    private ?WeakMap $divOpenerColumns = null;
+
+    public function recordDivOpenerColumn(Div $div, int $column): void
+    {
+        $this->divOpenerColumns ??= new WeakMap();
+        $this->divOpenerColumns[$div] = $column;
+    }
+
+    public function divOpenerColumn(Div $div): ?int
+    {
+        return $this->divOpenerColumns[$div] ?? null;
+    }
+
+    /**
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Block\Paragraph, int>|null
+     */
+    private ?WeakMap $admittedBlockBelowFoldedFenceColumns = null;
+
+    public function recordAdmittedBlockBelowFoldedFenceColumn(Paragraph $paragraph, int $column): void
+    {
+        $this->admittedBlockBelowFoldedFenceColumns ??= new WeakMap();
+        $this->admittedBlockBelowFoldedFenceColumns[$paragraph] = $column;
+    }
+
+    public function admittedBlockBelowFoldedFenceColumn(Paragraph $paragraph): ?int
+    {
+        return $this->admittedBlockBelowFoldedFenceColumns[$paragraph] ?? null;
+    }
+
+    /**
+     * Content column of a parsed nested list, keyed by its parent item.
+     *
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Block\ListItem, int>|null
+     */
+    private ?WeakMap $parsedNestedListContentColumns = null;
+
+    public function recordParsedNestedListContentColumn(ListItem $item, int $column): void
+    {
+        $this->parsedNestedListContentColumns ??= new WeakMap();
+        $this->parsedNestedListContentColumns[$item] = $column;
+    }
+
+    public function parsedNestedListContentColumn(ListItem $item): ?int
+    {
+        return $this->parsedNestedListContentColumns[$item] ?? null;
+    }
+
+    private ?ContinuationMarkerClassifier $continuationMarkers = null;
+
+    /**
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Block\ListItem, bool>|null
+     */
+    private ?WeakMap $itemsWithParsedBlankBeforeParagraph = null;
+
+    public function recordParsedBlankBeforeParagraph(ListItem $item): void
+    {
+        $this->itemsWithParsedBlankBeforeParagraph ??= new WeakMap();
+        $this->itemsWithParsedBlankBeforeParagraph[$item] = true;
+    }
+
+    public function itemHasParsedBlankBeforeParagraph(ListItem $item): bool
+    {
+        return $this->itemsWithParsedBlankBeforeParagraph[$item] ?? false;
+    }
+
+    /**
+     * @return array{owner: array{kind: string, column: int, depth: int, content: int, first: bool}|null, reason: string|null, column: int, depth: int, stale: bool, open: bool}
+     */
+    public function continuationMarkerDecision(BlockSourceState $source, ListParser $lists, int $line): array
+    {
+        $this->continuationMarkers ??= new ContinuationMarkerClassifier($source->sourceLines, $lists);
+
+        return $this->continuationMarkers->decision($line);
+    }
+
+    /**
+     * @return array{kind: string, column: int, depth: int, content: int, first: bool}|null
+     */
+    public function firstBlockMarkerOwner(BlockSourceState $source, ListParser $lists, int $line): ?array
+    {
+        $this->continuationMarkers ??= new ContinuationMarkerClassifier($source->sourceLines, $lists);
+
+        return $this->continuationMarkers->firstBlockOwner($line);
+    }
+
+    public function plusAtHostContentColumn(BlockSourceState $source, ListParser $lists, int $line): bool
+    {
+        $this->continuationMarkers ??= new ContinuationMarkerClassifier($source->sourceLines, $lists);
+
+        return $this->continuationMarkers->atHostContentColumn($line);
+    }
+
+    public function innermostListColumnBefore(BlockSourceState $source, ListParser $lists, int $line): ?int
+    {
+        $this->continuationMarkers ??= new ContinuationMarkerClassifier($source->sourceLines, $lists);
+
+        return $this->continuationMarkers->innermostListColumnBefore($line);
+    }
+
+    public function footnoteColumnBefore(BlockSourceState $source, ListParser $lists, int $line): ?int
+    {
+        $this->continuationMarkers ??= new ContinuationMarkerClassifier($source->sourceLines, $lists);
+
+        return $this->continuationMarkers->footnoteColumnBefore($line);
+    }
+
+    /**
+     * @var list<array{line: int, column: int, marker: string, endLine: int, reason: string}>
+     */
+    public array $unclosedCodeFences = [];
+
+    /**
+     * @var list<array{line: int, column: int, host: string, reason: string}>
+     */
+    public array $refusedContinuationMarkers = [];
+
+    /**
+     * @var array<int, array{line: int, column: int, host: string, reason: string}>
+     */
+    public array $unclaimedDocumentMarkers = [];
+
+    /**
+     * The opener line and `>` offsets of quotes a stacked `+` nests, handed from collection to span assignment.
+     *
+     * @var array{0: int, 1: array<int>}|null
+     */
+    public ?array $nestedQuoteOpenerOffsets = null;
+
+    public function recordRefusedContinuationMarker(BlockSourceState $source, int $line, string $host): void
+    {
+        $next = $source->sourceLines[$line + 1] ?? null;
+        if ($next === '' && $line + 1 === array_key_last($source->sourceLines)) {
+            $next = null;
+        }
+        if ($next !== null && trim($next) !== '') {
+            return;
+        }
+        $physical = $source->sourceLines[$line] ?? '';
+        $plus = strpos($physical, '+');
+        if ($plus === false) {
+            return;
+        }
+        $this->refusedContinuationMarkers[] = [
+            'line' => $line + 1,
+            'column' => mb_strlen(substr($physical, 0, $plus), 'UTF-8') + 1,
+            'host' => $host,
+            'reason' => $next === null ? 'document' : 'blank',
+        ];
+    }
+
     /**
      * @var array<string, \MarkupCarve\Carve\Parser\ReferenceDefinition>
      */

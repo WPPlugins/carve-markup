@@ -18,16 +18,28 @@ use MarkupCarve\Carve\Node\Node;
  */
 final class UnresolvedReference
 {
+    public static function markResolvedEmpty(Node $node): void
+    {
+        if ($node instanceof Link || $node instanceof Image) {
+            $node->setResolvedEmptyReference(true);
+        }
+    }
+
+    public static function isResolvedEmpty(Node $node): bool
+    {
+        return ($node instanceof Link || $node instanceof Image) && $node->isResolvedEmptyReference();
+    }
+
     /**
      * The verbatim authored source (`rawRef`), or null when the node is not an
      * unresolved reference.
      */
     public static function sourceOf(Node $node): ?string
     {
-        if ($node instanceof Link && $node->getDestination() === '') {
+        if ($node instanceof Link && $node->getDestination() === '' && !self::isResolvedEmpty($node)) {
             return $node->getRawReferenceLabel();
         }
-        if ($node instanceof Image && $node->getSource() === '') {
+        if ($node instanceof Image && $node->getSource() === '' && !self::isResolvedEmpty($node)) {
             return $node->getRawReferenceLabel();
         }
 

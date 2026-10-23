@@ -3562,7 +3562,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
             $this->tableCellDepth--;
         }
 
-        return $this->escapeCellPipes(trim($content, StringUtil::TRIMMABLE_WHITESPACE));
+        return str_replace(["\r", "\n"], ' ', $this->escapeCellPipes(trim($content, StringUtil::TRIMMABLE_WHITESPACE)));
     }
 
     /**
@@ -3742,12 +3742,35 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
     protected function renderTable(Table $node): string
     {
         $this->recordUnspellableTableSectionAttributes($node);
+        $headerSeen = false;
+        // Set by the row callback before each row's cells.
+        /** @var bool $rowIsHeader */
+        $rowIsHeader = false;
         $layout = TableLayout::expand(
             $node,
-            fn (TableCell $cell): array => [
-                'content' => $this->renderTableCellContent($cell),
-                'alignment' => $cell->getAlignment(),
-            ],
+            function (TableCell $cell, array $span) use (&$rowIsHeader): array {
+                if (!$rowIsHeader && $cell->isHeader() && $cell->getSpanMarker() === null) {
+                    $this->recordTableHeaderCellDemoted($cell);
+                }
+                $this->recordTableSpanFlattened($cell, $span);
+
+                return [
+                    'content' => $this->renderTableCellContent($cell),
+                    'alignment' => $cell->getAlignment(),
+                ];
+            },
+            function (TableRow $row) use (&$headerSeen, &$rowIsHeader, $node): void {
+                $rowIsHeader = $row->isHeader();
+                if ($rowIsHeader) {
+                    if ($headerSeen) {
+                        $this->recordTableHeaderRowDemoted($row);
+                    } elseif ($node->getChildren()[0] !== $row) {
+                        // CARVE-P11-031 writes the first header row above the body rows before it.
+                        $this->recordTableHeaderRowHoisted($row);
+                    }
+                    $headerSeen = true;
+                }
+            },
         );
 
         $headerCells = null;
@@ -4157,6 +4180,9 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         // BEFORE the label, because the label is inside the link and
         // `CARVE-P2-024` orders losses by document position.
         $url = $slug !== null ? '#' . $this->guardLiteralCharacters($slug) : ($definition !== null ? '' : $this->encodeMarkdownDestination($destination, $node));
+        if ($definition === null && $url === '' && $destination === '') {
+            $url = '<>';
+        }
         $this->linkTextDepth++;
         $ancestors = $this->delimiterAncestors;
         $this->delimiterAncestors = [];
@@ -4172,6 +4198,25 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
             return $collapsed ? '[' . $text . '][]' : '[' . $text . '][' . $definition->getLabel() . ']';
         }
         $title = $this->markdownTitle($node);
+
+        if ($node->isAutolink() && $title === null && $slug === null) {
+            $children = $node->getChildren();
+            if (count($children) === 1 && $children[0] instanceof Text) {
+                $label = $this->stripControls($children[0]->getContent());
+                if (
+                    preg_match('/\A[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s\\\\]+\z/u', $label) === 1
+                    && $url === $label
+                ) {
+                    return '<' . $label . '>';
+                }
+                if (
+                    $url === 'mailto:' . $label
+                    && preg_match('/\A[A-Za-z0-9.!#$%&\'*+\/=\?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\z/', $label) === 1
+                ) {
+                    return '<' . $label . '>';
+                }
+            }
+        }
 
         if ($title !== null) {
             return '[' . $text . '](' . $url . ' "' . $this->escapeTitle($this->stripControls($title)) . '")';
@@ -4264,6 +4309,9 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
         $alt = $this->escapeImageAlt($this->stripControls($node->getAlt()));
         $src = $this->encodeMarkdownDestination((string)$node->getSource(), $node, self::DESTINATION_SINK_IMAGE);
+        if ($src === '' && $node->getSource() === '') {
+            $src = '<>';
+        }
         $alt = $this->neutralizeCharacterReferences($alt);
 
         $title = $this->markdownTitle($node);

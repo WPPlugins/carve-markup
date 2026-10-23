@@ -64,6 +64,12 @@ class CarveConverter
 {
     private bool $borrowedHtmlConfiguration = false;
 
+    private bool $onlyDefaultExtensions = true;
+
+    private bool $registeringDefaultExtension = false;
+
+    private ?string $conversionSource = null;
+
     /**
      * Implemented Carve specification version, used by `carve fmt --stamp`.
      * ReleaseVersionTest checks it against the vendored grammar.
@@ -78,7 +84,7 @@ class CarveConverter
      *
      * @var string
      */
-    public const LIB_VERSION = '0.1.12';
+    public const LIB_VERSION = '0.1.14';
 
     protected BlockParser $parser;
 
@@ -182,11 +188,15 @@ class CarveConverter
     /**
      * Format Carve source via parse only, without render-time transforms.
      */
-    public static function toCarve(string $source): string
+    public static function toCarve(string $source, bool $alignTables = false): string
     {
         $converter = self::carve();
+        $renderer = $converter->getRenderer();
+        if ($renderer instanceof CarveRenderer) {
+            $renderer->setAlignTables($alignTables);
+        }
 
-        return $converter->getRenderer()->render($converter->parse($source));
+        return $renderer->render($converter->parse($source));
     }
 
     /**
@@ -356,7 +366,12 @@ class CarveConverter
             }
         }
 
-        $this->addExtension(new FrontmatterExtension());
+        $this->registeringDefaultExtension = true;
+        try {
+            $this->addExtension(new FrontmatterExtension());
+        } finally {
+            $this->registeringDefaultExtension = false;
+        }
     }
 
     /**
@@ -373,7 +388,12 @@ class CarveConverter
             }
         }
 
-        $this->addExtension(new MentionsExtension());
+        $this->registeringDefaultExtension = true;
+        try {
+            $this->addExtension(new MentionsExtension());
+        } finally {
+            $this->registeringDefaultExtension = false;
+        }
     }
 
     /**
@@ -490,7 +510,12 @@ class CarveConverter
             }
         }
 
-        return $this->render($this->parse($djot));
+        $this->conversionSource = $djot;
+        try {
+            return $this->render($this->parse($djot));
+        } finally {
+            $this->conversionSource = null;
+        }
     }
 
     /**
@@ -733,7 +758,14 @@ class CarveConverter
             }
         }
 
-        $html = $this->renderer->render($document);
+        $source = $this->conversionSource;
+        $html = $source !== null
+            && $this->borrowedHtmlConfiguration
+            && $this->onlyDefaultExtensions
+            && static::class === self::class
+            && $this->renderer::class === HtmlRenderer::class
+            ? $this->renderer->renderParsedSource($document, $source)
+            : $this->renderer->render($document);
 
         foreach ($this->outputTransformers as $transformer) {
             $html = $transformer($html);
@@ -883,6 +915,9 @@ class CarveConverter
      */
     public function addExtension(ExtensionInterface $extension): self
     {
+        if (!$this->registeringDefaultExtension) {
+            $this->onlyDefaultExtensions = false;
+        }
         $this->assertCompatibleExtension($extension);
         $registeredExtension = $extension instanceof BeforeRenderExtensionInterface ? clone $extension : $extension;
         $this->extensions[] = $registeredExtension;

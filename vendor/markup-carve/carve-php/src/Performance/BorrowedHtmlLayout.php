@@ -101,6 +101,7 @@ final class BorrowedHtmlLayout
         if (!$this->eligibleSource($source, $streaming)) {
             return null;
         }
+        $this->output->setNbspPossible(str_contains($source, "\u{00A0}"));
 
         $lines = explode("\n", $source);
         if (end($lines) === '') {
@@ -144,6 +145,7 @@ final class BorrowedHtmlLayout
             && !str_contains($source, '</#')
             && !str_contains($source, '%%')
             && !str_contains($source, ':::')
+            && preg_match('/(?:^|\n)[ \t]*(?:>[ \t]*)*(?:(?:[-*]|\d+[.)]|:|\[\^[^\]]+\]:)[ \t]+(?:\[(?: |x|X)\][ \t]+)?)*\+[ \t]*(?:\n|$)/', $source) === 0
             && preg_match('/(?:^|\n)( *)([-*]) [^\n]*\n\n(?:\n)*\1\2 /', $source) === 0;
     }
 
@@ -170,8 +172,11 @@ final class BorrowedHtmlLayout
             return true;
         }
 
-        return strpbrk($source, "\x00\t\v\f\r*/_`[\"'") === false
-            && preg_match('/[^\x00-\x7F\p{L}\p{M}\p{N}]/u', $source) === 0;
+        // A combining mark can make an ASCII delimiter part of a larger
+        // character, as in `*a*` followed by U+FE0F U+20E3. Use the AST then.
+        return strpbrk($source, "\x00\t\v\f\r") === false
+            && preg_match('/[^\x00-\x7F\p{L}\p{M}\p{N}]/u', $source) === 0
+            && (strpbrk($source, '*/`[]') === false || preg_match('/\p{M}/u', $source) === 0);
     }
 
     private function largePlainSource(string $source): bool
@@ -275,12 +280,12 @@ final class BorrowedHtmlLayout
         $count = count($lines);
         while ($i < $count) {
             $line = $lines[$i];
-            if (trim($line) === '' || preg_match('/^\[[^\]]+\]:/', $line) === 1) {
+            if (trim($line) === '' || ($line[0] === '[' && preg_match('/^\[[^\]]+\]:/', $line) === 1)) {
                 $i++;
 
                 continue;
             }
-            if (preg_match('/^(#{1,6}) +(.*)$/', $line, $heading) === 1) {
+            if ($line[0] === '#' && preg_match('/^(#{1,6}) +(.*)$/', $line, $heading) === 1) {
                 $level = strlen($heading[1]);
                 $title = rtrim($heading[2]);
                 if ($this->inlineComplex($title) || preg_match('/[*\/`[]/', $title) === 1) {
@@ -841,6 +846,10 @@ final class BorrowedHtmlLayout
      */
     private function decimalListItem(string $line): ?array
     {
+        if ($line === '' || $line[0] < '0' || $line[0] > '9') {
+            return null;
+        }
+
         if (preg_match('/^(\d+)\. ([^ ].*)$/', $line, $match) !== 1) {
             return null;
         }
@@ -863,6 +872,10 @@ final class BorrowedHtmlLayout
 
     private function thematicBreak(string $line): bool
     {
+        if ($line === '' || !str_contains('-*_', $line[0])) {
+            return false;
+        }
+
         return preg_match('/^(?:-{3,}|\*{3,}|_{3,})$/', $line) === 1;
     }
 
@@ -871,6 +884,10 @@ final class BorrowedHtmlLayout
      */
     private function fenceOpen(string $line): ?array
     {
+        if (strlen($line) < 3 || ($line[0] !== '`' && $line[0] !== '~') || $line[0] !== $line[1] || $line[0] !== $line[2]) {
+            return null;
+        }
+
         if (preg_match('/^(`{3,}|~{3,})/', $line, $match) !== 1) {
             return null;
         }

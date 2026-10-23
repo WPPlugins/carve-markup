@@ -397,6 +397,8 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected int $listDepth = 0;
 
+    protected int $listIndentBase = 0;
+
     protected int $blockQuoteDepth = 0;
 
     protected int $terminalWidth = 80;
@@ -810,7 +812,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
         $href = $this->stripControls($this->blankDeniedDestination($node->getHref(), self::DESTINATION_SINK_LINK, $node));
 
-        return $this->style(rtrim($this->stripControls(ReferencedLinkDefinitions::line($node, $href, true)), "\n"), self::DIM) . "\n\n";
+        return $this->style(rtrim($this->stripControls(ReferencedLinkDefinitions::line($node, $href)), "\n"), self::DIM) . "\n\n";
     }
 
     /**
@@ -999,7 +1001,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
     protected function renderListItem(ListItem $node): string
     {
-        $indent = str_repeat('  ', $this->listDepth - 1);
+        $indent = str_repeat('  ', $this->listDepth - 1 - $this->listIndentBase);
         $parent = $node->getParent();
 
         if ($parent instanceof ListBlock && $parent->getListType() === ListBlock::TYPE_ORDERED) {
@@ -1011,7 +1013,28 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $marker = $this->style($bullet, self::FG_CYAN);
         }
 
-        $content = trim($this->renderChildren($node), StringUtil::TRIMMABLE_WHITESPACE);
+        $content = '';
+        foreach ($node->getChildren() as $index => $block) {
+            if ($index === 0 || $block instanceof ListBlock) {
+                $content .= $this->renderNode($block);
+
+                continue;
+            }
+
+            $base = $this->listIndentBase;
+            $this->listIndentBase = $this->listDepth;
+            try {
+                $rendered = $this->renderNode($block);
+            } finally {
+                $this->listIndentBase = $base;
+            }
+            $column = str_repeat('  ', $this->listDepth - $base);
+            $content .= implode("\n", array_map(
+                static fn (string $line): string => $line === '' ? '' : $column . $line,
+                explode("\n", $rendered),
+            ));
+        }
+        $content = trim($content, StringUtil::TRIMMABLE_WHITESPACE);
 
         // Handle task list items
         if ($node->isTask()) {
@@ -1103,9 +1126,13 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
 
         $layout = TableLayout::expand(
             $node,
-            fn (TableCell $cell): array => [
-                'content' => trim($this->renderChildren($cell->hasBlockContent() ? TableCellBlockFlattener::flatten($cell) : $cell), StringUtil::TRIMMABLE_WHITESPACE),
-            ],
+            function (TableCell $cell, array $span): array {
+                $this->recordTableSpanFlattened($cell, $span);
+
+                $content = trim($this->renderChildren($cell->hasBlockContent() ? TableCellBlockFlattener::flatten($cell) : $cell), StringUtil::TRIMMABLE_WHITESPACE);
+
+                return ['content' => str_replace(["\r", "\n"], ' ', $content)];
+            },
         );
 
         $headerRows = [];
@@ -1162,7 +1189,9 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
 
         // Bottom border
-        $output .= $this->renderTableBorder($colWidths, 'bottom');
+        if ($rows !== []) {
+            $output .= $this->renderTableBorder($colWidths, 'bottom');
+        }
 
         // Table caption
         if ($node->hasCaption()) {

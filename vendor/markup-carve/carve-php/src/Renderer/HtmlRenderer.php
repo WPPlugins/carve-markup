@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Renderer;
 
 use Closure;
-use MarkupCarve\Carve\Converter\HtmlCarrierNames;
+use MarkupCarve\Carve\Converter\Html\CarrierNames;
 use MarkupCarve\Carve\Event\RenderEvent;
 use MarkupCarve\Carve\Exception\RenderDepthExceededException;
 use MarkupCarve\Carve\Extension\StaticRenderExtensionInterface;
@@ -84,7 +84,6 @@ use MarkupCarve\Carve\SafeMode;
 use MarkupCarve\Carve\Transform\BlockImagePromotion;
 use MarkupCarve\Carve\Util\StringUtil;
 use MarkupCarve\Carve\Util\TableWidth;
-use ReflectionMethod;
 
 /**
  * Renders AST to HTML
@@ -167,6 +166,8 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     protected ?RenderContext $activeRenderContext = null;
 
     protected int $renderDepth = 0;
+
+    private ?string $parsedSourceForGuards = null;
 
     protected bool $suppressAutomaticAbbreviation = false;
 
@@ -676,6 +677,15 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      */
     protected function pickBreakGuards(object|array $root): void
     {
+        if ($this->parsedSourceForGuards !== null) {
+            $this->breakGuards = DocumentSentinels::pickRenderMarkers(
+                $this->parsedSourceForGuards . DocumentSentinels::collectStrings([$this->symbols, $this->labels]),
+                4,
+                self::BREAK_GUARD_FIRST,
+            );
+
+            return;
+        }
         $this->breakGuards = DocumentSentinels::pickRenderMarkers(
             DocumentSentinels::collectStrings([$root, $this->symbols, $this->labels]),
             4,
@@ -831,6 +841,38 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 return $html;
             },
         ));
+    }
+
+    /**
+     * Render a document just parsed by the default converter. With escapes and
+     * entities excluded, its built-in extensions cannot add private-use text
+     * absent from the source. Renderer configuration is checked separately.
+     *
+     * @internal
+     */
+    public function renderParsedSource(Document $document, string $source): string
+    {
+        // Numeric entities can create private-use characters absent from the
+        // source. Backslash escapes only expose characters already present in
+        // it, and named HTML entities do not encode private-use characters.
+        if (
+            str_contains($source, '&#')
+            || $this->staticRenderExtensions !== [] || $this->staticRenderers !== []
+        ) {
+            return $this->render($document);
+        }
+        foreach ($this->listeners as $event => $listeners) {
+            if ($event !== 'render.frontmatter' || count($listeners) !== 1) {
+                return $this->render($document);
+            }
+        }
+
+        $this->parsedSourceForGuards = $source;
+        try {
+            return $this->render($document);
+        } finally {
+            $this->parsedSourceForGuards = null;
+        }
     }
 
     /**
@@ -1152,8 +1194,24 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 $this::class === self::class
                 && $this->canPlanContainer($node)
             ) {
+                if ($node instanceof ListBlock && $this->isPlainTightList($node)) {
+                    return $this->renderPlainTightList($node);
+                }
+                if ($node instanceof ListBlock && !$node->isTight()) {
+                    $plainLoose = $this->tryRenderPlainLooseList($node);
+                    if ($plainLoose !== null) {
+                        return $plainLoose;
+                    }
+                }
                 if ($node instanceof BlockQuote) {
                     $children = $node->getChildren();
+                    if (
+                        count($children) === 1 && $children[0]::class === Paragraph::class
+                        && !$children[0]->isBlockImage()
+                        && !$this->hasListenersFor('render.block_quote')
+                    ) {
+                        return $this->renderBlockQuote($node);
+                    }
                     if (
                         !$this->hasListenersFor('render.block_quote')
                         && ($this->renderMode !== RenderMode::STATIC || $this->staticRenderExtensions === [])
@@ -1257,6 +1315,121 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         return in_array($node::class, [Div::class, Section::class, BlockQuote::class, ListBlock::class, Figure::class, FigureGroup::class], true)
             && !($node instanceof ListBlock && $this->canRenderListChain($node))
             && !($node instanceof Div && $node->hasClassEntry('footnotes'));
+    }
+
+    private function isPlainTightList(ListBlock $node): bool
+    {
+        if (
+            !$node->isTight() || $node->getListType() !== ListBlock::TYPE_BULLET
+            || $this->roundTripMode || $this->renderDepth >= self::MAX_RENDER_DEPTH - 2
+            || ($this->renderMode === RenderMode::STATIC && $this->staticRenderExtensions !== [])
+            || $this->getRenderableAttributes($node) !== []
+            || $this->hasListenersFor('render.list_item')
+            || $this->hasListenersFor('render.paragraph')
+        ) {
+            return false;
+        }
+        foreach ($node->getChildren() as $item) {
+            if (
+                $item::class !== ListItem::class || $item->isTask()
+                || $this->getRenderableAttributes($item) !== []
+                || count($item->getChildren()) !== 1
+                || $item->getChildren()[0]::class !== Paragraph::class
+                || $item->getChildren()[0]->isBlockImage()
+                || $this->getRenderableAttributes($item->getChildren()[0]) !== []
+            ) {
+                return false;
+            }
+            foreach ($item->getChildren()[0]->getChildren() as $inline) {
+                if ($inline::class === Text::class) {
+                    if (str_contains($inline->getContent(), "\n")) {
+                        return false;
+                    }
+
+                    continue;
+                }
+                if (
+                    $inline::class !== Strong::class
+                    || $this->hasListenersFor('render.strong')
+                    || $this->hasListenersFor('render.text')
+                    || $this->getRenderableAttributes($inline) !== []
+                ) {
+                    return false;
+                }
+                foreach ($inline->getChildren() as $child) {
+                    if ($child::class !== Text::class || str_contains($child->getContent(), "\n")) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private function renderPlainTightList(ListBlock $node): string
+    {
+        $html = "<ul>\n";
+        $this->renderDepth += 2;
+        try {
+            foreach ($node->getChildren() as $item) {
+                $html .= '  <li>' . $this->renderChildren($item->getChildren()[0]) . "</li>\n";
+            }
+        } finally {
+            $this->renderDepth -= 2;
+        }
+
+        return $html . "</ul>\n";
+    }
+
+    private function tryRenderPlainLooseList(ListBlock $node): ?string
+    {
+        if (
+            $node->isTight() || $node->getListType() !== ListBlock::TYPE_BULLET
+            || $node->getMarker() !== '-' || $this->roundTripMode
+            || $this->renderMode === RenderMode::STATIC
+            || $this->renderDepth >= self::MAX_RENDER_DEPTH - 2
+            || $this->getRenderableAttributes($node) !== []
+            || $this->hasListenersFor('render.list_item')
+            || $this->hasListenersFor('render.paragraph')
+            || $this->hasListenersFor('render.text')
+        ) {
+            return null;
+        }
+
+        $items = $node->getChildren();
+        if ($items === []) {
+            return null;
+        }
+        $html = "<ul>\n";
+        foreach ($items as $item) {
+            if (
+                $item::class !== ListItem::class || $item->isTask()
+                || $item->getAuthoredTaskState() !== null
+                || $this->getRenderableAttributes($item) !== []
+            ) {
+                return null;
+            }
+            $blocks = $item->getChildren();
+            if (count($blocks) !== 1 || $blocks[0]::class !== Paragraph::class) {
+                return null;
+            }
+            $paragraph = $blocks[0];
+            if ($paragraph->isBlockImage() || $this->getRenderableAttributes($paragraph) !== []) {
+                return null;
+            }
+            $inlines = $paragraph->getChildren();
+            if (count($inlines) !== 1 || $inlines[0]::class !== Text::class) {
+                return null;
+            }
+            $content = $inlines[0]->getContent();
+            if (str_contains($content, "\n")) {
+                return null;
+            }
+            $html .= '  <li><p>' . $this->escape($content) . "</p></li>\n";
+        }
+
+        return $html . "</ul>\n";
     }
 
     private function renderContainerLayout(Node $node): string
@@ -1785,13 +1958,16 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 // The <pre> line itself ends outside a tag, so the walk would
                 // pad it and copy the lines through the </pre> line untouched.
                 $preLine = substr($html, $lineStart, $lineEnd - $lineStart);
-                if (!str_contains($preLine, '</pre>')) {
+                if (HtmlLineState::endsInsidePre($preLine, false)) {
                     $close = strpos($html, '</pre>', $lineEnd + 1);
                     $closeEnd = $close === false ? false : strpos($html, "\n", $close);
-                    $at = $closeEnd === false ? $length : $closeEnd + 1;
-                    $out .= $pad . substr($html, $lineStart, $at - $lineStart);
+                    $reopen = $close === false ? false : strpos($html, '<pre', $close + strlen('</pre>'));
+                    if ($reopen === false || ($closeEnd !== false && $reopen > $closeEnd)) {
+                        $at = $closeEnd === false ? $length : $closeEnd + 1;
+                        $out .= $pad . substr($html, $lineStart, $at - $lineStart);
 
-                    continue;
+                        continue;
+                    }
                 }
             }
             [$lines, $at] = $this->indentLinesUntilClean($html, $lineStart, $pad);
@@ -1871,12 +2047,8 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                     $out .= $pad;
                 }
                 $inTag = self::endsInsideTag($line, $inTag);
-                if (str_contains($line, '<pre') && !str_contains($line, '</pre>')) {
-                    $inPre = true;
-                }
-            } elseif (str_contains($line, '</pre>')) {
-                $inPre = false;
             }
+            $inPre = HtmlLineState::endsInsidePre($line, $inPre);
             if ($end === false) {
                 return [$out . $line, $length];
             }
@@ -2152,6 +2324,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         }
         $lead = '';
         $haveLead = false;
+        $leadParagraph = null;
         $restParts = [];
 
         foreach ($node->getChildren() as $child) {
@@ -2181,6 +2354,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             if ($isLead) {
                 $lead = $renderBare ? $pm[2] : $rendered;
                 $haveLead = true;
+                $leadParagraph = $child;
 
                 continue;
             }
@@ -2198,9 +2372,8 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         if ($node->isTask()) {
             $checked = $node->getChecked() ? ' checked' : '';
             $close = $this->xhtml ? ' />' : '>';
-            $first = $node->getChildren()[0] ?? null;
-            $taskName = $first instanceof Paragraph
-                ? trim((string)preg_replace('/[ \t\n\r\f\v]+/', ' ', $this->getRenderContext()->headingIdTracker->getPlainText($first, $this->smartTypography)))
+            $taskName = $leadParagraph instanceof Paragraph
+                ? trim((string)preg_replace('/[ \t\n\r\f\v]+/', ' ', $this->getRenderContext()->headingIdTracker->getPlainText($leadParagraph, $this->smartTypography)))
                 : '';
             $name = $taskName === '' ? '' : ' aria-label="' . $this->escapeAttribute($taskName) . '"';
             $lead = '<input type="checkbox"' . $checked . ' disabled' . $name . $close . ' ' . $lead;
@@ -2293,11 +2466,6 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     }
 
     /**
-     * @var bool|null
-     */
-    private ?bool $customNoteScan = null;
-
-    /**
      * @var int
      */
     private const NOTE_SCAN_RECURSION_LIMIT = 32;
@@ -2306,28 +2474,9 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
      * Whether the tree holds a note the endnotes section will carry: a resolved
      * `[^label]` reference or an inline `^[...]` note. A definition nobody
      * references renders no section, and neither does an unresolved reference.
-     * Custom overrides retain recursive descendant dispatch for compatibility.
      */
     protected function holdsANote(Node $node): bool
     {
-        $customScan = $this->customNoteScan ??= (new ReflectionMethod($this, __FUNCTION__))
-            ->getDeclaringClass()->getName() !== self::class;
-        if ($customScan) {
-            if ($node instanceof FootnoteRef) {
-                return !$node->isUnresolved();
-            }
-            if ($node instanceof InlineFootnote) {
-                return true;
-            }
-            foreach ($node->getChildren() as $child) {
-                if (!$child instanceof Footnote && $this->holdsANote($child)) {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
         return $this->holdsANoteBounded($node, 0);
     }
 
@@ -2497,11 +2646,11 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         // stacked panels stay distinguishable. Title (if any) renders first,
         // then the label. Diverges from the current spec corpus pending
         // adoption (companion: carve-rs proto/div-label-fallback, spec PR #205).
-        // Tier 1: a canonical admonition type renders as a semantic
+        // Tier 1: a typed canonical admonition renders as a semantic
         // <aside class="admonition …">. Any extra classes and all other
         // node attributes (id, data-*, title, …) are preserved; `class` is
         // rebuilt/excluded.
-        if ($types !== []) {
+        if ($node->isTyped() && in_array($classes[0], Div::ADMONITION_TYPES, true)) {
             $others = array_values(array_filter(
                 $classes,
                 static fn (string $c): bool => $c !== 'admonition'
@@ -2509,7 +2658,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             ));
             $attrs = $this->getRenderableAttributes($node);
             $attrs['class'] = trim('admonition ' . implode(' ', array_merge($types, $others)));
-            if ($node->isTyped() && in_array($classes[0], Div::ADMONITION_TYPES, true)) {
+            if (in_array($classes[0], Div::ADMONITION_TYPES, true)) {
                 $attrs['class'] = implode(' ', array_merge(['admonition', $classes[0]], array_unique(array_slice($classes, 1))));
             }
             $hasAuthoredName = false;
@@ -2755,10 +2904,10 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
         $tableAttrs = $this->attributesBesideCarriers($node, $carriesWidths ? ['data-carve-col-widths'] : []);
         unset($tableAttrs['aligns'], $tableAttrs['valigns'], $tableAttrs['widths']);
         $hasBodyMetadata = isset($tableAttrs['body-rows']) || isset($tableAttrs['body-header-rows']) || isset($tableAttrs['body-header-cols']);
-        if (!$hasBodyMetadata || $node->statedRowGroups() !== null) {
+        if (!$hasBodyMetadata || $node->getRowGroups() !== null || $node->statedRowGroups() !== null) {
             unset($tableAttrs['header-rows'], $tableAttrs['footer-rows']);
         }
-        if ($node->statedRowGroups() !== null) {
+        if ($node->getRowGroups() !== null || $node->statedRowGroups() !== null) {
             unset($tableAttrs['body-rows'], $tableAttrs['body-header-rows'], $tableAttrs['body-header-cols']);
         }
         // A carrier leads the authored attributes (PART 10 section 13a).
@@ -2967,7 +3116,7 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             $lines[] = '  <tfoot' . $sectionAttrs($groups['footAttrs'] ?? null) . ">\n" . ($tfoot === '' ? '' : rtrim($tfoot, "\n") . "\n") . '  </tfoot>';
         }
 
-        return '<table' . $attrs . ">\n" . implode("\n", $lines) . "\n</table>\n";
+        return '<table' . $attrs . ">\n" . ($lines === [] ? '' : implode("\n", $lines) . "\n") . "</table>\n";
     }
 
     protected function renderTableRow(TableRow $node): string
@@ -3787,10 +3936,10 @@ class HtmlRenderer implements RendererInterface, RenderLossAwareRendererInterfac
     private static function isReservedExportAttribute(string $name): bool
     {
         $name = strtolower($name);
-        $canonical = HtmlCarrierNames::canonicalName($name);
+        $canonical = CarrierNames::canonicalName($name);
 
         return in_array($name, ['data-marker', 'data-char'], true)
-            || ($canonical !== 'data-carve-ext' && HtmlCarrierNames::isReserved($name));
+            || ($canonical !== 'data-carve-ext' && CarrierNames::isReserved($name));
     }
 
     /**

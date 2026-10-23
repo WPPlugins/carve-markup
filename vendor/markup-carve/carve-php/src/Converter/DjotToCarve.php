@@ -6,6 +6,14 @@ namespace MarkupCarve\Carve\Converter;
 
 use Closure;
 use MarkupCarve\Carve\CarveConverter;
+use MarkupCarve\Carve\Converter\Djot\Emphasis;
+use MarkupCarve\Carve\Converter\Djot\HeadingTargets;
+use MarkupCarve\Carve\Converter\Djot\ImageChildTextRenderer;
+use MarkupCarve\Carve\Converter\Djot\MasksOpaque;
+use MarkupCarve\Carve\Converter\Djot\NormalizesStructure;
+use MarkupCarve\Carve\Converter\Djot\PlaceholderPrefix;
+use MarkupCarve\Carve\Converter\Djot\ReportsLosses;
+use MarkupCarve\Carve\Converter\Djot\TightDefinitionDescriptions;
 use MarkupCarve\Carve\Converter\HeadingId\PreservesHeadingIds;
 use MarkupCarve\Carve\Node\Block\TableRow;
 use MarkupCarve\Carve\Node\Node;
@@ -14,6 +22,7 @@ use MarkupCarve\Carve\Parser\BlockParser;
 use MarkupCarve\Carve\Parser\Utility\AttributeParser;
 use MarkupCarve\Carve\Renderer\SoftBreakMode;
 use MarkupCarve\Carve\Renderer\Utility\QuotedSlotEscaper;
+use MarkupCarve\Carve\Util\StringUtil;
 
 /**
  * Converts Djot markup to Carve markup.
@@ -50,9 +59,9 @@ class DjotToCarve
     use EscapesCarveConstructs;
     use PreservesHeadingIds;
     use ReportsMigrationFidelity;
-    use NormalizesDjotStructure;
-    use ReportsDjotLosses;
-    use MasksDjotOpaque;
+    use NormalizesStructure;
+    use ReportsLosses;
+    use MasksOpaque;
 
     private bool $omitQuoteDelimiters = false;
 
@@ -173,6 +182,7 @@ class DjotToCarve
      */
     public function convert(string $djot): string
     {
+        $djot = StringUtil::toValidUtf8($djot);
         if (!str_contains($djot, "\0")) {
             return $this->convertDocument($djot);
         }
@@ -185,6 +195,143 @@ class DjotToCarve
         }
 
         return $converted;
+    }
+
+    private function djotImageChainCharacter(string $source, int $at): string
+    {
+        $byte = ord($source[$at]);
+        $width = $byte < 0x80 ? 1 : ($byte < 0xE0 ? 2 : ($byte < 0xF0 ? 3 : 4));
+
+        $character = substr($source, $at, $width);
+
+        return $width === 1 || preg_match('/^.$/us', $character) === 1 ? $character : $source[$at];
+    }
+
+    private function isPlainDjotImageChainCharacter(string $character): bool
+    {
+        return preg_match('/^[\p{L}\p{N}\p{M} ,;?\/=&@\t\n]$/u', $character) === 1;
+    }
+
+    private function maskDjotReferenceDefinitions(string $source, string $mask): string
+    {
+        if (!str_contains($source, ']:')) {
+            return $mask;
+        }
+        $accepted = [];
+        $this->foldDjotReferences($source, $accepted);
+        $maskLines = explode("\n", $mask);
+        $covered = -1;
+        $count = count($maskLines);
+        for ($line = 0; $line < $count; $line++) {
+            $covered = max($covered, $accepted[$line]['end'] ?? -1);
+            if ($line <= $covered) {
+                $maskLines[$line] = str_repeat(' ', strlen($maskLines[$line]));
+            }
+        }
+
+        return implode("\n", $maskLines);
+    }
+
+    private function collapsePlainNestedImageChains(string $source): string
+    {
+        if (!str_contains($source, '![') || !str_contains($source, "\n")) {
+            return $source;
+        }
+        $mask = $this->maskDjotReferenceDefinitions($source, $this->maskCodeAndDestinations($source));
+        $lineOffsets = $quotePrefixes = [];
+        $lineOffset = 0;
+        foreach (explode("\n", $source) as $line) {
+            $lineOffsets[] = $lineOffset;
+            preg_match('/^(?:[ \t]*>[ \t])+/', $line, $prefix);
+            $quotePrefixes[] = $prefix[0] ?? '';
+            $lineOffset += strlen($line) + 1;
+        }
+        $sourceLine = 0;
+        $chunks = [];
+        $copied = 0;
+        $length = strlen($source);
+        for ($start = 0; $start < $length; $start++) {
+            if (substr($source, $start, 2) !== '![' || $mask[$start] !== '!' || $this->isDjotEscaped($source, $start)) {
+                continue;
+            }
+            while (($lineOffsets[$sourceLine + 1] ?? $length) <= $start) {
+                $sourceLine++;
+            }
+            $quotePrefix = $quotePrefixes[$sourceLine];
+            $at = $start;
+            $lastUnsafe = -1;
+            $previous = $nonSpace = '';
+            $labels = $positions = [];
+            while (substr($source, $at, 2) === '![' && $mask[$at] === '!') {
+                $positions[] = $at;
+                $at += 2;
+                $begin = $at;
+                $level = count($labels);
+                while ($at < $length) {
+                    $ch = $this->djotImageChainCharacter($source, $at);
+                    if (!$this->isPlainDjotImageChainCharacter($ch)) {
+                        break;
+                    }
+                    if ($ch === "\n" && $quotePrefix !== '' && substr($source, $at + strlen($ch), strlen($quotePrefix)) !== $quotePrefix) {
+                        break;
+                    }
+                    $at += strlen($ch);
+                    if ($ch === "\n" && $quotePrefix !== '') {
+                        $at += strlen($quotePrefix);
+                    }
+                    if ($ch === "\n" && ($nonSpace === "\n" || $previous === ' ' || $previous === "\t")) {
+                        $lastUnsafe = $level;
+                    }
+                    if ($ch !== ' ' && $ch !== "\t") {
+                        $nonSpace = $ch;
+                    }
+                    $previous = $ch;
+                }
+                $labels[] = str_replace("\n" . $quotePrefix, "\n", substr($source, $begin, $at - $begin));
+                if (substr($source, $at, 2) !== '![') {
+                    break;
+                }
+            }
+            if (count($labels) < 2 || ($source[$at] ?? '') !== ']') {
+                $start = max($start, $at - 1);
+
+                continue;
+            }
+            $targets = $ends = [];
+            $depth = count($labels);
+            for ($level = 0; $level < $depth; $level++) {
+                if (substr($source, $at, 2) !== '](') {
+                    break;
+                }
+                $at += 2;
+                $begin = $at;
+                while ($at < $length && preg_match('/[\s()\[\]<>\\\\]/', $source[$at]) !== 1) {
+                    $at++;
+                }
+                if ($at === $begin || ($source[$at] ?? '') !== ')') {
+                    break;
+                }
+                $targets[] = substr($source, $begin, $at - $begin);
+                $ends[] = ++$at;
+            }
+            $first = max(count($labels) - count($targets), $lastUnsafe + 1);
+            $count = count($labels) - $first;
+            if ($count < 2) {
+                $start = max($start, $at - 1);
+
+                continue;
+            }
+            $end = $ends[$count - 1];
+            $chunks[] = substr($source, $copied, $positions[$first] - $copied);
+            $chunks[] = '![' . str_replace("\n", "\n" . $quotePrefix, implode('', array_slice($labels, $first))) . '](' . $targets[$count - 1] . ')';
+            $copied = $end;
+            $start = $end - 1;
+        }
+        if ($chunks === []) {
+            return $source;
+        }
+
+        return implode('', $chunks) . substr($source, $copied);
     }
 
     private function convertDocument(string $djot, bool $preserveHeadingIds = true, bool $skipHeadingTargets = false): string
@@ -207,6 +354,7 @@ class DjotToCarve
         $strippedDefinitions = $this->stripFootnoteDefinitionAttributes($djot);
         $source = $strippedDefinitions['source'];
         [$frontmatter, $separator, $source] = $this->splitSiteFrontmatter($source);
+        $source = $this->collapsePlainNestedImageChains($source);
         $source = $this->escapeDjotTableAttributeBoundaries($this->normalizeDjotDivOpeners($source));
         $hasSourceNuls = str_contains($source, "\0U\0");
         if (
@@ -215,7 +363,7 @@ class DjotToCarve
             && preg_match('/(?:^|\n)[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|[0-9A-Za-z]+[.)])[ \t]+)?#{1,6}[ \t]/', $source) === 1
         ) {
             $baseline = $this->convertDocument($djot, $preserveHeadingIds, true);
-            $targets = DjotHeadingTargets::fromCarve($baseline);
+            $targets = HeadingTargets::fromCarve($baseline);
             $source = $this->normalizeDjotReferenceUses($source, aliasesOnly: true, headingTargets: $targets);
         }
 
@@ -246,17 +394,43 @@ class DjotToCarve
             $this->foldDjotReferences($source, $accepted);
             $source = $this->normalizeDjotReferenceUses($source, true, $accepted ?? []);
         }
+        if (str_contains($source, '![') && str_contains($source, '][]') && str_contains($source, '{') && str_contains($source, "\n")) {
+            $mask = $this->maskCodeAndDestinations($source);
+            $owners = $this->djotImageLineOwners($source, $mask);
+            $line = 0;
+            $source = $this->replaceImageLabels($source, $mask, function (array $match) use ($source, $owners, &$line): string {
+                [$image, $at] = $match[0];
+                $label = $match[1][0];
+                if (substr($source, $at + strlen($image), 2) !== '[]' || !str_contains($label, '{') || !str_contains($label, "\n")) {
+                    return $image;
+                }
+                while ($owners[$line]['end'] <= $at) {
+                    $line++;
+                }
+                $owner = $owners[$line];
+                $layout = $this->djotImageAltLayout($label, $owner['quotes'], $owner['itemColumn'], $owner['itemQuote'], $owner['div']);
+                if (!$layout['valid']) {
+                    return $image;
+                }
+                $continuation = 0;
+                $normalized = preg_replace_callback('/\n/', static function () use ($layout, &$continuation): string {
+                    return "\n" . ($layout['continuations'][$continuation++] ?? '');
+                }, $this->djotImageLabelAttributes($layout['normalized'], true)) ?? $label;
+
+                return '![' . $normalized . ']';
+            });
+        }
         $source = $this->carryDjotAttributesAcrossQuoteExits($this->carryDjotAttributesAcrossDivClosers($source));
         [$source, $inherited] = $this->escapeInvalidDjotAttributes($source);
-        $source = $this->normalizeDjotFences($this->foldDjotReferences($this->normalizeDjotAttributeLines($source)));
-        $itemAttributePrefix = DjotPlaceholderPrefix::choose($source, "\x00DJOTITEMATTR\x00");
+        $source = $this->normalizeDjotFences($this->foldDjotReferences($this->definitionTermBlockBoundaries($this->normalizeDjotAttributeLines($source))));
+        $itemAttributePrefix = PlaceholderPrefix::choose($source, "\x00DJOTITEMATTR\x00");
         $itemAttributeValues = [];
         $holdItemAttributes = static function (string $attributes, bool $block = false) use (&$itemAttributeValues, $itemAttributePrefix): string {
             $itemAttributeValues[] = $attributes;
 
             return $itemAttributePrefix . ($block ? 'B' : '') . (count($itemAttributeValues) - 1) . "\x00";
         };
-        $emptyNote = DjotPlaceholderPrefix::choose($source, "\x00DJOTEMPTYNOTE\x00");
+        $emptyNote = PlaceholderPrefix::choose($source, "\x00DJOTEMPTYNOTE\x00");
         $source = $this->normalizeDjotReferenceUses($this->foldDjotReferences($this->normalizeDjotStructure($source, $strippedDefinitions['isBoundary'], $emptyNote, $holdItemAttributes)), inherited: $inherited);
         $source = $this->normalizeDjotFootnotes($source, $strippedDefinitions['isBoundary'], $inherited, $emptyNote);
         $source = $this->foldHeadingContinuations($this->padDjotCodeSpans($this->escapeDjotNonTableRows($this->normalizeDjotTablePipes($this->normalizeDjotAutolinks($this->normalizeDjotLinks($source, $inherited))))));
@@ -294,7 +468,7 @@ class DjotToCarve
             $preserveSourceNuls = $preserveSourceNuls && str_contains($label, "\0");
             $key = ($omitQuotes ? '1:' : '0:') . ($preserveSourceNuls ? '1:' : '0:') . $label;
 
-            return $childTextCache[$key] ??= $this->renderImageLabelChildText($label, $inherited, $omitQuotes, $preserveSourceNuls);
+            return $childTextCache[$key] ??= $this->renderImageLabelChildText($label, $inherited, $omitQuotes, $preserveSourceNuls, true);
         };
         $collapsedImageLines = null;
         $collapsedImageLine = 0;
@@ -327,13 +501,48 @@ class DjotToCarve
 
             return isset($definitions[$key]) ? $match[1][0] . '[' . $definitions[$key] . ']' : $value;
         }, $source, -1, $collapsedCount, PREG_OFFSET_CAPTURE) ?? $source;
-        $source = $this->convertDjotBlockMarkers($source);
-        $emptyTerm = DjotPlaceholderPrefix::choose($source, "\x00DJOTEMPTYTERM\x00");
+        $referenceEdits = [];
+        if ($definitions !== [] && str_contains($source, '][]')) {
+            $mask = $this->maskCodeAndDestinations($source);
+            $owners = $this->djotImageLineOwners($source, $mask);
+            $line = 0;
+            $this->replaceImageLabels($source, $mask, function (array $match) use ($source, $owners, &$line, $definitions, &$referenceEdits): string {
+                [$image, $at] = $match[0];
+                $end = $at + strlen($image);
+                if (substr($source, $end, 2) !== '[]' || str_starts_with($match[1][0], '^') && strlen($match[1][0]) > 1) {
+                    return $image;
+                }
+                while ($owners[$line]['end'] <= $at) {
+                    $line++;
+                }
+                $owner = $owners[$line];
+                $layout = $this->djotImageAltLayout($match[1][0], $owner['quotes'], $owner['itemColumn'], $owner['itemQuote'], $owner['div']);
+                if (!$layout['valid']) {
+                    return $image;
+                }
+                $key = preg_replace('/[ \t\r\n]+/', ' ', trim($this->renderImageLabelChildText($layout['normalized'], [], true, true, true))) ?? '';
+                if (isset($definitions[$key])) {
+                    $referenceEdits[] = [$end + 1, $definitions[$key]];
+                }
+
+                return $image;
+            });
+        }
+        usort($referenceEdits, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
+        $parts = [];
+        $cursor = 0;
+        foreach ($referenceEdits as [$at, $name]) {
+            $parts[] = substr($source, $cursor, $at - $cursor) . $name;
+            $cursor = $at;
+        }
+        $source = implode('', $parts) . substr($source, $cursor);
+        $emptyTerm = PlaceholderPrefix::choose($source, "\x00DJOTEMPTYTERM\x00");
         $source = $this->convertDefinitionLists($source, $emptyTerm);
+        $source = $this->convertDjotBlockMarkers($source);
         $djotBody = $source;
         $strongSpans = [];
-        $altPrefix = DjotPlaceholderPrefix::choose($source, "\x00DJOTALT\x00");
-        $imageParagraph = DjotPlaceholderPrefix::choose($source, "\x00DJOTIMAGEPARAGRAPH\x00");
+        $altPrefix = PlaceholderPrefix::choose($source, "\x00DJOTALT\x00");
+        $imageParagraph = PlaceholderPrefix::choose($source, "\x00DJOTIMAGEPARAGRAPH\x00");
         $imageMask = $this->maskCodeAndDestinations($source);
         $imageLines = $this->djotImageLineOwners($source, $imageMask);
         $imageStarts = array_fill_keys(array_column($imageLines, 'start'), true);
@@ -366,7 +575,8 @@ class DjotToCarve
             $label = $layout['normalized'];
             $continuations = $layout['continuations'];
             $token = $altPrefix . count($strongSpans) . "\x00";
-            $alt = QuotedSlotEscaper::escapeImageAlt($imageChildText($label), $imageLines[$imageLine]['table']);
+            $plain = preg_replace('/\n(?:[ \t]*\n)+/', "\n", $imageChildText($label)) ?? '';
+            $alt = QuotedSlotEscaper::escapeImageAlt($plain, $imageLines[$imageLine]['table']);
             $continuation = 0;
             $strongSpans[$token] = preg_replace_callback('/\n/', static function () use ($continuations, &$continuation): string {
                 return "\n" . ($continuations[$continuation++] ?? '');
@@ -378,7 +588,7 @@ class DjotToCarve
         [$source, $orphanSpans] = $this->consumeOrphanDjotAttributes($source);
         $wire = [];
         $mask = $this->djotEmphasisMask($source, true, $wire);
-        $carve = DjotEmphasis::convert($source, $mask, fn (string $plain): string => $this->rewriteDjotInline($plain), $wire ?? [], cellBoundaries: $this->djotTableCellBoundaries($source), omitQuoteDelimiters: $this->omitQuoteDelimiters);
+        $carve = Emphasis::convert($source, $mask, fn (string $plain): string => $this->rewriteDjotInline($plain), $wire ?? [], cellBoundaries: $this->djotTableCellBoundaries($source), omitQuoteDelimiters: $this->omitQuoteDelimiters);
 
         $carve = str_replace($emptyTerm, '%%', $carve);
         $carve = str_replace([$emptyNote, $imageParagraph], ['%%%%', '{%%}'], $carve);
@@ -392,6 +602,8 @@ class DjotToCarve
         if ($preserveHeadingIds) {
             $carve = $this->applyHeadingIdPreservation($carve, strtr($djotBody, $dropInherited));
         }
+
+        $carve = TightDefinitionDescriptions::normalize($this->genericDjotDivClasses($carve));
 
         return ($strippedDefinitions['restore'])($frontmatter === '' ? $carve : $frontmatter . $separator . $carve);
     }
@@ -708,14 +920,10 @@ class DjotToCarve
         $block = '/^(?:[#>|{]|[-*+][ \t]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)][ \t]|:[ \t]|:{2,}|\([0-9a-zA-Z]+\)[ \t]|[`~]{3,}|\^[ \t]|\[[^\]\n]*\]:|(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$)/';
         $container = '/\G([ \t]*)(>(?:[ \t]|$)|\[\^[^\]\n]+\]:[ \t]*|[-*+][ \t]+|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)][ \t]+|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)\)[ \t]+)/';
         $result = [];
+        $definitionHosts = [];
         $count = count($lines);
         for ($i = 0; $i < $count; $i++) {
             $line = $lines[$i];
-            if (!str_contains($line, '#')) {
-                $result[] = $line;
-
-                continue;
-            }
             $at = 0;
             $depth = 0;
             $column = 0;
@@ -736,12 +944,28 @@ class DjotToCarve
                     }
                 }
             }
+            foreach (array_keys($definitionHosts) as $held) {
+                if ($held > $depth) {
+                    unset($definitionHosts[$held]);
+                }
+            }
+            if ($depth > 0 && $column > 0 && preg_match('/^:(?:[ \t]|$)/', substr($line, $at)) === 1 && ($masked[$i][$at] ?? '') === ':') {
+                $definitionHosts[$depth] = $column;
+            } elseif ($column > 0) {
+                unset($definitionHosts[$depth]);
+            }
+            if (!str_contains($line, '#')) {
+                $result[] = $line;
+
+                continue;
+            }
             if (preg_match('/\G([ \t]*)(#{1,6})(?:[ \t]+\S|[ \t]*$)/', $line, $heading, 0, $at) !== 1 || ($masked[$i][$at + strlen($heading[1])] ?? '') !== '#') {
                 $result[] = $line;
 
                 continue;
             }
-            $quoteHeading = $depth > 0 && $column === 0;
+            $inDefinitionHost = isset($definitionHosts[$depth]) && strlen($heading[1]) >= $definitionHosts[$depth];
+            $quoteHeading = $depth > 0 && $column === 0 && !$inDefinitionHost;
             $firstLine = $quoteHeading && $inlineContainer ? substr($line, 0, $at) . substr($line, $at + strlen($heading[1])) : $line;
             if (!$quoteHeading) {
                 $column += strlen($heading[1]);
@@ -843,7 +1067,7 @@ class DjotToCarve
             if (substr_count($quotes[0] ?? '', '>') !== $context['depth']) {
                 return false;
             }
-            if (trim(substr($raw, DjotEmphasis::structuralPrefixEnd($raw))) === '') {
+            if (trim(substr($raw, Emphasis::structuralPrefixEnd($raw))) === '') {
                 if ($lines === []) {
                     break;
                 }
@@ -859,7 +1083,7 @@ class DjotToCarve
                             return false;
                         }
                         $column = strlen($leading[0]);
-                        if (strlen($prefix) <= $column && DjotEmphasis::structuralPrefixEnd($lines[array_key_last($lines)]['raw']) > $column) {
+                        if (strlen($prefix) <= $column && Emphasis::structuralPrefixEnd($lines[array_key_last($lines)]['raw']) > $column) {
                             return false;
                         }
 
@@ -878,7 +1102,7 @@ class DjotToCarve
                 if ($cached['result']) {
                     return true;
                 }
-                $attrs = $this->readDjotWordAttributes($source, $from + DjotEmphasis::structuralPrefixEnd($raw), false, false, false);
+                $attrs = $this->readDjotWordAttributes($source, $from + Emphasis::structuralPrefixEnd($raw), false, false, false);
                 if ($attrs !== null && $attrs['end'] <= $start) {
                     while ($lines !== [] && $lines[array_key_last($lines)]['from'] < $attrs['end']) {
                         array_pop($lines);
@@ -905,7 +1129,7 @@ class DjotToCarve
                     return false;
                 }
             }
-            $bodyAt = DjotEmphasis::structuralPrefixEnd($raw);
+            $bodyAt = Emphasis::structuralPrefixEnd($raw);
             $body = substr($raw, $bodyAt);
             if ($kind === 'fence') {
                 if (str_starts_with($body, $fence)) {
@@ -1177,7 +1401,7 @@ class DjotToCarve
                 $newline = strpos($source, "\n", $lineStart);
                 $lineEnd = $newline === false ? strlen($source) : $newline;
                 $line = substr($source, $lineStart, $lineEnd - $lineStart);
-                $table = ($line[DjotEmphasis::structuralPrefixEnd($line)] ?? '') === '|';
+                $table = ($line[Emphasis::structuralPrefixEnd($line)] ?? '') === '|';
             }
 
             return $this->readDjotWordAttributes($source, $start, true, $table);
@@ -1208,7 +1432,7 @@ class DjotToCarve
         if (!str_contains($source, '{')) {
             return $source;
         }
-        $paired = DjotEmphasis::pairedOpeners($source, $this->djotEmphasisMask($source), $this->djotTableCellBoundaries($source));
+        $paired = Emphasis::pairedOpeners($source, $this->djotEmphasisMask($source), $this->djotTableCellBoundaries($source));
         $readNative = $this->nativeAttributeReader($source);
         $masked = $this->maskFootnoteTokens($this->maskCodeAndDestinations($source), '/\[\^[^\]\n]*\]/', true);
         $literalBraces = [];
@@ -1315,7 +1539,7 @@ class DjotToCarve
                 }
             }
         }
-        $prefix = DjotPlaceholderPrefix::choose($source, "\0DJOTWORD");
+        $prefix = PlaceholderPrefix::choose($source, "\0DJOTWORD");
         $output = '';
         $cursor = 0;
         $lastClose = strrpos($source, '}');
@@ -1621,7 +1845,7 @@ class DjotToCarve
                 $heading = false;
             }
             $boundary = $content === '' || $reference || isset($fenceLines[$n]) || $row || $div || $heading || $blockAllowed && preg_match('/^(?:[-*][ \t]*){3,}$/', $content) === 1;
-            if ($exitedNote && !$marker && str_starts_with($content, '{') && ($this->readDjotWordAttributes($content, 0)['end'] ?? -1) === strlen($content) && $n > 0 && trim($lines[$n - 1]) !== '') {
+            if ($exitedNote && !$marker && str_starts_with($content, '{') && ($this->readDjotWordAttributes($content, 0)['end'] ?? -1) === strlen($content) && $n > 0 && trim($lines[$n - 1]) !== '' && !$this->emptyDjotFootnoteTaskAttributes($lines[$n - 1])) {
                 $lines[$n] = $prefix . "\n" . $lines[$n];
             }
             $offset += strlen($line) + 1;
@@ -1639,6 +1863,7 @@ class DjotToCarve
 
     public function convertWithFidelityReport(string $djot): MigrationResult
     {
+        $djot = StringUtil::toValidUtf8($djot);
         $stripped = $this->stripFootnoteDefinitionAttributes($djot);
         $losses = $this->djotLosses($djot);
         $result = $this->assessedMigrationResult($djot, $this->convert($djot), 'djot', $stripped['losses'] !== [] || $losses !== []);
@@ -1695,6 +1920,14 @@ class DjotToCarve
             $offset += strlen($line) + 1;
             $at = $this->djotContentStart($line);
             $prefix = substr($line, 0, $at);
+            if ((str_contains(substr($line, $at), '{') || str_contains(substr($line, $at), '\\')) && preg_match('/^:{3,}[ \t]*(?:[A-Za-z0-9_-]|\\\\[_-])+/', substr($line, $at)) === 1 && preg_match('/^:{3,}[ \t]*[A-Za-z0-9_-]+[ \t]*\r?$/', substr($line, $at)) !== 1) {
+                $mask ??= $this->maskCodeAndDestinations($source);
+                if (($mask[$start + $at] ?? '') === ':') {
+                    $lines[$index] = $prefix . '\\' . substr($line, $at);
+                }
+
+                continue;
+            }
             if (
                 preg_match('/^(:{3,})([ \t]*)([A-Za-z0-9_-]+)([ \t]*)(\r?)$/', substr($line, $at), $opener) !== 1
                 || $opener[2] === ' '
@@ -1794,43 +2027,322 @@ class DjotToCarve
         return implode("\n", $lines);
     }
 
+    private function definitionTermBlockBoundaries(string $source): string
+    {
+        if (!str_contains($source, ':')) {
+            return $source;
+        }
+        $mask = $this->maskCodeAndDestinations($source);
+        $masks = explode("\n", $mask);
+        $boundaries = array_fill_keys($this->djotInlineBoundaries($source, $mask, true), true);
+        $item = '/^(?:[ \t]*(?:[-*+]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})[.)]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})\))[ \t]+)+(?=:)/';
+        $marker = '/^(?:#{1,6}(?:[ \t]|$)|:{3,}|:(?:[ \t]|$)|[-*+](?:[ \t]|$)|(?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})[.)](?:[ \t]|$)|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})\)(?:[ \t]|$)|(?:[*-][ \t]*){3,}$)/';
+        $project = function (string $line): array {
+            preg_match('/^(?:[ \t]*>(?:[ \t]|$))*/', $line, $quote);
+            $prefix = $quote[0] ?? '';
+            $body = substr($line, strlen($prefix));
+            [$indent, $first] = $this->leadingIndent($body);
+
+            return ['prefix' => $prefix, 'body' => $body, 'depth' => substr_count($prefix, '>'), 'indent' => $indent, 'first' => $first];
+        };
+        $held = null;
+        $previousBlank = true;
+        $previousBlock = true;
+        $offset = 0;
+        $lines = [];
+        foreach (explode("\n", $source) as $index => $line) {
+            $view = $project($line);
+            $visible = substr($masks[$index], strlen($view['prefix']));
+            $first = preg_match($item, $view['body'], $inline) === 1 ? strlen($inline[0]) : $view['first'];
+            $blank = preg_match('/^[ \t]*$/', $view['body']) === 1;
+            if ($blank) {
+                $held = null;
+            }
+            if (($visible[$first] ?? '') === ':' && preg_match('/^:(?:[ \t]|$)/', substr($view['body'], $first)) === 1 && ($previousBlank || $previousBlock || $held !== null && $held['depth'] === $view['depth'] || isset($boundaries[$offset]))) {
+                $column = 0;
+                foreach (str_split(substr($view['body'], 0, $first)) as $character) {
+                    $column = $character === "\t" ? $column + 4 - $column % 4 : $column + 1;
+                }
+                if ($held === null || $view['depth'] !== $held['depth'] || $column <= $held['column']) {
+                    $held = ['column' => $column, 'depth' => $view['depth']];
+                }
+            } elseif ($held !== null && ($view['depth'] < $held['depth'] || $view['depth'] === $held['depth'] && $view['indent'] <= $held['column'])) {
+                $text = substr($view['body'], $view['first']);
+                $masked = substr($visible, $view['first']);
+                $pipe = str_starts_with($text, '|') && preg_match('/\|[ \t]*$/', $text) === 1;
+                $code = preg_match('/^(?:`{3,}|~{3,})[ \t]*=?[A-Za-z0-9_+#.-]*[ \t]*$/', $text) === 1;
+                if ($pipe || $code || preg_match($marker, $text) === 1) {
+                    $at = count($lines);
+                    while ($at > 0) {
+                        $prior = $project($lines[$at - 1]);
+                        $attrs = ($prior['body'][$prior['first']] ?? '') === '{' ? $this->readDjotWordAttributes($prior['body'], $prior['first'], paragraphContext: false) : null;
+                        if ($prior['depth'] !== $view['depth'] || $prior['indent'] > $view['indent'] || $attrs === null || preg_match('/^[ \t]*$/', substr($prior['body'], $attrs['end'])) !== 1) {
+                            break;
+                        }
+                        $at--;
+                    }
+                    $attributes = [];
+                    for ($remaining = count($lines) - $at; $remaining > 0; $remaining--) {
+                        $attributes[] = array_pop($lines);
+                    }
+                    $lines[] = $view['prefix'] . str_repeat(' ', $view['indent']);
+                    foreach (array_reverse($attributes) as $attribute) {
+                        $lines[] = $attribute;
+                    }
+                    $held = null;
+                } elseif (str_starts_with($masked, '>')) {
+                    $held = null;
+                }
+            }
+            $lines[] = $line;
+            $previousBlank = $blank;
+            $previousBlock = $blank || preg_match('/^:{3,}(?:[ \t]+[A-Za-z0-9_-]+)?[ \t]*$/', substr($visible, $view['first'])) === 1;
+            $offset += strlen($line) + 1;
+        }
+
+        return implode("\n", $lines);
+    }
+
     /**
      * Translate Djot's list-item definition shape to Carve's term/body markers.
      */
-    private function convertDefinitionLists(string $source, string $emptyTerm): string
+    private function convertDefinitionLists(string $source, string $emptyTerm, int $depth = 0): string
+    {
+        if ($depth >= BlockParser::MAX_NESTING_DEPTH) {
+            return $this->convertRootDefinitionLists($source, $emptyTerm);
+        }
+        if (preg_match('/^[ \t]*(?:>[ \t]*)+(?:(?:[-*+]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})[.)]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})\))[ \t]+)*:(?:[ \t]|$)/m', $source) !== 1) {
+            return $this->convertUnquotedDefinitionLists($source, $emptyTerm, $depth);
+        }
+        $lines = explode("\n", $source);
+        $masks = explode("\n", $this->maskCodeAndDestinations($source));
+        $result = [];
+        $count = count($lines);
+        for ($at = 0; $at < $count;) {
+            $accepted = preg_match('/^(>)(?:[ \t]|$)/', $lines[$at], $quote) === 1;
+            if (!$accepted || ($masks[$at][strlen($quote[1]) - 1] ?? '') !== '>') {
+                $end = $at + 1;
+                while ($end < $count && preg_match('/^>/', $masks[$end]) !== 1) {
+                    $end++;
+                }
+                $result[] = $this->convertUnquotedDefinitionLists(implode("\n", array_slice($lines, $at, $end - $at)), $emptyTerm, $depth);
+                $at = $end;
+
+                continue;
+            }
+            $nested = [];
+            $termColumn = null;
+            $endsBlock = false;
+            $end = $at;
+            while ($end < $count) {
+                if (preg_match('/^>(?:[ \t]|$)/', $lines[$end], $prefix) !== 1 || ($masks[$end][strpos($prefix[0], '>') ?: 0] ?? '') !== '>') {
+                    $text = ltrim($lines[$end], " \t");
+                    $visible = ltrim($masks[$end], " \t");
+                    $block = preg_match('/^(?:#{1,6}(?:[ \t]|$)|>|:(?:[ \t]|$)|:{3,}|[-*+][ \t]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})[.)][ \t]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})\)[ \t]|(?:[*-][ \t]*){3,}$)/', $visible) === 1
+                        || str_starts_with($visible, '|') && str_ends_with($text, '|')
+                        || preg_match('/^(?:`{3,}|~{3,})[ \t]*=?[A-Za-z0-9_+#.-]*[ \t]*$/', $text) === 1;
+                    if ($termColumn === null || $text === '' || $block) {
+                        $endsBlock = $block;
+
+                        break;
+                    }
+                    $nested[] = $lines[$end];
+                    $end++;
+
+                    continue;
+                }
+                $child = substr($lines[$end], strlen($prefix[0]));
+                [, $body] = $this->quoted($child);
+                if (preg_match('/^([ \t]*(?:(?:[-*+]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})[.)]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})\))[ \t]+)*):(?:[ \t]|$)/', $body, $term) === 1) {
+                    $termColumn = strlen($term[1]);
+                } elseif (trim($body, " \t") === '' || $termColumn !== null && $this->leadingIndent($body)[0] <= $termColumn && preg_match('/^(?:#{1,6}(?:[ \t]|$)|>|:{3,}|[-*+][ \t]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})[.)][ \t]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})\)[ \t])/', ltrim($body, " \t")) === 1) {
+                    $termColumn = null;
+                }
+                $nested[] = $child;
+                $end++;
+            }
+            $converted = explode("\n", $this->convertDefinitionLists(implode("\n", $nested), $emptyTerm, $depth + 1));
+            $result[] = implode("\n", array_map(static fn (string $line): string => $quote[1] . ($line !== '' ? ' ' . $line : ''), $converted));
+            if ($endsBlock) {
+                $result[] = '';
+            }
+            $at = $end;
+        }
+
+        return implode("\n", $result);
+    }
+
+    private function convertUnquotedDefinitionLists(string $source, string $emptyTerm, int $depth = 0): string
+    {
+        $marker = '(?:[-*+]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})[.)]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})\))';
+        if (preg_match('/^[ \t]*(?:' . $marker . '[ \t]+)+[:{]/m', $source) !== 1) {
+            return $this->convertRootDefinitionLists($source, $emptyTerm);
+        }
+        $lines = explode("\n", $source);
+        $mask = $this->maskCodeAndDestinations($source);
+        $masks = explode("\n", $mask);
+        $boundaries = array_fill_keys($this->djotInlineBoundaries($source, $mask, true), true);
+        $result = [];
+        $offset = 0;
+        $start = 0;
+        $count = count($lines);
+        for ($at = 0; $at < $count; $at++) {
+            $line = $lines[$at];
+            $sourceAt = $offset;
+            $offset += strlen($line) + 1;
+            if (preg_match('/^([ \t]*)' . $marker . '[ \t]+/', $line, $item) !== 1 || ($masks[$at][strlen($item[1])] ?? '') !== ($line[strlen($item[1])] ?? '') || $at !== 0 && !isset($boundaries[$sourceAt]) && preg_match('/^[ \t]*\{loose\}[ \t]*$/', $lines[$at - 1]) !== 1) {
+                continue;
+            }
+            if (preg_match('/^(?:' . $marker . '[ \t]+)*:(?:[ \t]|$)/', substr($line, strlen($item[0]))) !== 1) {
+                preg_match('/^[ \t]*(?:' . $marker . '[ \t]+)+/', $line, $heads);
+                $prefix = $heads[0] ?? '';
+                $attribute = $prefix !== '' ? $this->readDjotWordAttributes($line, strlen($prefix)) : null;
+                $next = $lines[$at + 1] ?? '';
+                preg_match_all('/' . $marker . '[ \t]+/', $prefix, $markers, PREG_OFFSET_CAPTURE);
+                if (count($markers[0]) < 2 || $attribute === null || $attribute['end'] !== strlen($line) || preg_match('/^[ \t]*:(?:[ \t]|$)/', $next) !== 1) {
+                    continue;
+                }
+                $last = $markers[0][array_key_last($markers[0])];
+                if ($this->leadingIndent($next)[0] <= $last[1]) {
+                    continue;
+                }
+            }
+            if ($at > $start) {
+                $result[] = $this->convertRootDefinitionLists(implode("\n", array_slice($lines, $start, $at - $start)), $emptyTerm);
+            }
+            $column = $this->leadingIndent($item[0])[0] + strlen(str_replace("\t", ' ', ltrim($item[0], " \t")));
+            $nested = [substr($line, strlen($item[0]))];
+            $end = $at + 1;
+            $blank = false;
+            while ($end < $count) {
+                $next = $lines[$end];
+                $indent = $this->leadingIndent($next)[0];
+                $text = ltrim($next, " \t");
+                if ($text !== '' && $indent < $column && ($blank || preg_match('/^(?:[-*+][ \t]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})[.)][ \t]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})\)[ \t]|#{1,6}(?:[ \t]|$)|>|:{3,}|[`~]{3,}|\|)/', ltrim($masks[$end], " \t")) === 1)) {
+                    break;
+                }
+                $nested[] = substr($next, $this->bytesThroughColumns($next, min($column, $indent)));
+                $blank = $text === '';
+                $offset += strlen($next) + 1;
+                $end++;
+            }
+            $converted = explode("\n", preg_replace('/^\{loose\}\n/', '', $this->convertDefinitionLists(implode("\n", $nested), $emptyTerm, $depth + 1)) ?? '');
+            $removed = [];
+            $convertedCount = count($converted);
+            for ($index = 0; $index < $convertedCount; $index++) {
+                if (trim($converted[$index], " \t") !== '') {
+                    continue;
+                }
+                $next = $index;
+                while ($next < $convertedCount && trim($converted[$next], " \t") === '') {
+                    $next++;
+                }
+                if ($next < $convertedCount && str_starts_with(ltrim($converted[$next], " \t"), ':  ')) {
+                    for ($blankIndex = $index; $blankIndex < $next; $blankIndex++) {
+                        $removed[$blankIndex] = true;
+                    }
+                }
+                $index = $next - 1;
+            }
+            for ($index = 0; $index < $convertedCount; $index++) {
+                if ($converted[$index] !== ':  ' . $emptyTerm) {
+                    continue;
+                }
+                $next = $index + 1;
+                while ($next < $convertedCount && trim($converted[$next], " \t") === '') {
+                    $next++;
+                }
+                if ($next > $index + 1 && $next < $convertedCount && preg_match('/^[^ \t]/', $converted[$next]) === 1 && !str_starts_with($converted[$next], '::')) {
+                    for ($blankIndex = $index + 1; $blankIndex < $next; $blankIndex++) {
+                        $removed[$blankIndex] = true;
+                    }
+                }
+            }
+            if ($end < $count && $this->leadingIndent($lines[$end])[0] === $this->leadingIndent($item[1])[0] && preg_match('/^(?:[-*+]|[0-9A-Za-z]+[.)]|\([0-9A-Za-z]+\))[ \t]/', ltrim($lines[$end], " \t")) === 1) {
+                $tail = $convertedCount;
+                while ($tail > 0 && trim($converted[$tail - 1], " \t") === '') {
+                    $tail--;
+                }
+                if (($converted[$tail - 1] ?? '') === ':  ' . $emptyTerm) {
+                    for ($index = $tail; $index < $convertedCount; $index++) {
+                        $removed[$index] = true;
+                    }
+                }
+            }
+            $written = [$item[0] . $emptyTerm];
+            foreach ($converted as $index => $value) {
+                if (!isset($removed[$index])) {
+                    $written[] = str_repeat(' ', $column) . $value;
+                }
+            }
+            $result[] = implode("\n", $written);
+            $at = $end - 1;
+            $start = $end;
+        }
+        if ($start < $count) {
+            $result[] = $this->convertRootDefinitionLists(implode("\n", array_slice($lines, $start)), $emptyTerm);
+        }
+
+        return implode("\n", $result);
+    }
+
+    private function convertRootDefinitionLists(string $source, string $emptyTerm): string
     {
         $lines = explode("\n", $source);
-        $maskedLines = explode("\n", $this->maskCode($source));
-        /** @var list<array{source: int, target: int, body: bool, ready: bool}> $stack */
+        $removedBlanks = [];
+        $sourceMask = $this->maskCodeAndDestinations($source);
+        $maskedLines = explode("\n", $sourceMask);
+        $fenceStarts = [];
+        if (str_contains($source, '```') || str_contains($source, '~~~')) {
+            $this->maskDjotFences($source, onFenceOpen: static function (int $line) use (&$fenceStarts): void {
+                $fenceStarts[$line] = true;
+            });
+        }
+        $boundaries = null;
+        $sourceOffset = 0;
+        /** @var list<array{source: int, target: int, body: bool, ready: bool, termEnd: int}> $stack */
         $stack = [];
+        $finish = static function (int $end, int $target, bool $body) use (&$lines, $emptyTerm): void {
+            if (!$body) {
+                $lines[$end] .= "\n" . str_repeat(' ', $target) . ':  ' . $emptyTerm;
+            }
+        };
 
         foreach ($lines as $i => $line) {
+            $sourceAt = $sourceOffset;
+            $sourceOffset += strlen($line) + 1;
             $masked = $maskedLines[$i] ?? $line;
             $fenceCandidate = preg_match('/^([ \t]*):[ \t]+(`{3,}|~{3,})(.*)$/', $line, $fenceParts) === 1;
             $rawFence = $fenceCandidate && !($fenceParts[2][0] === '`' && str_contains($fenceParts[3], '`'));
-            $termLine = $fenceCandidate && str_starts_with(ltrim($masked), ':') ? $line : $masked;
-            if (preg_match('/^([ \t]*):[ \t]+(\S.*)$/', $termLine, $term, PREG_OFFSET_CAPTURE)) {
+            $termLine = str_starts_with(ltrim($masked), ':') ? $line : $masked;
+            if (preg_match('/^([ \t]*):(?:[ \t]+(.*)|$)/', $termLine, $term, PREG_OFFSET_CAPTURE)) {
                 [$indent] = $this->leadingIndent($term[1][0]);
                 while ($stack !== [] && $indent < $stack[array_key_last($stack)]['source']) {
-                    array_pop($stack);
+                    $finished = array_pop($stack);
+                    $finish($finished['termEnd'], $finished['target'], $finished['body']);
                 }
                 $top = $stack === [] ? null : $stack[array_key_last($stack)];
-                $mayStart = $top !== null || $i === 0 || trim($lines[$i - 1]) === '';
+                $mayStart = $top !== null || $i === 0 || trim($lines[$i - 1], " \t") === '' || preg_match('/^ *:{3,}(?:[ \t]+[A-Za-z0-9_-]+)?[ \t]*$/', $maskedLines[$i - 1] ?? '') === 1 || isset(($boundaries ??= array_fill_keys($this->djotInlineBoundaries($source, $sourceMask, true), true))[$sourceAt]);
                 if ($mayStart) {
-                    $termText = substr($line, $term[2][1]);
+                    $termText = isset($term[2]) ? substr($line, $term[2][1]) : '';
+                    if (trim($termText, " \t") === '' || str_starts_with(ltrim($termText, " \t"), '{') && preg_match('/^(?:[ \t]|\{%%\})*$/', $this->djotImageLabelAttributes($termText)) === 1) {
+                        $termText = $emptyTerm;
+                    }
                     $containerBody = preg_match('/^:{3,}(?:[ \t]*[A-Za-z0-9_-]+)?[ \t]*$/', $termText) === 1;
                     $startsDefinitionBody = $rawFence || $containerBody;
                     if ($top === null || $indent === $top['source']) {
                         $target = $top['target'] ?? $indent;
                         $startsList = $top === null;
                         if ($top === null) {
-                            $stack[] = ['source' => $indent, 'target' => $target, 'body' => false, 'ready' => false];
+                            $stack[] = ['source' => $indent, 'target' => $target, 'body' => false, 'ready' => false, 'termEnd' => $i];
                         } else {
+                            $finish($top['termEnd'], $top['target'], $top['body']);
                             $stack[array_key_last($stack)] = [
                                 'source' => $top['source'],
                                 'target' => $top['target'],
                                 'body' => false,
                                 'ready' => false,
+                                'termEnd' => $i,
                             ];
                         }
                         $prefix = str_repeat(' ', $target);
@@ -1838,12 +2350,12 @@ class DjotToCarve
                         if ($startsDefinitionBody) {
                             $lines[$i] .= "\n" . $prefix . ':  ' . $termText;
                             $frame = array_key_last($stack);
-                            $stack[$frame] = ['source' => $indent, 'target' => $target, 'body' => true, 'ready' => true];
+                            $stack[$frame] = ['source' => $indent, 'target' => $target, 'body' => true, 'ready' => true, 'termEnd' => $i];
                         }
 
                         continue;
                     }
-                    if ($top['ready'] && $indent >= $top['source'] + 2) {
+                    if ($top['ready'] && $indent > $top['source']) {
                         $target = $top['target'] + 3;
                         $parentIndex = array_key_last($stack);
                         $lead = $top['body'] ? str_repeat(' ', $target) : str_repeat(' ', $top['target']) . ':  ';
@@ -1852,12 +2364,13 @@ class DjotToCarve
                             'target' => $top['target'],
                             'body' => true,
                             'ready' => $top['ready'],
+                            'termEnd' => $top['termEnd'],
                         ];
                         $lines[$i] = $lead . "{loose}\n" . str_repeat(' ', $target) . ':: ' . ($startsDefinitionBody ? $emptyTerm : $termText);
                         if ($startsDefinitionBody) {
                             $lines[$i] .= "\n" . str_repeat(' ', $target) . ':  ' . $termText;
                         }
-                        $stack[] = ['source' => $indent, 'target' => $target, 'body' => $startsDefinitionBody, 'ready' => $startsDefinitionBody];
+                        $stack[] = ['source' => $indent, 'target' => $target, 'body' => $startsDefinitionBody, 'ready' => $startsDefinitionBody, 'termEnd' => $i];
 
                         continue;
                     }
@@ -1866,7 +2379,7 @@ class DjotToCarve
             if ($stack === []) {
                 continue;
             }
-            if (trim($line) === '') {
+            if (trim($line, " \t") === '') {
                 $currentIndex = array_key_last($stack);
                 $current = $stack[$currentIndex];
                 if (!$current['body'] && $this->rejectedDjotCommentStartsBlock(ltrim($lines[$i + 1] ?? '', " \t"))) {
@@ -1878,24 +2391,60 @@ class DjotToCarve
                     'target' => $current['target'],
                     'body' => $current['body'],
                     'ready' => true,
+                    'termEnd' => $current['termEnd'],
                 ];
 
                 continue;
             }
             if (!$stack[array_key_last($stack)]['ready']) {
-                $lines[$i] = ltrim($line, " \t");
+                $continuation = ltrim($line, " \t");
+                $indent = $this->leadingIndent($line)[0];
+                $first = strspn($line, " \t");
+                $visible = ($masked[$first] ?? '') === ($continuation[0] ?? '') || isset($fenceStarts[$i]);
+                $marker = preg_match('/^(?:#{1,6}(?:[ \t]|$)|>|:{3,}|[-*+][ \t]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)][ \t]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)\)[ \t])/', $continuation) === 1 || preg_match('/^(?:[*-][ \t]*){3,}$/', $continuation) === 1 || isset($fenceStarts[$i]);
+                if ($visible && $indent <= $stack[array_key_last($stack)]['source'] && $marker) {
+                    while ($stack !== [] && $stack[array_key_last($stack)]['source'] >= $indent) {
+                        $finished = array_pop($stack);
+                        $finish($finished['termEnd'], $finished['target'], $finished['body']);
+                    }
+                    if ($stack === []) {
+                        continue;
+                    }
+                } else {
+                    $stack[array_key_last($stack)]['termEnd'] = $i;
+                    if ($visible && $marker && $indent > $stack[array_key_last($stack)]['source'] && preg_match('/^(?:[-*+][ \t]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)][ \t]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)\)[ \t])/', $continuation) === 1) {
+                        $lines[$i] = preg_replace_callback('/^([0-9A-Za-z]+)([.)])(?=[ \t])/', static fn (array $m): string => $m[1] . '\\' . $m[2], $continuation) ?? $continuation;
+                        if (preg_match('/^[-*+(]/', $lines[$i]) === 1) {
+                            $lines[$i] = '\\' . $lines[$i];
+                        }
 
-                continue;
+                        continue;
+                    }
+                    if (preg_match('/^(?:[#>|{]|:{3,}|[`~]{3,}|[-*+] |(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)] )/', $continuation) !== 1) {
+                        $lines[$i] = $visible && !$marker ? (preg_replace_callback('/^([ivxlcdmIVXLCDM]+)([.)])(?=[ \t])/', static fn (array $match): string => $match[1] . '\\' . $match[2], $continuation) ?? $continuation) : $continuation;
+                        if ($visible && preg_match('/^:(?=[ \t]|$)/', $lines[$i]) === 1) {
+                            $lines[$i] = '\\' . $lines[$i];
+                        }
+                    }
+
+                    continue;
+                }
             }
             [$indent] = $this->leadingIndent($line);
-            while ($stack !== [] && $indent < $stack[array_key_last($stack)]['source'] + 2) {
-                array_pop($stack);
+            while ($stack !== [] && $indent <= $stack[array_key_last($stack)]['source']) {
+                $finished = array_pop($stack);
+                $finish($finished['termEnd'], $finished['target'], $finished['body']);
             }
             if ($stack === []) {
                 continue;
             }
             $contextIndex = array_key_last($stack);
             $context = $stack[$contextIndex];
+            if (!$context['body'] && $context['source'] > 0) {
+                for ($blank = $i - 1; $blank > $context['termEnd'] && trim($lines[$blank], " \t") === ''; $blank--) {
+                    $removedBlanks[$blank] = true;
+                }
+            }
             $payload = substr($line, $this->bytesThroughColumns($line, $context['source'] + 2));
             $extra = max(0, $indent - ($context['source'] + 2));
             $lines[$i] = $context['body']
@@ -1906,10 +2455,16 @@ class DjotToCarve
                 'target' => $context['target'],
                 'body' => true,
                 'ready' => $context['ready'],
+                'termEnd' => $context['termEnd'],
             ];
         }
 
-        return implode("\n", $lines);
+        while ($stack !== []) {
+            $finished = array_pop($stack);
+            $finish($finished['termEnd'], $finished['target'], $finished['body']);
+        }
+
+        return implode("\n", array_diff_key($lines, $removedBlanks));
     }
 
     /**
@@ -1963,7 +2518,7 @@ class DjotToCarve
                 $nextDepth = null;
             }
         }
-        $prefix = DjotPlaceholderPrefix::choose($source, "\x00DJOTORPHAN\x00");
+        $prefix = PlaceholderPrefix::choose($source, "\x00DJOTORPHAN\x00");
         $out = [];
         $spaces = [];
         $blockAttributes = [];
@@ -2515,7 +3070,7 @@ class DjotToCarve
                         if ($source[$inner] === "\n") {
                             $nextEnd = strpos($source, "\n", $inner + 1);
                             $nextLine = substr($source, $inner + 1, ($nextEnd === false ? $length : $nextEnd) - $inner - 1);
-                            if (trim(substr($nextLine, DjotEmphasis::structuralPrefixEnd($nextLine))) === '') {
+                            if (trim(substr($nextLine, Emphasis::structuralPrefixEnd($nextLine))) === '') {
                                 break;
                             }
                         }
@@ -2817,6 +3372,15 @@ class DjotToCarve
                         $ancestors[$level][] = ['indent' => $indent, 'column' => strlen(preg_replace('/\(([0-9A-Za-z]+)\)([ \t]+)$/', '$1.$2', $prefix[0] ?? '') ?? ''), 'ownerIndent' => $indent];
                     }
                     $ancestors[$level][] = ['indent' => $footnote ? strlen($note[1]) : $indent, 'column' => $column, 'ownerIndent' => $owningIndent];
+                    if ($level === $depth && preg_match('/^[ \t]*(?:(?:[-*+]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})[.)]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})\))[ \t]+){2,}(?=:(?:[ \t]|$))/', $content, $definitionPrefix) === 1) {
+                        preg_match_all('/(?:[-*+]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})[.)]|\((?:[0-9]+|[A-Za-z]|[ivxlcdm]{2,}|[IVXLCDM]{2,})\))[ \t]+/', $definitionPrefix[0], $items, PREG_OFFSET_CAPTURE);
+                        $last = array_pop($items[0]);
+                        if ($last === null) {
+                            continue;
+                        }
+                        $nativeColumn = strlen(preg_replace('/\(([0-9A-Za-z]+)\)([ \t]+)/', '$1.$2', $definitionPrefix[0]) ?? $definitionPrefix[0]);
+                        $ancestors[$level][] = ['indent' => $last[1], 'column' => $nativeColumn, 'ownerIndent' => $last[1]];
+                    }
                     if ($level < $depth) {
                         $viewOffset += $indent + 1;
                         if (($line[$viewOffset] ?? '') === ' ') {
@@ -3149,10 +3713,10 @@ class DjotToCarve
         return $this->normalizeDjotInlineSpellings($source, fn (int $at): bool => $this->omitQuoteDelimiters || isset($positions[$at]));
     }
 
-    private function djotImageLabelAttributes(string $source): string
+    private function djotImageLabelAttributes(string $source, bool $flattenAttributeLines = false): string
     {
         $mask = $this->maskCodeAndDestinations($source, opaqueOptions: ['comments' => false, 'autolinks' => false]);
-        $framed = 'DJOTALT ' . $source;
+        $framed = 'DJOTALT ' . ($flattenAttributeLines ? str_replace("\n", ' ', $source) : $source);
         $parts = [];
         $cursor = 0;
         $noteEnd = -1;
@@ -3215,11 +3779,9 @@ class DjotToCarve
     /**
      * @param string $source
      * @param int $quoteDepth
-     * @param array<string, true> $inherited
      */
-    private function djotCollapsedReferenceText(string $source, int $quoteDepth = 0, array $inherited = []): string
+    private function projectDjotReferenceText(string $source, int $quoteDepth): string
     {
-        $source = $this->removeInheritedAttributeMarkers($source, $inherited);
         if ($quoteDepth > 0 && str_contains($source, "\n")) {
             $source = preg_replace_callback('/\n([^\n]*)/', static function (array $match) use ($quoteDepth): string {
                 $line = $match[1];
@@ -3234,6 +3796,19 @@ class DjotToCarve
             }, $source) ?? $source;
         }
 
+        return $source;
+    }
+
+    /**
+     * @param string $source
+     * @param int $quoteDepth
+     * @param array<string, true> $inherited
+     */
+    private function djotCollapsedReferenceText(string $source, int $quoteDepth = 0, array $inherited = []): string
+    {
+        $source = $this->removeInheritedAttributeMarkers($source, $inherited);
+        $source = $this->projectDjotReferenceText($source, $quoteDepth);
+
         if (strpbrk($source, "_*`{~^\"'\\[]=!/<:\n\r") === false) {
             return $source;
         }
@@ -3246,9 +3821,18 @@ class DjotToCarve
      * @param array<string, true> $inherited
      * @param bool $omitQuotes
      * @param bool $preserveSourceNuls
+     * @param bool $imageLabel
      */
-    private function renderImageLabelChildText(string $label, array $inherited, bool $omitQuotes = true, bool $preserveSourceNuls = false): string
-    {
+    private function renderImageLabelChildText(
+        string $label,
+        array $inherited,
+        bool $omitQuotes = true,
+        bool $preserveSourceNuls = false,
+        bool $imageLabel = false,
+    ): string {
+        if ($imageLabel) {
+            $label = $this->djotImageEmptyDestinations($label);
+        }
         $label = $this->unwrapNestedImageLabel($label);
         $unmarked = $preserveSourceNuls ? $this->removeInheritedAttributeMarkers($label, $inherited) : $label;
         $preserveSourceNuls = $preserveSourceNuls && str_contains($unmarked, "\0");
@@ -3258,7 +3842,7 @@ class DjotToCarve
         }
         $label = $this->djotImageLabelAttributes($label);
         [$protected, $scalars] = $this->protectImageAltScalars($label, $preserveSourceNuls);
-        $renderer = new DjotImageChildTextRenderer();
+        $renderer = new ImageChildTextRenderer();
         if (str_contains($label, "\n")) {
             $renderer->setSoftBreakMode(SoftBreakMode::Newline);
         }
@@ -3269,6 +3853,57 @@ class DjotToCarve
         $plain = (new CarveConverter(smartTypography: false, renderer: $renderer))->convert($native);
 
         return strtr(preg_replace('/^DJOTALT ?| ?DJOTEND\n?$/', '', $plain) ?? $plain, $scalars);
+    }
+
+    private function djotImageEmptyDestinations(string $source): string
+    {
+        if (!str_contains($source, '](')) {
+            return $source;
+        }
+        $empty = [];
+        $mask = $this->maskCodeAndDestinations($source, opaqueOptions: [
+
+            'onDestination' => static function (int $start, int $end) use ($source, &$empty): void {
+                if (trim(substr($source, $start + 1, $end - $start - 2), " \t\r\n") === '') {
+                    $empty[$start] = $end;
+                }
+            },
+        ]);
+        if ($empty === []) {
+            return $source;
+        }
+        $brackets = [];
+        $removed = [];
+        for ($at = 0, $length = strlen($source); $at < $length; $at++) {
+            if ($mask[$at] !== $source[$at] || $this->isDjotEscaped($source, $at)) {
+                continue;
+            }
+            if ($source[$at] === '[') {
+                $brackets[] = $at;
+            } elseif ($source[$at] === ']') {
+                $open = array_pop($brackets);
+                $end = $empty[$at + 1] ?? null;
+                if ($open === null || $end === null || ($source[$open + 1] ?? '') === '^') {
+                    continue;
+                }
+                $removed[$open] = true;
+                for ($index = $at; $index < $end; $index++) {
+                    $removed[$index] = true;
+                }
+                if ($open > 0 && $source[$open - 1] === '!' && !$this->isDjotEscaped($source, $open - 1)) {
+                    $removed[$open - 1] = true;
+                }
+            }
+        }
+        $parts = [];
+        $cursor = 0;
+        ksort($removed);
+        foreach (array_keys($removed) as $at) {
+            $parts[] = substr($source, $cursor, $at - $cursor);
+            $cursor = $at + 1;
+        }
+
+        return implode('', $parts) . substr($source, $cursor);
     }
 
     private function unwrapNestedImageLabel(string $label): string
@@ -4140,7 +4775,7 @@ class DjotToCarve
         if (!str_contains($source, '](')) {
             return $source;
         }
-        $mask = $this->maskCodeAndDestinations($source, false, opaqueOptions: ['destinations' => false]);
+        $mask = $this->maskDjotReferenceDefinitions($source, $this->maskCodeAndDestinations($source, false, opaqueOptions: ['destinations' => false]));
         $rows = $this->djotTableRows($source, $mask);
         $imageLines = null;
         preg_match_all('/<[^<>\s]+>/', $source, $angleMatches, PREG_OFFSET_CAPTURE);
@@ -4361,7 +4996,7 @@ class DjotToCarve
                         $altDefinitions[] = $pipeDefinitions[$alias];
                     }
                 }
-                $label = (new CarveConverter(smartTypography: false, renderer: new DjotImageChildTextRenderer()))->convert(str_replace("\0U\0", "\0", $this->convertImageQuoteText(($altDefinitions !== [] ? implode("\n", $altDefinitions) . "\n\n" : '') . 'DJOTALT ' . $this->removeInheritedAttributeMarkers($label, $inherited) . ' DJOTEND', true)));
+                $label = (new CarveConverter(smartTypography: false, renderer: new ImageChildTextRenderer()))->convert(str_replace("\0U\0", "\0", $this->convertImageQuoteText(($altDefinitions !== [] ? implode("\n", $altDefinitions) . "\n\n" : '') . 'DJOTALT ' . $this->removeInheritedAttributeMarkers($label, $inherited) . ' DJOTEND', true)));
                 $label = substr(preg_replace('/ DJOTEND\n?$/', '', $label) ?? $label, 8);
                 $label = preg_replace_callback('/[!-\/:-@\[-`{-~]/', static fn (array $match): string => '\\' . $match[0], $label) ?? $label;
             }
@@ -4723,7 +5358,9 @@ class DjotToCarve
                     }
                 }
             }
-            $separator = ($metadataExit && !$marker || $rowEntry || $definition && ($rows[$n - 1] ?? false) && !$marker && ($ownerExit || $definitionOwner === null)) && $previous !== '' ? $physicalPrefix . "\n" : '';
+            $emptyNoteTaskAttributes = !$definition && $attrs !== null && $previousNote !== false
+                && $this->emptyDjotFootnoteTaskAttributes(substr($previousLine, $previousNote));
+            $separator = ($metadataExit && !$marker || $rowEntry || $definition && ($rows[$n - 1] ?? false) && !$marker && ($ownerExit || $definitionOwner === null)) && $previous !== '' && !$emptyNoteTaskAttributes ? $physicalPrefix . "\n" : '';
             if ($separator !== '') {
                 $lines[$n] = $separator . $line;
             }
@@ -6136,7 +6773,7 @@ class DjotToCarve
                 }
                 $rawCode = $itemColumn > 0 && str_starts_with($itemKind, '[^') && count($normalized) > 1;
                 foreach (array_slice($normalized, 1) as $value) {
-                    if ((preg_match($block, $value) === 1 || str_starts_with($value, ':::') || str_starts_with($value, '{')) && (preg_match('/^\|[ \t:|-]*\|$/', $value) !== 1 || ($line[$at] ?? '') !== '|')) {
+                    if ((preg_match($block, $value) === 1 || str_starts_with($itemKind, ':') && preg_match('/^[ivxlcdmIVXLCDM]+[.)][ \t]/', $value) === 1 || str_starts_with($value, ':::') || str_starts_with($value, '{')) && (preg_match('/^\|[ \t:|-]*\|$/', $value) !== 1 || ($line[$at] ?? '') !== '|')) {
                         $rawCode = true;
 
                         break;
@@ -6145,11 +6782,30 @@ class DjotToCarve
                 if ($codeDepth > 0 && !$rawCode) {
                     $payload = implode("\n", $normalized);
                 }
+                $codeEnd = $closed ? $end + $width : $end;
+                $codeTag = '<code>';
+                if ($rawCode && $closed && ($source[$codeEnd] ?? '') === '{') {
+                    $parts = [];
+                    while (($source[$codeEnd] ?? '') === '{') {
+                        $attrs = $this->readDjotWordAttributes($source, $codeEnd);
+                        if ($attrs === null) {
+                            break;
+                        }
+                        $parts[] = substr($attrs['source'], 1, -1);
+                        $codeEnd = $attrs['end'];
+                    }
+                    if ($parts !== []) {
+                        $html = (new CarveConverter(smartTypography: false))->convert('`X`{' . implode(' ', $parts) . '}');
+                        if (preg_match('/<code\b[^>]*>/', $html, $tag) === 1) {
+                            $codeTag = $tag[0];
+                        }
+                    }
+                }
                 if ($rawCode) {
                     if ($onRawCode !== null) {
                         $onRawCode($i);
                     }
-                    $payload = '<code>' . (preg_replace_callback('/[!-\/:-@\[-`{-~]|\n/', static fn (array $match): string => '&#' . ord($match[0]) . ';', implode("\n", $normalized)) ?? '') . '</code>';
+                    $payload = $codeTag . (preg_replace_callback('/[!-\/:-@\[-`{-~]|\n/', static fn (array $match): string => '&#' . ord($match[0]) . ';', implode("\n", $normalized)) ?? '') . '</code>';
                 }
                 preg_match_all('/`+/', $payload, $payloadRuns);
                 $fenceWidth = 1;
@@ -6167,7 +6823,7 @@ class DjotToCarve
                 }
                 $output[] = substr($source, $cursor, $i - $cursor);
                 $output[] = $fence . $pad . $payload . $pad . $fence . ($rawCode ? '{=html}' : '');
-                $cursor = $closed ? $end + $width : $end;
+                $cursor = $codeEnd;
                 $consumed = $cursor;
                 if ($separate && !$closed) {
                     $output[] = "\n" . rtrim(str_repeat('> ', $separateDepth));

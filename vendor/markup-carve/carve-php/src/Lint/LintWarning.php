@@ -13,6 +13,16 @@ namespace MarkupCarve\Carve\Lint;
  */
 class LintWarning
 {
+    /**
+     * @param int $line
+     * @param int $column
+     * @param string $rule
+     * @param string $message
+     * @param int $start
+     * @param int $end
+     * @param string|null $file
+     * @param list<array{file: string, line: int, column: int}>|null $includedBy
+     */
     public function __construct(
         /**
          * @readonly
@@ -38,6 +48,14 @@ class LintWarning
          * @readonly
          */
         public int $end,
+        /**
+         * @readonly
+         */
+        public ?string $file = null,
+        /**
+         * @readonly
+         */
+        public ?array $includedBy = null,
     ) {
     }
 
@@ -46,7 +64,7 @@ class LintWarning
      */
     public function toArray(): array
     {
-        return [
+        $result = [
             'line' => $this->line,
             'column' => $this->column,
             'rule' => $this->rule,
@@ -54,5 +72,13 @@ class LintWarning
             'start' => $this->start,
             'end' => $this->end,
         ];
+        if ($this->file !== null) {
+            $result['file'] = $this->file;
+        }
+        if ($this->includedBy !== null) {
+            $result['includedBy'] = $this->includedBy;
+        }
+
+        return $result;
     }
 }

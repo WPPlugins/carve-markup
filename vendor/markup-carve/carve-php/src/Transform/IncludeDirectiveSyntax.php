@@ -74,11 +74,12 @@ class IncludeDirectiveSyntax
      * `#Alpha@shift:1` as one unknown token and left a well-formed directive
      * literal. A quoted value stays whole, because a value's own `#` is not a
      * boundary and naming it in a diagnostic names a token that is nowhere in
-     * the source.
+     * the source. An option's value runs to the next `@` only, so `@code:c#`
+     * is one slot (`include_unquoted_value`).
      *
      * @var string
      */
-    private const SLOT = '/\G[#@]?(?:"(?:\\\\.|[^"\\\\\n])*+"|[^ #@\n])++/';
+    private const SLOT = '/\G(?:@(?:"(?:\\\\.|[^"\\\\\n])*+"|[^ @\n])++|#?(?:"(?:\\\\.|[^"\\\\\n])*+"|[^ #@\n])++)/';
 
     /**
      * @var string
@@ -94,6 +95,11 @@ class IncludeDirectiveSyntax
      * @var string
      */
     public const ERROR_DUPLICATE_SECTION = 'duplicate-section';
+
+    /**
+     * @var string
+     */
+    public const ERROR_DUPLICATE_OPTION = 'duplicate-option';
 
     /**
      * Nodes whose source form is recoverable verbatim, and which may therefore
@@ -168,7 +174,7 @@ class IncludeDirectiveSyntax
      * CarveRenderer::emitDirective) - so option order, spacing and the author's
      * exact spelling are preserved without this having to carry them.
      *
-     * @return array{path: string, section: string|null, lines: array{start: int, end: int}|null, shift: int|'auto', error: string|null, errorPart: string|null}|null
+     * @return array{path: string, section: string|null, lines: array{start: int, end: int}|null, region: string|null, code: array{lang: string|null}|null, shift: int|'auto', error: string|null, errorPart: string|null}|null
      */
     public static function parse(string $text): ?array
     {
@@ -199,11 +205,42 @@ class IncludeDirectiveSyntax
 
         $section = null;
         $lines = null;
+        $region = null;
+        $code = null;
         $shift = 0;
         $error = null;
         $errorPart = null;
+        $seen = [];
+        // Spec I1: a key given twice is an error, never "last one wins".
+        $repeats = static function (string $key, string $part) use (&$seen, &$error, &$errorPart): bool {
+            if (!isset($seen[$key])) {
+                $seen[$key] = true;
+
+                return false;
+            }
+            if ($error === null) {
+                $error = static::ERROR_DUPLICATE_OPTION;
+                $errorPart = $part;
+            }
+
+            return true;
+        };
         if ($rest !== '') {
             foreach (static::slots($rest) as $part) {
+                if ($part === '@code') {
+                    if (!$repeats('code', $part)) {
+                        $code = ['lang' => null];
+                    }
+
+                    continue;
+                }
+                if (preg_match('/^@code:([A-Za-z0-9_+#.\/-]+)$/', $part, $codeMatch)) {
+                    if (!$repeats('code', $part)) {
+                        $code = ['lang' => $codeMatch[1]];
+                    }
+
+                    continue;
+                }
                 // `explicit_identifier`, so a digit-leading id is nameable (I1a).
                 if (preg_match('/^#([A-Za-z0-9_][A-Za-z0-9_-]*)$/', $part, $sectionMatch)) {
                     // `include_section` is ONE optional slot. A second name is
@@ -232,20 +269,34 @@ class IncludeDirectiveSyntax
                         preg_match('/^@lines:([1-9]\d*)-([1-9]\d*)$/', $part, $lineMatch) === 1
                         && (int)$lineMatch[2] >= (int)$lineMatch[1]
                     ) {
-                        $lines = ['start' => (int)$lineMatch[1], 'end' => (int)$lineMatch[2]];
+                        if (!$repeats('lines', $part)) {
+                            $lines = ['start' => (int)$lineMatch[1], 'end' => (int)$lineMatch[2]];
+                        }
 
                         continue;
                     }
                 }
 
+                if (preg_match('/^@region:([A-Za-z_][A-Za-z0-9_-]*)$/', $part, $regionMatch)) {
+                    if (!$repeats('region', $part)) {
+                        $region = $regionMatch[1];
+                    }
+
+                    continue;
+                }
+
                 if (preg_match('/^@shift:([+-]?\d+)$/', $part, $shiftMatch)) {
-                    $shift = (int)$shiftMatch[1];
+                    if (!$repeats('shift', $part)) {
+                        $shift = (int)$shiftMatch[1];
+                    }
 
                     continue;
                 }
 
                 if ($part === '@shift:auto') {
-                    $shift = 'auto';
+                    if (!$repeats('shift', $part)) {
+                        $shift = 'auto';
+                    }
 
                     continue;
                 }
@@ -263,6 +314,8 @@ class IncludeDirectiveSyntax
             'path' => $path,
             'section' => $section,
             'lines' => $lines,
+            'region' => $region,
+            'code' => $code,
             'shift' => $shift,
             'error' => $error,
             'errorPart' => $errorPart,

@@ -7,11 +7,13 @@ namespace MarkupCarve\Carve\Renderer;
 use Closure;
 use MarkupCarve\Carve\CarveConverter;
 use MarkupCarve\Carve\CodePayload;
+use MarkupCarve\Carve\Converter\Markdown\DestinationEncoding;
 use MarkupCarve\Carve\Exception\RenderDepthExceededException;
 use MarkupCarve\Carve\Exception\SourceUnspellableException;
 use MarkupCarve\Carve\Extension\Frontmatter;
 use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
 use MarkupCarve\Carve\Node\Block\BlockExtension;
+use MarkupCarve\Carve\Node\Block\BlockNode;
 use MarkupCarve\Carve\Node\Block\BlockQuote;
 use MarkupCarve\Carve\Node\Block\Caption;
 use MarkupCarve\Carve\Node\Block\CitationDefinition;
@@ -79,6 +81,7 @@ use MarkupCarve\Carve\Node\Inline\UnresolvedReference;
 use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\BlockGrammar;
 use MarkupCarve\Carve\Parser\BlockParser;
+use MarkupCarve\Carve\Parser\DelimitedTable;
 use MarkupCarve\Carve\Parser\InlineParser;
 use MarkupCarve\Carve\Parser\LabelKey;
 use MarkupCarve\Carve\Parser\ReferenceDefinitionExtractor;
@@ -89,7 +92,9 @@ use MarkupCarve\Carve\Renderer\Utility\DocumentSentinels;
 use MarkupCarve\Carve\Renderer\Utility\QuotedSlotEscaper;
 use MarkupCarve\Carve\Renderer\Utility\TableCellBlockFlattener;
 use MarkupCarve\Carve\Transform\IncludeDirectiveSyntax;
+use MarkupCarve\Carve\Transform\IncludeRun;
 use MarkupCarve\Carve\Util\StringUtil;
+use MarkupCarve\Carve\Util\TableDisplayWidth;
 use MarkupCarve\Carve\Util\TableWidth;
 use Throwable;
 
@@ -103,13 +108,16 @@ use Throwable;
  */
 class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterface, ConversionDiagnosticCollector, RenderTargetInterface
 {
-    use LegacyCarveWriterProperties;
     use RenderLossCollectorTrait;
     use ConversionDiagnosticCollectorTrait;
 
     private int $separatorExpansionLimit = 1000000;
 
     private int $separatorExpansionRemaining = 1000000;
+
+    private int $indentedHostDepth = 0;
+
+    private int $quoteHostDepth = 0;
 
     private CarveWriterState $writerState;
 
@@ -126,10 +134,6 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         $this->plannerImplementation = null;
         if (isset($this->writerState)) {
             $this->writerState = new CarveWriterState();
-            $this->bindLegacyWriterState();
-            if ($this->writerState->occurrenceLog !== null) {
-                $this->writerState->occurrenceLog = clone $this->writerState->occurrenceLog;
-            }
         }
     }
 
@@ -267,6 +271,8 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
      * Whether the inlines being written belong to a definition term.
      */
     private bool $inTerm = false;
+
+    private bool $paragraphAtAuthoredBodyColumn = false;
 
     private bool $inCaption = false;
 
@@ -485,6 +491,39 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         "\u{E008}",
     ];
 
+    private bool $alignTables = false;
+
+    public function setAlignTables(bool $enabled): self
+    {
+        $this->alignTables = $enabled;
+
+        return $this;
+    }
+
+    public function isAlignTables(): bool
+    {
+        return $this->alignTables;
+    }
+
+    /**
+     * Cells still hold verbatim sentinels; CARVE-P11-071 measures the bytes they become.
+     *
+     * @return array<string, string>
+     */
+    protected function writtenSentinelSpellings(): array
+    {
+        return [
+            $this->verbatimSentinels[0] => ' ',
+            $this->verbatimSentinels[1] => "\t",
+            $this->verbatimSentinels[2] => '',
+            $this->verbatimSentinels[3] => ' ',
+            $this->verbatimSentinels[4] => '\\ ',
+            $this->verbatimSentinels[5] => '',
+            $this->verbatimSentinels[6] => '',
+            $this->verbatimSentinels[7] => '',
+        ];
+    }
+
     private ?string $footnoteCodeGuard = null;
 
     /**
@@ -590,7 +629,14 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         }
         $minimal = $this->renderWithEscapeMode($document, self::ESCAPE_MODE_MINIMAL);
         $conservative = $this->renderWithEscapeMode($document, self::ESCAPE_MODE_CONSERVATIVE);
+        // A tree nested to the parser's cap may hold over-cap text that no
+        // spelling reads back, so its output is checked even when the forms agree.
+        $atCap = $this->nestingReachesCap($document);
         if ($minimal === $conservative) {
+            if ($atCap) {
+                $this->refuseUnlessItReadsBack($minimal, $document);
+            }
+
             return $minimal;
         }
         // The minimal form that re-parses to THIS document is the document's
@@ -608,6 +654,12 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         if ($minimalTree !== null && $documentTree !== null && $minimalTree == $documentTree) {
             return $minimal;
         }
+        // Past the cap, the conservative check avoids the search's repeated deep parses.
+        if ($atCap && $documentTree !== null) {
+            $this->refuseUnlessItReadsBack($conservative, $document);
+
+            return $conservative;
+        }
         if ($this->escapingIsRedundant($minimal, $conservative)) {
             return $minimal;
         }
@@ -618,6 +670,62 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         // reaches: the smallest unit whose minimal form fails, and section 2's
         // own test everywhere else.
         return $this->narrowEscalation($document, $conservative, $minimal);
+    }
+
+    /**
+     * Whether some block sits as deep in containers as the parser cap allows.
+     *
+     * Counted in the parser's unit: a block a container holds is one level
+     * deeper, a list or table level is charged once, to the body that holds
+     * blocks, and inline nesting is not container depth.
+     */
+    protected function nestingReachesCap(Document $document): bool
+    {
+        /** @var array<int, array{0: \MarkupCarve\Carve\Node\Node, 1: int}> $stack */
+        $stack = [];
+        foreach ($document->getChildren() as $child) {
+            $stack[] = [$child, 0];
+        }
+        while ($stack !== []) {
+            [$node, $depth] = array_pop($stack);
+            if (!$node instanceof BlockNode) {
+                continue;
+            }
+            if ($depth >= BlockParser::MAX_NESTING_DEPTH) {
+                return true;
+            }
+            $wrapper = $node instanceof ListBlock || $node instanceof Table || $node instanceof TableRow || $node instanceof DefinitionList;
+            foreach ($node->getChildren() as $child) {
+                $stack[] = [$child, $wrapper ? $depth : $depth + 1];
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * CARVE-P9-078: past the nesting cap the writer refuses rather than emit
+     * source that reads back as a different document.
+     *
+     * @throws \MarkupCarve\Carve\Exception\SourceUnspellableException
+     */
+    protected function refuseUnlessItReadsBack(string $output, Document $document): void
+    {
+        // A document that cannot be canonicalized answers "cannot tell", which
+        // decides nothing here, as it decides nothing for the minimal form.
+        $documentTree = $this->sourceTree($document);
+        if ($documentTree === null) {
+            return;
+        }
+        $outputTree = $this->canonicalTree($output);
+        if ($outputTree !== null && $outputTree == $documentTree) {
+            return;
+        }
+
+        throw new SourceUnspellableException('document', sprintf(
+            'content nested past the parser nesting limit of %d has no spelling that reads back',
+            BlockParser::MAX_NESTING_DEPTH,
+        ));
     }
 
     /**
@@ -1111,6 +1219,19 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
     protected array $definitionsWrittenInPlace = [];
 
     /**
+     * CARVE-P11-073 (c): the last region marker's line; a definition above it is
+     * not hoisted past it.
+     */
+    protected ?int $lastRegionMarker = null;
+
+    /**
+     * Collected definitions written among the body's blocks rather than at its end.
+     *
+     * @var array<int, true>
+     */
+    protected array $definitionsKeptInPlace = [];
+
+    /**
      * A term defined twice is two lines the author wrote; which one wins is
      * resolution (PART 9R) and the formatter does not resolve, so every
      * authored node is written, each at its own position.
@@ -1184,7 +1305,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         if ($residual !== [] && $document->hasAbbreviationsBeforeBody()) {
             $parts[] = implode("\n\n", $residual);
         }
-        $body = $this->renderBlocks($document->getChildren());
+        $body = $this->renderBlocks($this->keepDefinitionsAboveAMarker($document->getChildren()));
         if ($body !== '') {
             $parts[] = $body;
         }
@@ -1193,6 +1314,88 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         }
 
         return $this->normalize(implode(self::BLOCK_SEPARATOR, $parts));
+    }
+
+    /**
+     * CARVE-P11-073 (c): a collected definition with a region marker below it
+     * goes back among the blocks, in source order, so no region gains or loses it.
+     *
+     * @param array<\MarkupCarve\Carve\Node\Node> $children
+     *
+     * @return array<\MarkupCarve\Carve\Node\Node>
+     */
+    protected function keepDefinitionsAboveAMarker(array $children): array
+    {
+        $this->lastRegionMarker = $this->lastRegionMarkerLine($children);
+        $this->definitionsKeptInPlace = [];
+        if ($this->lastRegionMarker === null) {
+            return $children;
+        }
+        $body = [];
+        $inPlace = [];
+        foreach ($children as $child) {
+            $pos = $child->getPos();
+            if (
+                ($child instanceof LinkReferenceDefinition || $child instanceof Footnote)
+                && $pos !== null
+                && $pos->file === null
+                && $this->staysAboveAMarker($pos->startLine)
+            ) {
+                $inPlace[] = $child;
+                $this->definitionsKeptInPlace[spl_object_id($child)] = true;
+
+                continue;
+            }
+            $body[] = $child;
+        }
+        usort($inPlace, static fn (Node $a, Node $b): int => ($a->getPos()->startLine ?? 0) <=> ($b->getPos()->startLine ?? 0));
+        foreach ($inPlace as $definition) {
+            $line = $definition->getPos()->startLine ?? 0;
+            $at = count($body);
+            foreach ($body as $index => $block) {
+                $start = $block->getPos()?->startLine;
+                if ($start !== null && $start > $line) {
+                    $at = $index;
+
+                    break;
+                }
+            }
+            array_splice($body, $at, 0, [$definition]);
+        }
+
+        return $body;
+    }
+
+    /**
+     * The start line of the last region marker anywhere in the tree.
+     *
+     * @param array<\MarkupCarve\Carve\Node\Node> $nodes
+     */
+    protected function lastRegionMarkerLine(array $nodes): ?int
+    {
+        $last = null;
+        $stack = $nodes;
+        while ($stack !== []) {
+            $node = array_pop($stack);
+            if ($this->isRegionMarker($node)) {
+                $line = $node->getPos()?->startLine;
+                if ($line !== null && ($last === null || $line > $last)) {
+                    $last = $line;
+                }
+
+                continue;
+            }
+            foreach ($node->getChildren() as $child) {
+                $stack[] = $child;
+            }
+        }
+
+        return $last;
+    }
+
+    protected function staysAboveAMarker(?int $line): bool
+    {
+        return $line !== null && $this->lastRegionMarker !== null && $line < $this->lastRegionMarker;
     }
 
     /**
@@ -1298,10 +1501,12 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
 
     /**
      * @param array<\MarkupCarve\Carve\Node\Node> $blocks
+     * @param bool $compactFootnoteBlocks Keep block openers in a note on a definition line.
+     * @param \MarkupCarve\Carve\Node\Block\ListItem|null $item
      *
      * @throws \MarkupCarve\Carve\Exception\RenderDepthExceededException
      */
-    protected function renderBlocks(array $blocks): string
+    protected function renderBlocks(array $blocks, bool $compactFootnoteBlocks = false, ?ListItem $item = null): string
     {
         if ($this->blockDepth >= self::MAX_RENDER_DEPTH) {
             throw new RenderDepthExceededException(self::MAX_RENDER_DEPTH, 'Carve');
@@ -1331,8 +1536,23 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             $previousList = null;
             $previousCompactDefinition = false;
             $listSeparated = false;
-            foreach ($blocks as $block) {
+            $previousEmitted = null;
+            $movedMarker = null;
+            foreach ($blocks as $index => $block) {
+                $next = $blocks[$index + 1] ?? null;
                 $rendered = $this->renderBlock($block);
+                if (
+                    $item !== null && $block instanceof Paragraph
+                    && $previousEmitted instanceof ListBlock && $rendered === '\\+'
+                ) {
+                    $rendered = '+';
+                }
+                $moved = $item !== null
+                    && self::spellsSomething($rendered)
+                    && $this->regionMarkerAtItemMarkerColumn($block, $previousEmitted, $movedMarker, $item);
+                if ($moved) {
+                    $rendered = $this->atMarkerColumn($rendered);
+                }
                 // Remember, for the NEXT block, whether a `^ ` line after it
                 // would be read back as a caption. Only then does the caption
                 // marker need escaping (PART 11 §2, carve-php#758).
@@ -1348,7 +1568,20 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                 // the blank line a part of its own would open. As far as the
                 // page is concerned it is the empty paragraph (PART 11 §10j).
                 if (self::spellsSomething($rendered)) {
-                    if ($listSeparated && $parts !== []) {
+                    if (
+                        $parts !== []
+                        && $previousEmitted !== null
+                        && $this->regionMarkerAdjacent($previousEmitted, $block, $rendered)
+                    ) {
+                        $parts[array_key_last($parts)] .= "\n" . $rendered;
+                    } elseif (
+                        $parts !== [] && $item !== null && $block instanceof Paragraph
+                        && $previousEmitted instanceof ListBlock && $rendered === '+'
+                    ) {
+                        $parentList = $item->getParent();
+                        $separator = $parentList instanceof ListBlock && $parentList->isTight() ? "\n" : "\n\n";
+                        $parts[array_key_last($parts)] .= $separator . $rendered;
+                    } elseif ($listSeparated && $parts !== []) {
                         // The tag OPENS the next block's first line rather than
                         // joining two blocks, so every host that indents line by
                         // line can see the break and prefix the line - see
@@ -1361,9 +1594,26 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                         && $block->getRenderHint("\0carve-compact-definition") === '1'
                     ) {
                         $parts[array_key_last($parts)] .= "\n" . $rendered;
+                    } elseif (
+                        $compactFootnoteBlocks
+                        && $parts !== []
+                        && ($block instanceof Heading
+                            || $block instanceof BlockQuote
+                            || $block instanceof CodeBlock
+                            || $block instanceof ThematicBreak
+                            || $block instanceof DefinitionList
+                            || $block instanceof ListBlock
+                            || $block instanceof Div
+                            || $block instanceof Table)
+                    ) {
+                        // A blank ends a note collected on a definition line.
+                        // These openers separate their blocks without one.
+                        $parts[array_key_last($parts)] .= "\n" . $rendered;
                     } else {
                         $parts[] = $rendered;
                     }
+                    $previousEmitted = $block;
+                    $movedMarker = $moved ? $block : null;
                 }
                 $previousCompactDefinition = $block->getRenderHint("\0carve-compact-definition") === '1';
             }
@@ -1373,6 +1623,54 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             $this->blockDepth--;
             $this->afterCaptionHost = $previousCaptionHost;
         }
+    }
+
+    public static function needsBlankBeforeImportedHeading(string $previousKind): bool
+    {
+        return $previousKind !== 'blank';
+    }
+
+    public static function trimImportedDocumentEdges(string $text, bool $trailingNewline): string
+    {
+        if (trim($text, " \t\r\n") === '') {
+            return $text;
+        }
+        $start = 0;
+        $end = strlen($text);
+        while ($start < $end) {
+            $next = strpos($text, "\n", $start);
+            if ($next === false || trim(substr($text, $start, $next - $start), " \t\r") !== '') {
+                break;
+            }
+            $start = $next + 1;
+        }
+        while ($end > $start) {
+            $lineStart = $end;
+            while ($lineStart > $start && $text[$lineStart - 1] !== "\n") {
+                $lineStart--;
+            }
+            if (trim(substr($text, $lineStart, $end - $lineStart), " \t\r") !== '') {
+                break;
+            }
+            $end = $lineStart === $start ? $start : $lineStart - 1;
+        }
+        $body = substr($text, $start, $end - $start);
+
+        return $body !== '' && $trailingNewline ? $body . "\n" : $body;
+    }
+
+    public static function trimImportedLineEnd(string $line, bool $verbatim): string
+    {
+        if ($verbatim) {
+            return $line;
+        }
+
+        return rtrim($line, " \t");
+    }
+
+    public static function importedSourceEndsWithNewline(string $source): bool
+    {
+        return str_ends_with($source, "\n") || str_ends_with($source, "\r");
     }
 
     /**
@@ -1580,7 +1878,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             $node instanceof Image => $this->renderImage($node),
             $node instanceof AbbreviationDefinition
             => $withAttrs($this->renderAbbreviationDefinition($node)),
-            $node instanceof Paragraph => $withAttrs($this->renderParagraph($node, $attrs === '')),
+            $node instanceof Paragraph => $withAttrs($this->renderParagraphAtBodyColumn($node, $attrs === '', $atAnAuthoredBodyColumn)),
             // The opener's quoted title is resolved onto the `title` attribute at
             // parse time so it reaches every consumer, but the fence carries it
             // too - emitting both says it twice and re-parses with an attribute
@@ -1651,6 +1949,17 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         $this->recordUnspellableStructure($node, 'Carve source can only spell the block extension fallback');
 
         return $this->renderBlocks($node->getChildren());
+    }
+
+    private function renderParagraphAtBodyColumn(Paragraph $node, bool $canUsePreviousCaptionSlot, bool $atAnAuthoredBodyColumn): string
+    {
+        $previous = $this->paragraphAtAuthoredBodyColumn;
+        $this->paragraphAtAuthoredBodyColumn = $atAnAuthoredBodyColumn;
+        try {
+            return $this->renderParagraph($node, $canUsePreviousCaptionSlot);
+        } finally {
+            $this->paragraphAtAuthoredBodyColumn = $previous;
+        }
     }
 
     protected function renderParagraph(Paragraph $node, bool $canUsePreviousCaptionSlot): string
@@ -1735,7 +2044,8 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         }
 
         return $fence . $info . "\n" . $this->protectVerbatim($content)
-            . (CodePayload::terminated($content) ? '' : "\n") . $fence;
+            . (CodePayload::terminated($content) ? '' : "\n")
+            . $fence;
     }
 
     protected function codeFenceInfo(CodeBlock $node): string
@@ -1745,7 +2055,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         if ($language !== null && $language !== '') {
             $parts[] = $this->escapeFenceToken($language);
         }
-        $header = $node->getHeader() ?? $node->getAttribute('title');
+        $header = $node->getHeader();
         if (is_string($header)) {
             $parts[] = $this->quotedTitleToken($node, $header);
         }
@@ -1778,7 +2088,12 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             return $fence . ' >' . self::fencedDivBody($this->renderColonFenceBody($node)) . $fence;
         }
 
-        $inner = $this->withResetColonFenceDepth(fn (): string => $this->renderBlocks($node->getChildren()));
+        $this->quoteHostDepth++;
+        try {
+            $inner = $this->withResetColonFenceDepth(fn (): string => $this->renderBlocks($node->getChildren()));
+        } finally {
+            $this->quoteHostDepth--;
+        }
         $lines = explode("\n", $inner);
 
         $quoted = implode("\n", array_map(static fn (string $line): string => $line === '' ? '>' : '> ' . $line, $lines));
@@ -1834,7 +2149,12 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                         : $bullet . $itemAttrs . ($item->isTask() ? ' ' . self::taskMarker($item) . ' ' : ' ');
                 }
 
-                $content = $this->trimNonNbsp($this->renderListItem($item, $node->isTight()));
+                $needsLooseItem = ($this->listDepth > 1 || $this->indentedHostDepth > 0)
+                    && $node->isTight() && $this->nestedTightItemLosesTightness($item);
+                if ($needsLooseItem) {
+                    $this->recordListTightnessLost($item);
+                }
+                $content = $this->trimNonNbsp($this->renderListItem($item, $node->isTight() && !$needsLooseItem));
                 // A definition authored on an item's marker line is collected
                 // into the document, leaving the item empty. Spell it back on
                 // that same marker line. Using `+` for the empty item would
@@ -1847,7 +2167,8 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                     // `- +`, pinned by corpus fixtures 16-reference-link-4 and
                     // 117-footnote-definition-inside-a-container-is-collected-2, and it
                     // round-trips there because nothing follows at a shallower column.
-                    && $this->listDepth > 1
+                    // A region marker below it keeps it there too (CARVE-P11-073 (c)).
+                    && ($this->listDepth > 1 || $this->staysAboveAMarker($item->getPos()?->startLine))
                 ) {
                     $line = $item->getPos()?->startLine;
                     $collected = $line === null ? null : ($this->definitionsByLine[$line] ?? null);
@@ -2013,6 +2334,99 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
     }
 
     /**
+     * CARVE-P11-073: a `%%` line that I1b reads as a region marker.
+     */
+    protected function isRegionMarker(Node $node): bool
+    {
+        return $node instanceof Comment
+            && $this->isALineComment($node)
+            && preg_match('/^[ \t]*#(?:end)?region(?![A-Za-z0-9_])/', $node->getContent()) === 1;
+    }
+
+    /**
+     * CARVE-P11-073: a region marker and its sibling keep the blank line, or its
+     * absence, the author wrote. Leading attribute lines of the later block sit
+     * between the two without being part of its position.
+     */
+    protected function regionMarkerAdjacent(Node $previous, Node $block, string $rendered): bool
+    {
+        if (!$this->isRegionMarker($previous) && !$this->isRegionMarker($block)) {
+            return false;
+        }
+        // A collected definition (§7) is written apart unless (c) kept it in place.
+        if (
+            ($block instanceof LinkReferenceDefinition || $block instanceof Footnote)
+            && !isset($this->definitionsKeptInPlace[spl_object_id($block)])
+        ) {
+            return false;
+        }
+        // A block a following `%%` line cannot continue, whatever it is spelled as.
+        if (
+            !$previous instanceof Paragraph
+            && !$previous instanceof Image
+            && !$previous instanceof Heading
+            && !$previous instanceof CodeBlock
+            && !$previous instanceof ThematicBreak
+            && !$previous instanceof Comment
+            && !$previous instanceof Table
+            && !$previous instanceof Div
+            && !$previous instanceof LinkReferenceDefinition
+            && !($previous instanceof BlockQuote && $previous->isFenced())
+        ) {
+            return false;
+        }
+        $before = $previous->getPos();
+        $after = $block->getPos();
+        if ($before === null || $after === null) {
+            return false;
+        }
+
+        return $after->startLine === $before->endLine + 1 + $this->leadingAttributeLines($block, $rendered);
+    }
+
+    /**
+     * The attribute lines the writer put above a block; only a paragraph's own
+     * text can also open with `{`.
+     */
+    protected function leadingAttributeLines(Node $block, string $rendered): int
+    {
+        if ($block instanceof Paragraph) {
+            return $this->renderAttrs($block) !== '' && str_starts_with($rendered, '{') ? 1 : 0;
+        }
+        $count = 0;
+        foreach (explode("\n", $rendered) as $line) {
+            if (!str_starts_with($line, '{')) {
+                break;
+            }
+            $count++;
+        }
+
+        return $count;
+    }
+
+    /**
+     * CARVE-P11-073: a region marker the reader kept in a list item from at or
+     * left of the item's marker column (X1) goes back to that column.
+     */
+    protected function regionMarkerAtItemMarkerColumn(Node $block, ?Node $previous, ?Node $movedMarker, ListItem $item): bool
+    {
+        if ($previous === null || !$this->isRegionMarker($block)) {
+            return false;
+        }
+        if (!$previous instanceof Paragraph && !$previous instanceof Image && $movedMarker !== $previous) {
+            return false;
+        }
+        $at = $block->getPos();
+        $before = $previous->getPos();
+        $host = $item->getPos();
+        if ($at === null || $before === null || $host === null) {
+            return false;
+        }
+
+        return $at->startLine === $before->endLine + 1 && $at->startColumn <= $host->startColumn;
+    }
+
+    /**
      * Whether the WRITTEN form of a block opens with a block-attributes line.
      */
     protected function opensWithAnAttributeLine(string $rendered): bool
@@ -2039,6 +2453,27 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             || $left instanceof DefinitionList;
     }
 
+    private function definitionListTailHasParagraph(DefinitionList $list): bool
+    {
+        $entries = $list->getChildren();
+        $last = $entries === [] ? null : $entries[array_key_last($entries)];
+        if (!$last instanceof DefinitionDescription) {
+            return false;
+        }
+        $blocks = $last->getChildren();
+
+        return $blocks !== [] && $this->leavesAParagraphOpen($blocks[array_key_last($blocks)]);
+    }
+
+    private function definitionTailNeedsJoin(?Node $previous, Node $child, bool $separated, string $rendered): bool
+    {
+        return !$separated
+            && $previous instanceof DefinitionList
+            && $this->definitionListTailHasParagraph($previous)
+            && $this->foldsIntoAnOpenParagraph($child)
+            && !$this->opensWithAnAttributeLine($rendered);
+    }
+
     protected function atMarkerColumn(string $text): string
     {
         return implode("\n", array_map(
@@ -2063,11 +2498,70 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         return $current instanceof Paragraph;
     }
 
+    private function openParagraphReachesDown(?Node $block): bool
+    {
+        while ($block !== null) {
+            if ($block instanceof BlockQuote) {
+                $children = $block->getChildren();
+                $block = $children === [] ? null : $children[array_key_last($children)];
+
+                continue;
+            }
+            if ($block instanceof ListBlock) {
+                $items = $block->getChildren();
+                $item = $items === [] ? null : $items[array_key_last($items)];
+                $children = $item instanceof ListItem ? $item->getChildren() : [];
+                $block = $children === [] ? null : $children[array_key_last($children)];
+
+                continue;
+            }
+            if ($block instanceof DefinitionList) {
+                $descriptions = array_values(array_filter($block->getChildren(), static fn (Node $child): bool => $child instanceof DefinitionDescription));
+                $description = $descriptions === [] ? null : $descriptions[array_key_last($descriptions)];
+                $children = $description instanceof DefinitionDescription ? $description->getChildren() : [];
+                $block = $children === [] ? null : $children[array_key_last($children)];
+
+                continue;
+            }
+
+            return $this->leavesAParagraphOpen($block);
+        }
+
+        return false;
+    }
+
+    private function nestedTightItemLosesTightness(ListItem $item): bool
+    {
+        $previous = null;
+        foreach ($item->getChildren() as $child) {
+            $previousItems = $previous instanceof ListBlock ? $previous->getChildren() : [];
+            $lastPreviousItem = $previousItems === [] ? null : $previousItems[array_key_last($previousItems)];
+            if (
+                $child instanceof Paragraph && ($previous instanceof BlockQuote
+                || ($lastPreviousItem instanceof ListItem && $lastPreviousItem->getChildren() !== []))
+            ) {
+                $inlines = $child->getChildren();
+                if (count($inlines) === 1 && ($inlines[0] instanceof Text || $inlines[0] instanceof EscapedText) && $inlines[0]->getContent() === '+') {
+                    $previous = $child;
+
+                    continue;
+                }
+
+                return true;
+            }
+            $previous = $child;
+        }
+
+        return false;
+    }
+
     protected function renderListItem(ListItem $node, bool $tight = false): string
     {
         $children = $node->getChildren();
         if (!$tight || count($children) < 2) {
-            return $this->withResetColonFenceDepth(fn (): string => $this->renderBlocks($children));
+            return $this->atAnAuthoredBodyColumn(
+                fn (): string => $this->withResetColonFenceDepth(fn (): string => $this->renderBlocks($children, false, $node)),
+            );
         }
 
         // A tight item with more than one child block must not gain a blank line
@@ -2099,6 +2593,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             // joins it instead of opening below the paragraph above it. See
             // needsABlankLineAbove().
             $aSubListAlreadyOpened = false;
+            $movedMarker = null;
             foreach ($children as $index => $child) {
                 $next = $children[$index + 1] ?? null;
                 // A definition the author wrote BETWEEN these two blocks was
@@ -2123,6 +2618,9 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                 $rendered = $this->atAnAuthoredBodyColumn(
                     fn (): string => $this->renderBlock($child),
                 );
+                if ($child instanceof Paragraph && $rendered === '+' && ($this->listDepth > 1 || $this->indentedHostDepth > 0)) {
+                    $rendered = '\\+';
+                }
                 if ($rendered === '') {
                     $previous = $child;
 
@@ -2152,6 +2650,39 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
 
                     continue;
                 }
+                if (!$separated && $previousEmitted instanceof ListBlock) {
+                    $lastItems = $previousEmitted->getChildren();
+                    $lastItem = $lastItems === [] ? null : $lastItems[array_key_last($lastItems)];
+                    if ($lastItem instanceof ListItem && $lastItem->getChildren() === [] && !$child instanceof Paragraph) {
+                        $out .= self::indentLines($rendered, 1);
+                        $previous = $child;
+                        $previousEmitted = $child;
+                        $atMarkerColumn = false;
+
+                        continue;
+                    }
+                    if (
+                        $this->quoteHostDepth > 0 && !$child instanceof Paragraph
+                        && !$child instanceof CodeBlock
+                    ) {
+                        $out .= "\n" . $rendered;
+                        $previous = $child;
+                        $previousEmitted = $child;
+                        $atMarkerColumn = false;
+
+                        continue;
+                    }
+                }
+                if (
+                    ($this->listDepth > 1 || $this->indentedHostDepth > 0 || $this->quoteHostDepth > 0)
+                    && $child instanceof BlockQuote && $previousEmitted instanceof BlockQuote
+                ) {
+                    $out .= "\n" . $rendered;
+                    $previous = $child;
+                    $previousEmitted = $child;
+
+                    continue;
+                }
                 if (
                     $atMarkerColumn
                     // `+` CONTINUES the marker line; it is not a block of its
@@ -2169,18 +2700,29 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                     || ($previousEmitted !== null && $this->adjacentBlocksMerge($previousEmitted, $child))
                     || (
                         !$separated
-                        && $previousEmitted instanceof ListBlock
-                        && $this->listTailHasParagraph($previousEmitted)
+                        && $this->openParagraphReachesDown($previousEmitted)
                         && $this->foldsIntoAnOpenParagraph($child)
                         && !$this->opensWithAnAttributeLine($rendered)
                     )
-                    || (
-                        !$separated
-                        && $previous instanceof Paragraph
-                        && $this->foldsIntoAnOpenParagraph($child)
-                        && !$this->opensWithAnAttributeLine($rendered)
-                    )
+                    || $this->definitionTailNeedsJoin($previousEmitted, $child, $separated, $rendered)
                 ) {
+                    if ($this->listDepth > 1 || $this->indentedHostDepth > 0) {
+                        if ($previousEmitted instanceof Paragraph && $child instanceof Paragraph && !$separated) {
+                            $out .= $this->atMarkerColumn('+') . "\n" . $this->atMarkerColumn($rendered);
+                            $previous = $child;
+                            $previousEmitted = $child;
+                            $atMarkerColumn = true;
+
+                            continue;
+                        }
+                        $out .= ($child instanceof Comment || $child instanceof CodeBlock
+                            || $previousEmitted instanceof Comment || $previousEmitted instanceof CodeBlock ? '' : "\n") . $rendered;
+                        $previous = $child;
+                        $previousEmitted = $child;
+                        $atMarkerColumn = false;
+
+                        continue;
+                    }
                     $out .= $this->atMarkerColumn('+') . "\n" . $this->atMarkerColumn($rendered);
                     $previous = $child;
                     $previousEmitted = $child;
@@ -2198,6 +2740,10 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                 // unchanged (carve-php#1948).
                 if (!$separated && $previousEmitted instanceof ListBlock && $this->isALineComment($child)) {
                     $out .= "\n";
+                }
+                if ($this->regionMarkerAtItemMarkerColumn($child, $previousEmitted, $movedMarker, $node)) {
+                    $rendered = $this->atMarkerColumn($rendered);
+                    $movedMarker = $child;
                 }
                 $previous = $child;
                 $previousEmitted = $child;
@@ -2668,11 +3214,16 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
 
                     continue;
                 }
-                $body = $this->atAnAuthoredBodyColumn(
-                    fn (): string => $this->withResetColonFenceDepth(
-                        fn (): string => $this->renderBlocks($child->getChildren()),
-                    ),
-                );
+                $this->indentedHostDepth++;
+                try {
+                    $body = $this->atAnAuthoredBodyColumn(
+                        fn (): string => $this->withResetColonFenceDepth(
+                            fn (): string => $this->renderBlocks($child->getChildren()),
+                        ),
+                    );
+                } finally {
+                    $this->indentedHostDepth--;
+                }
                 $body = $this->trimNonNbsp($body);
                 if ($body === '') {
                     $out[] = self::DEFINITION_BODY_MARKER . self::EMPTY_BODY_SENTINEL;
@@ -2682,8 +3233,18 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
 
                 $lines = explode("\n", $body);
                 $out[] = self::DEFINITION_BODY_MARKER . array_shift($lines);
+                // A paragraph's guarded opener must stay below the body's column on write-back.
+                $children = $child->getChildren();
+                $paragraphContinuation = count($children) === 1 && $children[0] instanceof Paragraph;
                 foreach ($lines as $line) {
-                    $out[] = $this->indentContinuationLine($line, self::DEFINITION_BODY_INDENT);
+                    $opener = $paragraphContinuation
+                        ? ($this->rebaseProbe ??= new BlockParser())->descriptionContinuationOpener($line)
+                        : '';
+                    $out[] = $this->indentContinuationLine(
+                        $opener !== '' ? '\\' . implode('\\', str_split($opener)) . substr($line, strlen($opener)) : $line,
+                        $paragraphContinuation && str_starts_with($line, $this->verbatimSentinels[3])
+                            ? '' : self::DEFINITION_BODY_INDENT,
+                    );
                 }
             }
         }
@@ -2718,6 +3279,12 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         }
         $core = static fn (array $body): array => ['headRows' => $body['headRows'], 'bodyRows' => $body['bodyRows']] + (isset($body['rowHeadColumns']) ? ['rowHeadColumns' => $body['rowHeadColumns']] : []);
         $stated = $table->statedRowGroups();
+        if ($table->getSourceFormat() !== null && $table->getAttribute('header-rows') === null) {
+            $metadata = clone $table;
+            $footer = DelimitedTable::rowCount($table->getAttribute('footer-rows')) ?? 0;
+            $metadata->setAttribute('header-rows', (string)min(1, max(0, count($table->getChildren()) - $footer)));
+            $stated = $metadata->statedRowGroups();
+        }
         if (
             $stated !== null && $stated['headRows'] === $groups['headRows'] && $stated['footRows'] === $groups['footRows']
             && array_map($core, $stated['bodies']) === array_map($core, $groups['bodies'])
@@ -2760,12 +3327,20 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
      */
     protected function renderTable(Table $node): string
     {
+        if ($node->getSourceFormat() !== null) {
+            $delimited = $this->renderDelimitedTable($node);
+            if ($delimited !== null) {
+                return $delimited;
+            }
+            $this->recordUnspellableField($node, 'sourceFormat', 'The table cells cannot be written as delimited text');
+        }
         if ($node->getShortCaption() !== null) {
             $this->recordUnspellableField($node, 'shortCaption', 'Carve source cannot spell a short caption');
         }
         $this->recordUnspellableTableSectionAttributes($node);
 
         $rows = [];
+        $rowSlots = [];
         $tableRows = array_values(array_filter($node->getChildren(), static fn (Node $child): bool => $child instanceof TableRow));
         // `separatorWidths` is an AUTHOR-CHOICE field (PART 12 §3): its PRESENCE
         // says the author wrote a separator row rather than `|=` header cells,
@@ -2934,9 +3509,17 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             if ($cells === []) {
                 throw new SourceUnspellableException('table_row', 'a table row with no cells has no Carve source spelling');
             }
-            $rows[] = $this->renderTableRow($cells, $this->renderAttrs($row));
+            if ($this->alignTables) {
+                $rowSlots[] = ['prefix' => '|', 'cells' => $cells, 'attrs' => $this->renderAttrs($row)];
+            } else {
+                $rows[] = $this->renderTableRow($cells, $this->renderAttrs($row));
+            }
             foreach ($continuations[$rowIndex] as $line) {
-                $rows[] = '+' . implode('|', $line) . '|';
+                if ($this->alignTables) {
+                    $rowSlots[] = ['prefix' => '+', 'cells' => $line, 'attrs' => ''];
+                } else {
+                    $rows[] = '+' . implode('|', $line) . '|';
+                }
             }
         }
         if ($needsDelimiter) {
@@ -2966,7 +3549,29 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                 $this->separatorExpansionRemaining -= $width;
                 $separators[] = $this->renderTableSeparator($width, $alignment);
             }
-            array_splice($rows, 1 + count($continuations[0] ?? []), 0, '|' . implode('|', $separators !== [] ? $separators : ['---']) . '|');
+            if ($this->alignTables) {
+                array_splice($rowSlots, 1 + count($continuations[0] ?? []), 0, [['prefix' => '|', 'cells' => $separators !== [] ? $separators : ['---'], 'attrs' => '']]);
+            } else {
+                array_splice($rows, 1 + count($continuations[0] ?? []), 0, '|' . implode('|', $separators !== [] ? $separators : ['---']) . '|');
+            }
+        }
+        if ($this->alignTables) {
+            $written = $this->writtenSentinelSpellings();
+            $widths = [];
+            $cellWidths = [];
+            foreach ($rowSlots as $slotIndex => $slot) {
+                foreach ($slot['cells'] as $column => $cell) {
+                    $cellWidths[$slotIndex][$column] = TableDisplayWidth::width(strtr($cell, $written));
+                    $widths[$column] = max($widths[$column] ?? 0, $cellWidths[$slotIndex][$column]);
+                }
+            }
+            foreach ($rowSlots as $slotIndex => $slot) {
+                $cells = [];
+                foreach ($slot['cells'] as $column => $cell) {
+                    $cells[] = $cell . str_repeat(' ', $widths[$column] - $cellWidths[$slotIndex][$column]);
+                }
+                $rows[] = $slot['prefix'] . implode('|', $cells) . '|' . $slot['attrs'];
+            }
         }
         if ($node->hasCaption()) {
             $caption = $node->getCaption();
@@ -2984,7 +3589,8 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
      */
     protected function renderTableWithAttrs(Table $node, Closure $withAttrs): string
     {
-        $body = $withAttrs($this->renderTable($node));
+        $source = $this->renderTable($node);
+        $body = $withAttrs($node->getSourceFormat() !== null && str_starts_with($source, '```') ? "{table}\n" . $source : $source);
         $encoded = $node->getRenderHint("\0carve-prefix-attrs");
         if ($encoded === null || $encoded === '') {
             return $body;
@@ -3011,6 +3617,62 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         $prefix = $this->renderAttrList($attrs, $order);
 
         return $prefix === '' ? $body : $prefix . "\n" . $body;
+    }
+
+    private function renderDelimitedTable(Table $table): ?string
+    {
+        $format = $table->getSourceFormat();
+        if ($format !== 'csv' && $format !== 'tsv') {
+            return null;
+        }
+        $separator = $format === 'csv' ? ',' : "\t";
+        $lines = [];
+        $rows = $table->getChildren();
+        $footCount = DelimitedTable::rowCount($table->getAttribute('footer-rows')) ?? 0;
+        $declared = $table->getAttribute('header-rows');
+        $headCount = DelimitedTable::rowCount($declared)
+            ?? min(1, max(0, count($rows) - $footCount));
+        foreach ($rows as $index => $row) {
+            if (!$row instanceof TableRow || $row->getAttributes() !== []) {
+                return null;
+            }
+            $fields = [];
+            foreach ($row->getChildren() as $cell) {
+                if (!$cell instanceof TableCell || $cell->isHeader() !== ($index < $headCount) || $cell->getAttributes() !== [] || $cell->getSpanMarker() !== null || $cell->hasBlockContent()) {
+                    return null;
+                }
+                $value = '';
+                foreach ($cell->getChildren() as $child) {
+                    if (!$child instanceof Text) {
+                        return null;
+                    }
+                    $value .= $child->getContent();
+                }
+                if (str_contains($value, "\r")) {
+                    return null;
+                }
+                $fields[] = strpbrk($value, $separator . "\"\n") === false ? $value : '"' . str_replace('"', '""', $value) . '"';
+            }
+            $line = implode($separator, $fields);
+            $lines[] = $line === '' ? '""' : $line;
+        }
+        $payload = implode("\n", $lines);
+        $fenceLength = 3;
+        if (preg_match_all('/`{3,}/', $payload, $matches) !== false) {
+            foreach ($matches[0] as $run) {
+                $fenceLength = max($fenceLength, strlen($run) + 1);
+            }
+        }
+        $fence = str_repeat('`', $fenceLength);
+        $source = $fence . $format . "\n" . $payload . ($payload === '' ? '' : "\n") . $fence;
+        if ($table->hasCaption()) {
+            $caption = $table->getCaption();
+            if ($caption !== null) {
+                $source .= "\n^ " . $this->renderCaptionInlines($caption);
+            }
+        }
+
+        return $source;
     }
 
     /**
@@ -3352,6 +4014,16 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
      */
     protected function renderLinkReferenceDefinition(LinkReferenceDefinition $node): string
     {
+        if ($node->getHref() === '') {
+            if ($node->getTitle() !== null) {
+                $this->recordUnspellableField($node, 'title', 'An empty reference definition cannot spell a title.');
+            }
+            if ($node->getAttributeEntries() !== []) {
+                $this->recordUnspellableField($node, 'attrs', 'An empty reference definition cannot spell attributes.');
+            }
+
+            return '[' . $node->getLabel() . ']:';
+        }
         $out = '[' . $node->getLabel() . ']: ' . $this->escapeDestinationEscapes($node->getHref());
         $title = $node->getTitle();
         if ($title !== null) {
@@ -3383,10 +4055,15 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
      *
      * @throws \MarkupCarve\Carve\Exception\SourceUnspellableException
      */
-    protected function renderFootnote(Footnote $node): string
+    protected function renderFootnote(Footnote $node, bool $inDefinitionDescription = false): string
     {
         $this->footnoteCodeGuard ??= str_repeat($this->verbatimSentinels[7], 6);
-        $rawBody = $this->atAnAuthoredBodyColumn(fn (): string => $this->renderBlocks($node->getChildren()));
+        $this->indentedHostDepth++;
+        try {
+            $rawBody = $this->atAnAuthoredBodyColumn(fn (): string => $this->renderBlocks($node->getChildren(), $inDefinitionDescription));
+        } finally {
+            $this->indentedHostDepth--;
+        }
         $sentinel = preg_quote($this->verbatimSentinels[7], '/');
         $refusal = '/^((?:' . $sentinel . '){1,5})(.*)$/';
         foreach (explode("\n", $rawBody) as $line) {
@@ -3799,7 +4476,8 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             $run[] = $nodes[$i];
         }
         $last = $i - 1;
-        $text = IncludeDirectiveSyntax::textLikeContent($run);
+        $index = new IncludeRun($run);
+        $text = $index->text();
 
         // One run can hold ANY number of directives with prose between them, so
         // the whole run is scanned: every shape-well-formed span is collected
@@ -3815,6 +4493,11 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         ) {
             $span = $match[0][0];
             $offset = (int)$match[0][1];
+            if ($index->matchIsEscaped($offset, strlen($span))) {
+                $cursor = $offset + 1;
+
+                continue;
+            }
             // A span that is not shape-well-formed is prose, not a reason to
             // stop: scanning resumes after it so a valid directive later in the
             // same run is still preserved.
@@ -3832,12 +4515,12 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         $out = '';
         $position = 0;
         foreach ($spans as $span) {
-            $out .= $this->emitDirectiveGap($run, $text, $position, $span['offset']) . $span['source'];
+            $out .= $this->emitDirectiveGap($run, $text, $position, $span['offset'], $index) . $span['source'];
             $position = $span['offset'] + $span['length'];
         }
 
         return [
-            'source' => $out . $this->emitDirectiveGap($run, $text, $position, strlen($text)),
+            'source' => $out . $this->emitDirectiveGap($run, $text, $position, strlen($text), $index),
             'end' => $last,
         ];
     }
@@ -3860,21 +4543,26 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
      * @param int $to
      * @param int $from
      * @param string $text
+     * @param \MarkupCarve\Carve\Transform\IncludeRun|null $index The run, already indexed.
      */
-    protected function emitDirectiveGap(array $run, string $text, int $from, int $to): string
+    protected function emitDirectiveGap(array $run, string $text, int $from, int $to, ?IncludeRun $index = null): string
     {
         if ($from >= $to) {
             return '';
         }
 
+        $index ??= new IncludeRun($run);
         $out = '';
-        $offset = 0;
-        foreach ($run as $node) {
-            $piece = IncludeDirectiveSyntax::textLikeContent([$node]);
-            $start = $offset;
-            $end = $offset + strlen($piece);
-            $offset = $end;
-            if ($end <= $from || $start >= $to) {
+        $count = count($run);
+        for ($i = $index->nodeAt($from); $i < $count; $i++) {
+            $node = $run[$i];
+            $piece = $index->piece($i);
+            $start = $index->startOf($i);
+            $end = $start + strlen($piece);
+            if ($start >= $to) {
+                break;
+            }
+            if ($end <= $from) {
                 continue;
             }
             if (!$node instanceof Text) {
@@ -4024,7 +4712,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             $rawReference !== null => $rawReference,
             $node instanceof Link => $this->renderLink($node),
             $node instanceof Image => $this->renderImage($node),
-            $node instanceof CriticComment => '{#' . $this->escapeCriticText($node->getContent()) . '#}',
+            $node instanceof CriticComment => '{#' . $this->escapeCriticText($this->guardGraphemeContent('critic_comment', $node->getContent())) . '#}',
             $node instanceof Span => '[' . $this->renderInlines($node->getChildren()) . ']' . ($this->renderAttrs($node) ?: '{}'),
             $node instanceof Math => $withAttrs($this->guardCodeLines($this->renderMath($node), 'math')),
             $node instanceof RawInline => $node->getContent() === ''
@@ -4048,9 +4736,9 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             // (PART 11 §7c) - see verseLineBreak().
             // A pipe cell is one line and has no hard break: one space (PART 11 §1b).
             $node instanceof HardBreak => $this->renderHardBreak($node),
-            $node instanceof Insert => $withAttrs($this->spellSameKind($node, '+', '{+' . $this->renderMarked('insert', $node) . '+}')),
-            $node instanceof Delete => $withAttrs($this->spellSameKind($node, '-', '{-' . $this->renderMarked('delete', $node) . '-}')),
-            $node instanceof Substitution => '{~' . $this->renderInlines($node->getOld()->getChildren()) . '~>' . $this->renderInlines($node->getNew()->getChildren()) . '~}',
+            $node instanceof Insert => $withAttrs($this->spellSameKind($node, '+', '{+' . $this->guardGraphemeContent('insert', $this->renderMarked('insert', $node)) . '+}')),
+            $node instanceof Delete => $withAttrs($this->spellSameKind($node, '-', '{-' . $this->guardGraphemeContent('delete', $this->renderMarked('delete', $node)) . '-}')),
+            $node instanceof Substitution => '{~' . $this->guardGraphemeContent('substitution', $this->renderInlines($node->getOld()->getChildren())) . '~>' . $this->renderInlines($node->getNew()->getChildren()) . '~}',
             $node instanceof HeadingRef => '</#' . $this->escapeCrossrefTarget($node->getTargetId()) . '>',
             $node instanceof CaptionNumber => '#',
             $node instanceof CitationGroup => $node->getRaw(),
@@ -4333,9 +5021,14 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         $inner = $children[0] ?? null;
         if ($node->isBoldItalic() && count($children) === 1 && $inner instanceof Emphasis) {
             $content = $this->renderInlines($inner->getChildren());
+            $this->guardGraphemeContent('strong', $content);
             // `/*` needs content that hugs it: `/* x*/` or `/**/` reparses as an
             // emphasis holding literal stars, so fall back to the nested spelling.
-            if ($content !== '' && !preg_match('/^[ \t\r\n]|[ \t\r\n]$/', $content)) {
+            if (
+                $content !== '' && !preg_match('/^[ \t\r\n]|[ \t\r\n]$/', $content)
+                && !ctype_alnum($prevChar) && $prevChar !== '_' && $prevChar !== '/' && !ctype_alnum($nextChar)
+                && preg_match('/\A[\p{Mn}\p{Mc}\p{Me}\x{FE00}-\x{FE0F}\x{200D}]/u', $nextChar) !== 1
+            ) {
                 return '/*' . $content . '*/';
             }
         }
@@ -4364,6 +5057,15 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         $content = $this->renderInlines($node->getChildren());
         if ($content === '') {
             throw new SourceUnspellableException($nodeType, "an empty {$nodeType} has no Carve source spelling");
+        }
+
+        return $content;
+    }
+
+    private function guardGraphemeContent(string $kind, string $content): string
+    {
+        if (preg_match('/\A[\p{Mn}\p{Mc}\p{Me}\x{FE00}-\x{FE0F}\x{200D}]/u', $content) === 1) {
+            throw new SourceUnspellableException($kind, "a {$kind} whose content starts with a grapheme extender has no Carve source spelling");
         }
 
         return $content;
@@ -4400,7 +5102,8 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             return '[' . $text . '][' . $node->getReferenceLabel() . ']' . $this->renderAttrs($node);
         }
 
-        $title = $node->getTitle() === null ? '' : ' "' . $this->escapeQuoted($node->getTitle()) . '"';
+        $titleValue = $node->getTitle();
+        $title = $titleValue === null ? '' : ' "' . $this->escapeQuoted($titleValue) . '"';
         if ($this->tableCellDepth > 0) {
             $title = str_replace(['`', '|'], ['\\`', '\\|'], $title);
         }
@@ -4690,6 +5393,8 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
      */
     protected function renderForcedEmphasis(string $delimiter, string $content): string
     {
+        $this->guardGraphemeContent($delimiter === '^' ? 'superscript' : 'subscript', $content);
+
         return '{' . $delimiter . $content . $delimiter . '}';
     }
 
@@ -4798,6 +5503,16 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         bool $endsInEmptyCodeSpan = false,
         bool $holdsLineComment = false,
     ): string {
+        $kind = match ($delimiter) {
+            '/' => 'emphasis',
+            '*' => 'strong',
+            '_' => 'underline',
+            '~' => 'strike',
+            '=' => 'highlight',
+            default => 'emphasis',
+        };
+        $this->guardGraphemeContent($kind, $content);
+
         // A line comment ends at ITS line break, so it takes the bare closer
         // with it only when it opens on the closer's own line. The node gate
         // keeps a `%%` that is merely code-span content out of this.
@@ -4811,6 +5526,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             || $prevChar === $delimiter
             || ($prevChar === '/' && ($delimiter === '/' || $delimiter === '_'))
             || preg_match('/[A-Za-z0-9_]/', $nextChar) === 1
+            || preg_match('/\A[\p{Mn}\p{Mc}\p{Me}\x{FE00}-\x{FE0F}\x{200D}]/u', $nextChar) === 1
             || str_starts_with($content, $delimiter)
             || str_ends_with($content, $delimiter)
             // Whitespace against a bare delimiter stops it opening or closing,
@@ -4819,9 +5535,23 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             || preg_match('/^[ \t\r\n]|[ \t\r\n]$/', $content) === 1
             || str_ends_with($content, $this->verbatimSentinels[4])
             // A leading `*` would form the combined bold-italic opener.
-            || ($delimiter === '/' && str_starts_with($content, '*'));
+            || ($delimiter === '/' && str_starts_with($content, '*')
+                && preg_match('/\A\*[\p{Mn}\p{Mc}\p{Me}\x{FE00}-\x{FE0F}\x{200D}]/u', $content) !== 1);
 
         return $needsForced ? '{' . $delimiter . $content . $delimiter . '}' : $delimiter . $content . $delimiter;
+    }
+
+    public static function spellImportedEmphasis(string $delimiter, string $content, string $prevChar, string $nextChar): string
+    {
+        static $writer;
+        $writer ??= new self();
+
+        return $writer->renderEmphasis($delimiter, $content, $prevChar, $nextChar);
+    }
+
+    public static function quoteImportedAttrValue(string $value): string
+    {
+        return (new self())->quoteAttrValue($value);
     }
 
     /**
@@ -4880,6 +5610,11 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         return $this->renderCodeWithUnclosed($content, false);
     }
 
+    public function spellImportedCodeSpan(string $content): string
+    {
+        return $this->renderCode($content);
+    }
+
     private function renderVerbatimCode(string $content, string $nodeType): string
     {
         try {
@@ -4904,10 +5639,10 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             return $written;
         }
 
-        $marker = '/\n(?=[ \t]*(?:>(?: |\n|$)|\[[^\]\n]+\]:[ \t]|[-*+.](?: +|\{)|(?:[0-9]+|[ivxlcdm]+|[IVXLCDM]+|[a-z]|[A-Z])[.)] +' . $colon . '))/';
-        if ($nodeType === 'code' && preg_match('/^`+\n/', $written) === 1) {
-            $marker = '/\n(?=[ \t]*(?:>(?: |\n|$)|\[[^\]\n]+\]:[ \t]' . $colon . '))/';
-        }
+        $listMarker = $nodeType !== 'code' || $this->paragraphAtAuthoredBodyColumn
+            ? '|[-*+.](?: +|\{)|(?:[0-9]+|[ivxlcdm]+|[IVXLCDM]+|[a-z]|[A-Z])[.)] +'
+            : '';
+        $marker = '/\n(?=[ \t]*(?:>(?: |\n|$)|\[[^\]\n]+\]:[ \t]' . $colon . $listMarker . '))/';
 
         return (string)preg_replace($marker, "\n" . str_repeat($this->verbatimSentinels[7], match ($nodeType) {
             'math' => 3, 'raw_inline' => 4, 'literal_inline' => 5, default => 2
@@ -5707,7 +6442,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
     {
         $text = $this->inlineBoundaryText($node);
 
-        return $text === '' ? '' : $text[0];
+        return $text === '' ? '' : mb_substr($text, 0, 1, 'UTF-8');
     }
 
     protected function inlineBoundaryText(?Node $node): string
@@ -6169,6 +6904,12 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         }
 
         if ($previous === '{') {
+            // A caret followed by a grapheme extender is not a whole forced
+            // opener, even when a later `^}` looks like its closer.
+            if (isset($text[$offset + 1]) && preg_match('/\G[\p{Mn}\p{Mc}\p{Me}\x{FE00}-\x{FE0F}\x{200D}]/u', $text, offset: $offset + 1) === 1) {
+                return false;
+            }
+
             return $lastSupCloser >= $offset + 1;
         }
 
@@ -6280,39 +7021,61 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
      */
     protected function escapeDestinationEscapes(string $text): string
     {
-        $length = strlen($text);
-        $openers = [];
-        $marked = [];
-        for ($i = 0; $i < $length; $i++) {
-            if ($text[$i] === '(') {
-                $openers[] = $i;
-            } elseif ($text[$i] === ')') {
-                if ($openers === []) {
-                    $marked[$i] = true;
-                } else {
-                    array_pop($openers);
-                }
-            }
-        }
-        foreach ($openers as $i) {
-            $marked[$i] = true;
-        }
-
-        $out = '';
-        for ($i = 0; $i < $length; $i++) {
-            $char = $text[$i];
-            $escapable = $char === '\\'
-                && $i + 1 < $length
-                && in_array($text[$i + 1], ['(', ')', '\\'], true);
-            $out .= isset($marked[$i]) || $escapable ? '\\' . $char : $char;
-        }
-
-        return $out;
+        return DestinationEncoding::escapes($text);
     }
 
     protected function escapeQuoted(string $text): string
     {
         return $this->escapeQuotedSlot($text, '"');
+    }
+
+    public function spellImportedTitle(string $title, bool $table = false): string
+    {
+        $written = $this->escapeQuoted($title);
+
+        return '"' . ($table ? str_replace('`', '\\`', $written) : $written) . '"';
+    }
+
+    public function spellImportedLiteralBackslashes(string $text): string
+    {
+        $out = '';
+        for ($at = 0, $length = strlen($text); $at < $length;) {
+            if ($text[$at] !== '\\') {
+                $out .= $text[$at++];
+
+                continue;
+            }
+            $end = $at + strspn($text, '\\', $at);
+            $run = substr($text, $at, $end - $at);
+            $next = $text[$end] ?? '';
+            $out .= $run . (strlen($run) === 1 && $next !== '' && $next !== "\n" && preg_match('/[!-\/:-@\[-`{-~]/', $next) !== 1 ? '\\' : '');
+            $at = $end;
+        }
+
+        return $out;
+    }
+
+    public static function prefersSingleImportedListPadding(bool $incidentalContinuation = false): bool
+    {
+        return !$incidentalContinuation;
+    }
+
+    public static function discardsInitialEmptyImportedQuoteLine(bool $startsQuote, bool $nextHasContent): bool
+    {
+        return $startsQuote && $nextHasContent;
+    }
+
+    public static function foldImportedEmptyItem(string $marker, string $firstChild): ?string
+    {
+        if (
+            preg_match('/^([ \t]*(?:[-*]|\d+[.)])) \+$/', $marker, $head) !== 1
+            || preg_match('/^([ \t]+)\S/', $firstChild, $indent) !== 1
+            || strlen($indent[1]) < strlen($head[1]) + 1
+        ) {
+            return null;
+        }
+
+        return $head[1] . ' ' . ltrim($firstChild, " \t");
     }
 
     /**
@@ -6576,7 +7339,6 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
     {
         if (!isset($this->writerState)) {
             $this->writerState = new CarveWriterState();
-            $this->bindLegacyWriterState();
         }
     }
 
