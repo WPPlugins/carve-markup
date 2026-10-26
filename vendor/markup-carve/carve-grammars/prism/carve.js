@@ -260,12 +260,12 @@
     var outsideSpans = '(?:[^\\n`\\\\]|\\\\[^\\n]|' + codeSpanRun + ')*?';
     var commentAfterPrefix = '^(?<![^\\r\\n])(' + outsideSpans + '[ \\t])%%(?!%)';
     var listMarkerBeforeBlock =
-        '[ \\t]*(?:(?:[-*] +)*[-*] +(?:\\[[ xX\\-_>?]\\] +)?'
+        '[ \\t]*(?:(?:[-*] +)*[-*] +(?:\\[[ xX\\-_>\\/!?]\\] +)?'
         + '|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)] +|\\. +)';
     var markerCodeForms = [];
     for (var depth = 1; depth <= 8; depth++) {
         markerCodeForms.push([Array(depth).fill('[-*] ').join(''), depth * 2]);
-        markerCodeForms.push([Array(depth).fill('[-*] ').join('') + '\\[[ xX\\-_>?]\\] ', depth * 2]);
+        markerCodeForms.push([Array(depth).fill('[-*] ').join('') + '\\[[ xX\\-_>\\/!?]\\] ', depth * 2]);
     }
     for (var digits = 1; digits <= 9; digits++) {
         markerCodeForms.push(['[0-9]{' + digits + '}[.)] ', digits + 2]);
@@ -933,8 +933,16 @@
     // A description marker sits at the column of a term or description within
     // 64 lines above it, which may follow list or description markers on its
     // line (markup-carve/carve#3458); any other `:` line is no marker.
+    var footnoteHost = '\\[\\^[^\\]\\r\\n]+\\]:';
+    var footnoteBody = footnoteHost + '[^\\n]*\\n(?:(?:[ \\t]*\\r?|[ \\t]+[^ \\t\\r\\n][^\\n]*|%%[^\\n]*)\\n){0,64}';
+    // A container's opening line and the lines of its body down to a term.
+    var dlContainer = function (host) {
+        return '(?<![^\\n])(?:' + host + ')[^\\n]*\\n(?:[ \\t]+(?![ \\t]|[-*] |\\w+[.)] |::? )[^\\n]*\\n|%%[^\\n]*\\n|[ \\t]*\\r?\\n){0,64}';
+    };
+    // From a term to the next description line below it.
+    var dlTermToDescription = ':: [^\\n]*\\n(?:[ \\t]+(?!::? )[^ \\t\\n][^\\n]*\\n|[ \\t]*\\r?\\n){0,64}';
     var dlAligned = (function () {
-        var unit = '(?:[ \\t]|[-*+] |[0-9A-Za-z]+[.)] |\\[[ xX\\-_>?]\\] |::? )';
+        var unit = '(?:[ \\t]|[-*+] |[0-9A-Za-z]+[.)] |\\[[ xX\\-_>\\/!?]\\] |::? )';
         var lines = '[^\\n]*\\n(?:[^\\n]*\\n){0,64}';
         var at = ['\\1::? '];
         // n columns, a tab running to the next multiple of 4.
@@ -953,13 +961,26 @@
         // description indented two or more columns is accepted too.
         var first = '(?<![\\s\\S])\\uFEFF?:: [^\\n]*\\n(?:(?![ \\t]*: )[^\\n]*\\n){0,64}';
         at.push(first + '[ \\t]{2,}', first + '(?=[ \\t]{2})\\1: ' + lines + '\\1');
+        // In a footnote body or a description a tab counts from the container's
+        // column (PART 9 §24 C5): `  \t:: t` stands at column 6.
+        var six = '(?:  (?: {4}| {0,3}\\t)| ?\\t(?:  | ?\\t))';
+        at.push(dlContainer(footnoteHost) + six + dlTermToDescription + six,
+            dlContainer(': (?! )') + ' {2,3}\\t' + dlTermToDescription + six,
+            // Inside the token the container line is cut off; the outer match
+            // has checked it, so a tab-indented first term stands for it.
+            '(?<![\\s\\S])(?:  | ?\\t)[ \\t]*\\t' + dlTermToDescription + six);
         return '(?<=(?<![^\\n])(?:(?<![\\s\\S])\\uFEFF)?(?:' + at[0] + lines + '\\1|' + at.slice(1).join('|') + '))';
     })();
-    // Inside a two-column container (`- x`, `: d`) a tab is measured from the
-    // container's column, so `  \t:: t` stands at its column 4 and a description
-    // at 4 columns or a tab is not its column (PART 9 §24 C5).
-    var dlRelativeTab = '(?<=(?<![^\\n])(?:: |[-*] )(?! )[^\\n]*\\n(?:[ \\t]+(?![ \\t]|[-*] |\\w+[.)] |::? )[^\\n]*\\n|\\r?\\n){0,64}  \\t:: [^\\n]*\\n'
-        + '(?:[ \\t]+(?!::? )[^ \\t\\n][^\\n]*\\n|[ \\t]*\\r?\\n){0,64}(?: {4}|\\t))';
+    // Inside a two-column container (`- x`, `: d`, a footnote body) a tab is
+    // measured from the container's column, so `  \t:: t` stands at its column
+    // 4 and a description at 4 columns is not its column (PART 9 §24 C5).
+    // A footnote body may hold a list item at its column, under which a tab
+    // still counts from the body's column.
+    var footnoteContainer = '(?<![^\\n])' + footnoteHost + '[^\\n]*\\n(?:[ \\t]+(?![ \\t]|::? )[^\\n]*\\n|%%[^\\n]*\\n|\\r?\\n){0,64}';
+    var dlRelativeTab = '(?<=' + dlContainer('[-*] (?! )(?!\\[\\^)') + '  \\t' + dlTermToDescription + '(?: {4}| ?\\t)'
+        + '|' + dlContainer(': (?! )') + ' {2,3}\\t' + dlTermToDescription + '(?: {4}| ?\\t)'
+        + '|' + footnoteContainer + ' {2,3}\\t' + dlTermToDescription + '(?: {4}| ?\\t)'
+        + '|' + dlContainer(footnoteHost) + '(?: ?\\t\\t| {4}\\t)' + dlTermToDescription + '(?: {8}| ?\\t {4}))';
     var dlDescription = '([ \\t]*)(?=:)' + dlAligned + ':( +)' + dlBlankEnd + '[^\\n]*(?:' + dlLazy
         + '|(?:\\n[ \\t\\r]*(?=\\n))+\\n(?=\\1 \\2[ \\t]*[^\\s])(?!' + otherBlockOpener + ')[^\\n]*)*';
     // A term indented past column 0 opens a list only at or right of the
@@ -968,16 +989,22 @@
     // anywhere else the engines fold it into a paragraph. One branch per
     // column, each checked right after the indentation.
     var dlTermHosted = (function () {
-        var list = '(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?: \\[[ xX\\-_>?]\\])?';
+        var list = '(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?: \\[[ xX\\-_>\\/!?]\\])?';
         // A description hosts only at column 0 or after list markers on its line.
         var hostLead = '(?:[ \\t]*' + list + ' +|(?:' + list + ' +)*: +)';
         // A column-0 lazy line right under a non-blank line keeps the item open.
         var dlHostLazy = '(?=[^ \\t\\r\\n])(?<=[^ \\t\\r\\n][^\\r\\n]*\\r?\\n)(?!' + otherBlockOpener + ')(?!:: |\\{[^\\n]*\\}[ \\t]*\\r?(?![^\\n]))[^ \\t\\r\\n][^\\n]*';
         // A marker line right under paragraph text is that paragraph's lazy
-        // text, so it hosts only below a blank or block line, or at the top.
-        var prevOk = '(?=[^\\n])(?<=(?:(?<![\\s\\S])|(?<![^\\n])(?=(?:> ?)*[ \\t]*(?:[\\r\\n]|(?:-{3,}|\\*{3,}|_{3,})[ \\t]*(?=\\r?\\n)|%%|[`~]{3}|(?::{3}|::? )|#{1,6} |\\[[^\\]^\\n]*\\]:(?=\\s)|'
-            + '(?:\\|.*\\||\\{.*\\})(?=[ \\t]*\\r?\\n))|(?:(?:> ?)*\\[\\^|[ \\t]+\\S).*\\n[ \\t]*[-*\\d]).*\\n)'
-            + '(?:[ \\t]*(?:[-*.] |\\w+[.)] ).*\\n(?!:))*)';
+        // text, so it hosts only below a blank or block line, at the top, or
+        // in a paragraph that an item or description line opened.
+        // A `: ` line is a description only under a term; elsewhere it is text.
+        var dlAbove = '(?<![^\\n])(?:> ?)*[ \\t]*:: [^\\n]*\\n(?:[^\\n]*\\n){0,64}(?:> ?)*[ \\t]*: ';
+        // An indented line continues an item, description or footnote above it,
+        // past a blank line only from two columns in; elsewhere it is text.
+        var inItem = '(?<![^\\n])[ \\t]*(?:(?:[-*]|\\w+[.)]|::?) +\\S|\\[\\^)[^\\n]*\\n(?:(?:[ \\t]+\\S[^\\n]*\\n)*[ \\t]+|(?:(?:[ \\t]*\\r?|[ \\t]+\\S[^\\n]*)\\n){0,64}(?:  | ?\\t)[ \\t]*)\\S';
+        var prevOk = '(?=[^\\n])(?<=(?:(?<![\\s\\S])|(?<![^\\n])(?=(?:> ?)*[ \\t]*(?:[\\r\\n]|(?:-{3,}|\\*{3,}|_{3,})[ \\t]*(?=\\r?\\n)|%%|[`~]{3}|(?::{3}|:: |: (?=[\\s\\S])(?<=' + dlAbove + '))|#{1,6} |\\[[^\\]^\\n]*\\]:(?=\\s)|'
+            + '(?:\\|.*\\||\\{.*\\})(?=[ \\t]*\\r?\\n))|(?:(?:> ?)*\\[\\^|[ \\t]+\\S(?=[\\s\\S])(?<=' + inItem + ')).*\\n[ \\t]*[-*\\d]).*\\n)'
+            + '(?:(?:[ \\t]*(?:[-*.] |\\w+[.)] )[ \\t]*\\S|(?:> ?)*[ \\t]*: (?=[\\s\\S])(?<=' + dlAbove + ')).*\\n(?:(?:> ?)*[ \\t]*\\S.*\\n){0,64}(?!:))?)';
         // n columns of indentation, a tab running to the next multiple of 4.
         var wsCols = function (n) {
             return '(?: {4}| {0,3}\\t){' + (n >> 2) + '} {' + (n & 3) + '}';
@@ -1213,7 +1240,7 @@
         // below starts at column 0 or at that line's column.
         // Every `>` needs its space: `- >+`, `- > >+` and `- >> +` are item text.
         var d = at(g + 4);
-        var stacked = '(?=\\+)(?<=' + lineAt + '(?:(?:[-*] +(?:\\[[ xX\\-_>?]\\] +)?|' + item + ' +)+)(?:> )+)'
+        var stacked = '(?=\\+)(?<=' + lineAt + '(?:(?:[-*] +(?:\\[[ xX\\-_>\\/!?]\\] +)?|' + item + ' +)+)(?:> )+)'
             + lone + '(?:' + d.q + d.s + ')?(?![ \\t])' + notItem + '[^\\r\\n])';
         // The hosted branches capture groups numbered after all of the above.
         var groups = function (source) { return RegExp(source + ')|').exec('').length - 1; };
@@ -1851,21 +1878,25 @@
                 'escape': /(?!)/,
                 // rowspan `^` / colspan `<` markers - must precede `punctuation`
                 // so the surrounding `|` is not consumed first.
-                'table-operator': [
-                    {
-                        pattern: /(\|)[ \t]*[\^<](?=[ \t]*\|)/,
-                        lookbehind: true,
-                    },
+                'table-span': {
+                    pattern: /(\|)[ \t]*[\^<](?=[ \t]*\|)/,
+                    lookbehind: true,
+                },
+                'table-alignment': [
                     {
                         pattern: /(\|)=(?:[<~>][\^~v]?|\?[\^~v])(?= |\{)/,
                         lookbehind: true,
+                        inside: { 'table-header': /^=/ },
                     },
                     {
                         pattern: /(\|)(?:[<~>][\^~v]?|\?[\^~v])(?= |\{)/,
                         lookbehind: true,
                     },
                 ],
-                'table-header': /\|=(?= |\{)/,
+                'table-header': {
+                    pattern: /\|=(?= |\{)/,
+                    inside: { 'table-boundary': /^\|/ },
+                },
                 'table-boundary': /\|/,
                 'attributes': attributes,
                 'url': new RegExp(unescaped('\\[') + /[^\]]+\]\([^\s)]+\)/.source),
@@ -1883,7 +1914,7 @@
             inside: Object.assign({
                 'code': /(?!)/,
                 'escape': /(?!)/,
-                'table-operator': /^(?<![^\r\n])\uFEFF?[ \t]*\+/m,
+                'table-continuation-marker': /^(?<![^\r\n])\uFEFF?[ \t]*\+/m,
                 'table-boundary': /\|/,
             }, inline),
         },
@@ -1937,9 +1968,9 @@
         // here, matched unconditionally - see 'definition-list' below for why
         // it moved out.
         //
-        // `task_state` is ` `, `x`, `X`, `-`, `_`, `>` or `?` (grammar.ebnf
+        // `task_state` is ` `, `x`, `X`, `-`, `_`, `/`, `!`, `>` or `?` (grammar.ebnf
         // `task_state`). Only `x`/`X` render checked; the rest are still task
-        // markers, and corpus 06-task-lists-2 uses all four of the others.
+        // markers, and corpus 06-task-lists-2 covers the named states.
         'list': {
             // A ROMAN RUN IS CASE-CONSISTENT: two classes, not one
             // `[ivxlcdmIVXLCDM]`, which matched any mixture and coloured `Vim. text`
@@ -1959,7 +1990,7 @@
             // quote, and `{title="a}b"} x` is a valid item (#85).
             pattern: RegExp(
                 '^(?<![^\\r\\n])' + notParagraphContinuation + '(?:(?<![\\s\\S])\\uFEFF)?[ \\t]*(?:(?:[-*] +)*[-*](?:(?= )|' + gluedAttrBlock
-                + ')(?: *(?![ {])|(?= *\\{))(?:\\[[ xX\\-_>?]\\](?: +(?![ {])|(?= +\\{)))?(?![ \\t]*$(?![^\\r\\n]))|(?:(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?:(?= )|'
+                + ')(?: *(?![ {])|(?= *\\{))(?:\\[[ xX\\-_>\\/!?]\\](?: +(?![ {])|(?= +\\{)))?(?![ \\t]*$(?![^\\r\\n]))|(?:(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?:(?= )|'
                 + gluedAttrBlock + ')(?: *(?![ {])|(?= *\\{))(?![ \\t]*$(?![^\\r\\n])))'
                 // A marker whose whole content is a comment takes the comment
                 // with it, so the marker keeps its scope and the comment is
@@ -1973,7 +2004,7 @@
             greedy: true,
             inside: {
                 'comment': { pattern: /%%(?!%)[^\r\n]*$(?![^\r\n])/, greedy: true },
-                'constant': /\[[ xX\-_>?]\]/,
+                'constant': /\[[ xX\-_>\/!?]\]/,
             },
         },
         // A lone `+` is grammar.ebnf `continuation_marker`, which attaches a
@@ -1990,7 +2021,7 @@
             },
             // On a list marker line once 'list' has the marker (`- +`).
             {
-                pattern: /(?=\+)(?<=(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*(?:[-*] +(?:\[[ xX\-_>?]\] +)?|(?:(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\.) +)+)\+[ \t]*$(?![^\r\n])/m,
+                pattern: /(?=\+)(?<=(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*(?:[-*] +(?:\[[ xX\-_>\/!?]\] +)?|(?:(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\.) +)+)\+[ \t]*$(?![^\r\n])/m,
                 greedy: true,
                 inside: continuationInside,
             },
@@ -2104,9 +2135,24 @@
         // A description line the relative tab rule refuses is text. Greedy, so
         // it reads the list marker that 'list' has already split off.
         'refused-description': {
-            pattern: RegExp('^(?<![^\\r\\n])(?: {4}|\\t)(?=: +[^ \\t\\r\\n])' + dlRelativeTab + '[^\\r\\n]*', 'm'),
+            // After a list marker a footnote body takes no description at its
+            // own column; the text left of the marker is cut off from the other rules.
+            pattern: RegExp('^(?<![^\\r\\n])[ \\t]+(?=: +[^ \\t\\r\\n])(?:' + dlRelativeTab + '|(?<=(?<![^\\n])[ \\t]*(?:[-*]|\\w+[.)]) +'
+                + footnoteBody + '(?:[ \\t]{3,}|[ \\t]*\\t[ \\t]*)' + dlTermToDescription + '  ))[^\\r\\n]*', 'm'),
             greedy: true,
             inside: inline,
+        },
+        // A footnote body's list also takes a description at the body's
+        // column. Greedy, since a comment or a list marker above may have cut
+        // the footnote line off from the text 'definition-list' sees.
+        'footnote-description': {
+            // After a list marker the body's column is 4.
+            pattern: RegExp('^(?<![^\\r\\n])(?:  (?=: +[^ \\t\\r\\n])(?<=(?<![^\\n])' + footnoteBody + '(?:[ \\t]{3,}|[ \\t]*\\t[ \\t]*)'
+                + dlTermToDescription + '  )|(?: {4}| ?\\t)(?=: +[^ \\t\\r\\n])(?<=(?<![^\\n])[-*] ' + footnoteBody
+                + '(?:[ \\t]{5,}|(?! ?\\t:)[ \\t]*\\t[ \\t]*)' + dlTermToDescription + '(?: {4}| ?\\t)))[^\\r\\n]*', 'm'),
+            greedy: true,
+            alias: 'definition-list',
+            inside: { 'punctuation': /^[ \t]*: +/ },
         },
         'definition-list': {
             pattern: definitionListPattern,
@@ -3009,7 +3055,7 @@
     // it at the same quote prefix, as `TERM_HOSTED` reads an unquoted one. Each
     // call names its groups by `tag`, since one regex may hold several.
     function quotedTermHostedSource(tag, opener) {
-        var list = '(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?: \\[[ xX\\-_>?]\\])?';
+        var list = '(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?: \\[[ xX\\-_>\\/!?]\\])?';
         // A description hosts only at column 0 or after list markers on its
         // line, and two blank lines end it.
         var leads = ['[ \\t]*' + list + ' +', '(?:' + list + ' +)*: +'];
@@ -3075,7 +3121,7 @@
                 'punctuation': [
                     { pattern: /(^\uFEFF?[ \t]*(?:> )*> ):(?= )/m, lookbehind: true },
                     // An indented `:` at the column of a term or description above it.
-                    { pattern: /(?=:)(?<=(?<![^\r\n])\uFEFF?[ \t]*(?:> )*> (?:\1: |\1:: (?<=> :: )|(?:(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\.)(?: \[[ xX\-_>?]\])? +[^\n]*\n(?:[^\r\n]*\n){0,64}|(?:(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\.)(?: \[[ xX\-_>?]\])? +)*: +[^\n]*\n(?:[^\r\n]*\n(?<!(?<![^\n])[ \t]*(?:> )*>[ \t]*\n(?<![^\n])[ \t]*(?:> )*>[ \t]*\n)){0,64})(?<![^\r\n])\uFEFF?[ \t]*(?:> )*> (?=  )\1:: )[^\r\n]*\n(?:[^\r\n]*\n){0,64}(?<![^\r\n])\uFEFF?[ \t]*(?:> )*> ( +)):(?= )/m, greedy: true },
+                    { pattern: /(?=:)(?<=(?<![^\r\n])\uFEFF?[ \t]*(?:> )*> (?:\1: |\1:: (?<=> :: )|(?:(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\.)(?: \[[ xX\-_>\/!?]\])? +[^\n]*\n(?:[^\r\n]*\n){0,64}|(?:(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\.)(?: \[[ xX\-_>\/!?]\])? +)*: +[^\n]*\n(?:[^\r\n]*\n(?<!(?<![^\n])[ \t]*(?:> )*>[ \t]*\n(?<![^\n])[ \t]*(?:> )*>[ \t]*\n)){0,64})(?<![^\r\n])\uFEFF?[ \t]*(?:> )*> (?=  )\1:: )[^\r\n]*\n(?:[^\r\n]*\n){0,64}(?<![^\r\n])\uFEFF?[ \t]*(?:> )*> ( +)):(?= )/m, greedy: true },
                     /^\uFEFF?[ \t]*>(?: >(?= |$))*/m,
                 ],
             }, inline),
@@ -3100,6 +3146,52 @@
                 ],
             }, inline),
         });
+        // A term indented into a quoted footnote body, and its descriptions at
+        // the term's column or the body's; a tab counts from the body's column.
+        const spaces = (n) => '(?: {4}| {0,3}\\t){' + (n >> 2) + '} {' + (n & 3) + '}';
+        const bodyColumn = (n) => {
+            const c = n - 2;
+            const alts = ['  ' + spaces(c)];
+            if (c === 2) alts.push(' ?\\t');
+            else if (c === 3) alts.push(' ?\\t ');
+            else if (c >= 4) alts.push(' ?\\t(?:  | ?\\t)' + spaces(c - 4));
+            return '(?:' + alts.join('|') + ')';
+        };
+        const quotedFootnote = (termIndent, aligned) => ({
+            pattern: RegExp('^(?<![^\\r\\n])(?:(?<![\\s\\S])\\uFEFF)?([ \\t]*(?:> )*>) ' + termIndent + '(?=::)(?<=(?<![^\\n])\\1 \\[\\^[^\\]\\r\\n]+\\]:[^\\n]*\\n'
+                + '(?:\\1(?:[ \\t]*\\r?| [ \\t]+[^ \\t\\r\\n][^\\n]*| %%[^\\n]*)\\n){0,64}\\1 [ \\t]+)'
+                + ':: +(?![ \\t]*$(?![^\\r\\n]))[^\\r\\n]*'
+                // Only indented, marker and blank lines keep the body open.
+                + '(?:\\r?\\n\\1(?: (?:[ \\t]*::? +|[ \\t]+(?!::? )[^ \\t\\r\\n])[^\\r\\n]*|[ \\t]*(?=\\r?\\n\\1 [ \\t])))*', 'm'),
+            greedy: true,
+            inside: Object.assign({
+                'definition-term': {
+                    pattern: /(?=::)(?<=(?<![^\r\n])\uFEFF?[ \t]*(?:> )*> [ \t]+)::[^\r\n]*/,
+                    greedy: true,
+                    alias: 'title',
+                    inside: Object.assign({ 'punctuation': /^::/ }, inline),
+                },
+                'punctuation': [
+                    {
+                        pattern: RegExp('(?=: )(?<=(?<![\\s\\S])\\uFEFF?[ \\t]*(?:> )*> (?:' + aligned.join('|')
+                            + '|[^]*\\n[ \\t]*(?:> )*>   )):(?= )'),
+                        greedy: true,
+                    },
+                    { pattern: /(?<![^\r\n])\uFEFF?[ \t]*>(?: >)*/, greedy: true },
+                ],
+            }, inline),
+        });
+        // A term indented with spaces only: a description with the same
+        // indentation, or with a tab at the same column.
+        const spaced = ['\\1::[^]*\\n[ \\t]*(?:> )*> ([ \\t]+)'];
+        for (let n = 2; n <= 12; n++) spaced.push(' {' + n + '}::[^]*\\n[ \\t]*(?:> )*> (?=[ \\t]*\\t)' + bodyColumn(n));
+        Prism.languages.carve.blockquote.splice(1, 0, quotedFootnote('  +', spaced));
+        // A tab-indented term: the same spelling at any column, and every
+        // spelling of its column up to column 12.
+        const tabbed = [];
+        for (let n = 2; n <= 12; n++) tabbed.push(bodyColumn(n) + '::[^]*\\n[ \\t]*(?:> )*> ' + bodyColumn(n));
+        tabbed.push('\\1::[^]*\\n[ \\t]*(?:> )*> (?=[ \\t]{3}[ \\t]*\\t|[ \\t]*\\t[ \\t]{3})([ \\t]+)');
+        Prism.languages.carve.blockquote.splice(1, 0, quotedFootnote('(?=[ \\t]*\\t)(?:  | ?\\t)[ \\t]*', tabbed));
     }
 
     // A term's lazy lines and a description's body are inline runs, read with
@@ -3109,6 +3201,11 @@
         Prism.languages.carve['definition-list'].inside = Object.assign(
             {},
             Prism.languages.carve['definition-list'].inside,
+            pick(['comment'].concat(keys.slice(keys.indexOf('math'))))
+        );
+        Prism.languages.carve['footnote-description'].inside = Object.assign(
+            {},
+            Prism.languages.carve['footnote-description'].inside,
             pick(['comment'].concat(keys.slice(keys.indexOf('math'))))
         );
     }

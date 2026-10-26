@@ -111,60 +111,6 @@ final class InlineStage
 
         $definitionPrefix = '[ \t]*(?:>[ \t]*)*' . self::DEFINITION_MARKER;
         $rawDefinition = preg_match('/^' . $definitionPrefix . '\[((?!\^)(?:[^\]\\\\]|\\\\.)+)\]:/', $sourceInput, $definition) === 1;
-        $guardBareLinkPrefix = function (string $before) use ($protect): string {
-            if ($before === '') {
-                return $before;
-            }
-            $last = $before[strlen($before) - 1];
-            if ($last === ']') {
-                $depth = 1;
-                $matchedLabel = false;
-                for ($open = strlen($before) - 2; $open >= 0; $open--) {
-                    if ($before[$open] !== '[' && $before[$open] !== ']') {
-                        continue;
-                    }
-                    $slashes = 0;
-                    for ($escape = $open - 1; $escape >= 0 && $before[$escape] === '\\'; $escape--) {
-                        $slashes++;
-                    }
-                    if ($slashes % 2 !== 0) {
-                        continue;
-                    }
-                    $depth += $before[$open] === '[' ? -1 : 1;
-                    if ($depth === 0) {
-                        $matchedLabel = true;
-                        $label = substr($before, $open + 1, strlen($before) - $open - 2);
-                        $key = $this->normalizeReferenceLabel($this->decodeLinkTitle($label));
-                        $canonical = $this->context->referenceDefinitionLabels[$key] ?? null;
-                        if (
-                            ($canonical !== null && $this->normalizeReferenceLabel($canonical) === $this->normalizeReferenceLabel($label))
-                            || isset($this->context->emptyDestinationLabels[$key])
-                        ) {
-                            return $before;
-                        }
-
-                        break;
-                    }
-                }
-                if (!$matchedLabel) {
-                    return $before;
-                }
-            }
-            if (!in_array($last, ['!', '^', ']', '\\'], true)) {
-                return $before;
-            }
-            $at = strlen($before) - ($last === '\\' ? 1 : 2);
-            while ($at >= 0 && $before[$at] === '\\') {
-                $at--;
-            }
-            $source = substr($before, $at + 1);
-            $slashes = strlen($source) - ($last === '\\' ? 0 : 1);
-            $written = $last === '\\'
-                ? str_repeat('\\', 2 * intdiv($slashes + 1, 2))
-                : str_repeat('\\', 2 * intdiv($slashes, 2)) . '\\' . $last;
-
-            return substr($before, 0, $at + 1) . $protect($written, $source);
-        };
         $definitionBody = $rawDefinition
             ? (preg_replace('/^' . $definitionPrefix . '(?=\[)/', '', $sourceInput) ?? $sourceInput)
             : '';
@@ -172,77 +118,13 @@ final class InlineStage
             && ReferenceDefinition::read($definitionBody, 0) !== null
             && isset($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($definition[1]))]);
         if (!$isReferenceDefinition && (str_contains($sourceInput, ':') || str_contains($sourceInput, 'www.'))) {
-            $cursor = 0;
-            $captured = '';
-            $rawOpaqueEnds = [];
-            $rawUrls = BareLinks::rawUrls($sourceInput, function (int $at) use ($sourceInput, &$rawOpaqueEnds): ?int {
-                $end = $this->opaqueHtmlEnd($sourceInput, $at, $rawOpaqueEnds) ?? ($this->htmlTagAt($sourceInput, $at)['end'] ?? null);
-                if ($end !== null) {
-                    return $end;
-                }
-                if (preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[A-Za-z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[A-Za-z0-9.-]+)>/', $sourceInput, $angle, 0, $at) === 1) {
-                    return $at + strlen($angle[0]);
-                }
-
-                return null;
-            }, fn (int $at): ?int => $this->markdownActivationTailEnd($sourceInput, $at));
-            foreach ($rawUrls as $candidate) {
-                $body = substr($sourceInput, $candidate['start'], $candidate['end'] - $candidate['start']);
-                $href = $candidate['prefix'] . $body;
-                $document = new Document();
-                $paragraph = new Paragraph();
-                $link = new Link($href);
-                foreach (preg_split('/([\[\]])/', $body, flags: PREG_SPLIT_DELIM_CAPTURE) ?: [] as $piece) {
-                    if ($piece !== '') {
-                        $link->appendChild(new Text($piece));
-                    }
-                }
-                $paragraph->appendChild($link);
-                $document->appendChild($paragraph);
-                $written = rtrim((new CarveRenderer())->render($document), "\n");
-                if (preg_match('/\[[^]]+\]\([^)]*$/', $body) === 1) {
-                    $destinationAt = strrpos($written, '](');
-                    if ($destinationAt !== false) {
-                        $label = substr($written, 0, $destinationAt);
-                        $unclosedAt = strrpos($label, ']\\(');
-                        $bareAt = strrpos($label, '](');
-                        if ($unclosedAt !== false && ($bareAt === false || $bareAt < $unclosedAt)) {
-                            $written = substr_replace($label, '](', $unclosedAt, 3) . substr($written, $destinationAt);
-                        }
-                    }
-                }
-                if ($table) {
-                    $written = ($this->escapeTablePipes)($written);
-                }
-                $captured .= $guardBareLinkPrefix(substr($sourceInput, $cursor, $candidate['start'] - $cursor)) . $protect($written, $body);
-                $cursor = $candidate['end'];
-            }
-            $line = ($this->escapeCarveOnlyMarker)($captured . substr($sourceInput, $cursor));
+            $line = $this->protectBareLinks($sourceInput, $protect, $table);
         }
 
-        $preserveReferenceAutolinks = static function (string $value) use ($protect, $table): string {
-            return preg_replace_callback('/<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[a-zA-Z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/', static function (array $match) use ($protect, $table): string {
-                $body = substr($match[0], 1, -1);
-                $prefix = preg_match('/^[A-Za-z][A-Za-z0-9+.-]{1,31}:/', $body) === 1 ? '' : 'mailto:';
-                $url = $prefix . ($table ? DestinationEncoding::destination($body, true) : $body);
-                $html = '<a href="' . htmlspecialchars($url, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '">'
-                    . htmlspecialchars($body, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</a>';
-
-                return $protect(rtrim((new HtmlToCarve())->convert($html), "\n"));
-            }, $value) ?? $value;
-        };
+        $preserveReferenceAutolinks = fn (string $value): string => $this->preserveReferenceAutolinks($value, $protect, $table);
 
         $writeLiteralReference = function (string $value) use (&$protected, $preserveReferenceAutolinks): string {
-            return implode('', array_map(function (string $part) use (&$protected, $preserveReferenceAutolinks): string {
-                if (str_starts_with($part, '<') && str_ends_with($part, '>')) {
-                    return $preserveReferenceAutolinks($part);
-                }
-                if (preg_match('/^\x00P(\d+)\x00$/', $part, $token) === 1 && preg_match('/^!?`/', $protected[(int)$token[1]] ?? '') === 1) {
-                    return $part;
-                }
-
-                return preg_replace('/[!-\/:-@\[-`{-~]/', '\\\\$0', $this->decodeLinkTitle($part, $protected)) ?? $part;
-            }, preg_split('/(\x00P\d+\x00|<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[a-zA-Z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>)/', $value, flags: PREG_SPLIT_DELIM_CAPTURE) ?: []));
+            return $this->literalReferenceText($value, $protected, $preserveReferenceAutolinks);
         };
 
         $codeTokens = [];
@@ -275,86 +157,14 @@ final class InlineStage
                 ? $protect('\\[', '[') . $match[1] . ']' : $match[0];
         }, $line) ?? $line;
 
-        $validateCodeScalar = function (string $paren) use ($protected, $table): ?string {
-            $inner = trim(substr($paren, 1, -1), " \t\n");
-            if (str_starts_with($inner, '<')) {
-                preg_match('/^<((?:[^>\\\\]|\\\\.)*)>/s', $inner, $pointy);
-                $end = isset($pointy[0]) ? strlen($pointy[0]) - 1 : false;
-                if ($end === false) {
-                    return null;
-                }
-                $url = substr($inner, 1, $end - 1);
-                if (preg_match('/(?<!\\\\)[\r\n]/', $url) === 1) {
-                    return null;
-                }
-                $rest = substr($inner, $end + 1);
-            } elseif (preg_match('/^((?:\x00P\d+\x00|[^\x00-\x20\x7f])+)([\s\S]*)$/', $inner, $matches)) {
-                $url = $matches[1];
-                $rest = $matches[2];
-            } else {
-                $url = $inner;
-                $rest = '';
-            }
+        $validateCodeScalar = fn (string $paren): ?string => $this->validateInlineCodeDestination($paren, $protected, $table);
 
-            if (trim($rest) !== '') {
-                if (preg_match('/^[ \t\n]+("(?:[^"\\\\]|\\\\.)*"|\'(?:[^\'\\\\]|\\\\.)*\'|\((?:[^()\\\\]|\\\\.)*\))[ \t\n]*$/s', $rest, $title) !== 1) {
-                    return null;
-                }
-                $decoded = $this->decodeLinkTitle(substr($title[1], 1, -1), $protected);
-                $rest = ' ' . $this->context->importWriter->spellImportedTitle($decoded, $table);
-            }
-
-            return '(' . $this->writeMarkdownDestination($url, $protected, table: $table) . $rest . ')';
-        };
-
-        $destinationClosers = static function (string $subject): array {
-            $opens = [];
-            $closers = [];
-            for ($at = 0, $length = strlen($subject); $at < $length; $at++) {
-                if ($subject[$at] === '\\') {
-                    $at++;
-                } elseif ($subject[$at] === '[') {
-                    $opens[] = $at;
-                } elseif ($subject[$at] === ']' && $opens !== []) {
-                    array_pop($opens);
-                    $closers[$at] = true;
-                }
-            }
-
-            return $closers;
-        };
         $codeScalarTags = [];
         $protectCodeTags = function (string $value) use ($protect, &$codeScalarTags): string {
-            $written = '';
-            $opaqueEnds = [];
-            for ($at = 0, $length = strlen($value); $at < $length;) {
-                $end = $value[$at] === '<' ? $this->opaqueHtmlEnd($value, $at, $opaqueEnds) : null;
-                if ($end === null && $value[$at] === '<') {
-                    $end = $this->htmlTagAt($value, $at)['end'] ?? null;
-                }
-                if (
-                    $end === null && $value[$at] === '&'
-                    && preg_match('/\G&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/', $value, $entity, 0, $at) === 1
-                    && strpbrk($this->decodeHtmlReferenceText($entity[0]), "\r\n") !== false
-                ) {
-                    $end = $at + strlen($entity[0]);
-                }
-                if ($end === null) {
-                    $written .= $value[$at++];
-
-                    continue;
-                }
-                $span = substr($value, $at, $end - $at);
-                $token = $protect($span);
-                $codeScalarTags[$token] = $span;
-                $written .= $token;
-                $at = $end;
-            }
-
-            return $written;
+            return $this->protectCodeTags($value, $protect, $codeScalarTags);
         };
         $scalarSubject = $line;
-        $scalarDestinationClosers = $destinationClosers($line);
+        $scalarDestinationClosers = $this->destinationClosers($line);
         $scalarOpaqueRanges = [];
         $scalarOpaqueEnds = [];
         for ($at = 0, $length = strlen($line); $at < $length;) {
@@ -371,43 +181,8 @@ final class InlineStage
         $scalarOpaqueCursor = 0;
         $line = preg_replace_callback(
             '/(!?\[(?:[^\[\]\n]|\n(?![ \t]*\n)|\[(?:[^\[\]\n]|\n(?![ \t]*\n))*\])*\])(\((?:[^()\n]|\n(?![ \t]*\n)|\([^()\n]*\))*\))/',
-            static function (array $match) use ($validateCodeScalar, $protectCodeTags, $protect, $scalarSubject, $scalarOpaqueRanges, $scalarDestinationClosers, &$scalarOpaqueCursor): string {
-                $start = $match[0][1];
-                while (isset($scalarOpaqueRanges[$scalarOpaqueCursor]) && $scalarOpaqueRanges[$scalarOpaqueCursor][1] <= $start) {
-                    $scalarOpaqueCursor++;
-                }
-                if (isset($scalarOpaqueRanges[$scalarOpaqueCursor]) && $scalarOpaqueRanges[$scalarOpaqueCursor][0] <= $start) {
-                    return $match[0][0];
-                }
-                $match = array_map(static fn (array $capture): string => $capture[0], $match);
-                if (!isset($scalarDestinationClosers[$start + strlen($match[1]) - 1])) {
-                    return $match[0];
-                }
-                $slashes = 0;
-                for ($at = $start - 1; $at >= 0 && $scalarSubject[$at] === '\\'; $at--) {
-                    $slashes++;
-                }
-                $closingSlashes = 0;
-                for ($at = strlen($match[1]) - 2; $at >= 0 && $match[1][$at] === '\\'; $at--) {
-                    $closingSlashes++;
-                }
-                if (($match[1][0] === '[' && $slashes % 2 !== 0) || $closingSlashes % 2 !== 0) {
-                    return $match[0];
-                }
-                if ($validateCodeScalar($match[2]) === null) {
-                    return preg_match('/<\/?code\b/i', $match[2]) === 1
-                        ? $match[1] . $protect('\\(', '(') . substr($match[2], 1) : $match[0];
-                }
-                if (!str_starts_with($match[1], '!') && preg_match_all('/\[[^\[\]\n]*\](\([^()\n]*\))/', $match[1], $nestedDestinations) !== false) {
-                    foreach ($nestedDestinations[1] as $destination) {
-                        if ($validateCodeScalar($destination) !== null) {
-                            return $match[0];
-                        }
-                    }
-                }
-                $label = str_starts_with($match[1], '!') && $slashes % 2 === 0 ? $protectCodeTags($match[1]) : $match[1];
-
-                return $label . $protectCodeTags($match[2]);
+            function (array $match) use ($validateCodeScalar, $protectCodeTags, $protect, $scalarSubject, $scalarOpaqueRanges, $scalarDestinationClosers, &$scalarOpaqueCursor): string {
+                return $this->protectScalarDestinationMatch($match, $validateCodeScalar, $protectCodeTags, $protect, $scalarSubject, $scalarOpaqueRanges, $scalarDestinationClosers, $scalarOpaqueCursor);
             },
             $line,
             flags: PREG_OFFSET_CAPTURE,
@@ -458,177 +233,9 @@ final class InlineStage
             return $foldedSourceLines[$low - 1]['line'] ?? null;
         };
         $standaloneCodeSource = trim($line);
-        $unchangedHtmlCode = null;
-        $activeCodeLinkOpeners = null;
-        $nextCodeLinkOpener = 0;
-        $writeHtmlCode = function (array $match, int $offset) use ($protect, $standaloneCodeSource, $terminal, $table, &$line, &$protected, &$unchangedHtmlCode, &$codeFallbacks, $htmlCodeLineAt, &$activeCodeLinkOpeners, &$nextCodeLinkOpener, &$protectedSources): ?string {
-            $parts = [''];
-            for ($at = 0, $length = strlen($match[1]); $at < $length;) {
-                if ($match[1][$at] === '\\' && preg_match('/[!-\/:-@\[-`{-~]/', $match[1][$at + 1] ?? '') === 1) {
-                    $parts[count($parts) - 1] .= substr($match[1], $at, 2);
-                    $at += 2;
-                } elseif (substr_compare($match[1], '<!---->', $at, 7) === 0) {
-                    $parts[] = '';
-                    $at += 7;
-                } else {
-                    $parts[count($parts) - 1] .= $match[1][$at++];
-                }
-            }
-            $slashes = 0;
-            for ($at = strlen($match[1]) - 1; $at >= 0 && $match[1][$at] === '\\'; $at--) {
-                $slashes++;
-            }
-            if ($slashes % 2 !== 0) {
-                return null;
-            }
-            if (str_contains($match[1], "\0")) {
-                return null;
-            }
-            if (strpbrk($match[1], '[]') !== false) {
-                if ($activeCodeLinkOpeners === null) {
-                    $activeCodeLinkOpeners = [];
-                    $opaqueEnds = [];
-                    $activeCodeLinkOpeners = $this->markdownLinkScopes(
-                        $line,
-                        $protectedSources,
-                        true,
-                        function (int $start) use ($line, &$opaqueEnds): ?int {
-                            return $this->opaqueHtmlEnd($line, $start, $opaqueEnds) ?? ($this->htmlTagAt($line, $start)['end'] ?? null);
-                        },
-                    )['active'];
-                    sort($activeCodeLinkOpeners);
-                }
-                while (isset($activeCodeLinkOpeners[$nextCodeLinkOpener]) && $activeCodeLinkOpeners[$nextCodeLinkOpener] < $offset + 6) {
-                    $nextCodeLinkOpener++;
-                }
-                if (($activeCodeLinkOpeners[$nextCodeLinkOpener] ?? PHP_INT_MAX) < $offset + strlen($match[0]) - 7) {
-                    return null;
-                }
-            }
-            if (strpbrk($match[1], '\\`*_~[]') !== false) {
-                if (strpbrk($match[1], '*_~') !== false) {
-                    $unchangedHtmlCode ??= $this->htmlCodeUnchangedByEmphasis($line, $protected);
-                    if (!isset($unchangedHtmlCode[$offset])) {
-                        return null;
-                    }
-                }
-                $probe = (new CarveConverter())->parse('x ' . (clone $this)->convertInlineFormatting(implode('', $parts)) . "\n");
-                $paragraphs = $probe->getChildren();
-                if (count($paragraphs) !== 1 || !($paragraphs[0] instanceof Paragraph)) {
-                    return null;
-                }
-                $plain = function (array $children) use (&$plain): bool {
-                    foreach ($children as $child) {
-                        if (in_array($child->getType(), ['text', 'escaped_text', 'smart_punctuation', 'non_breaking_space', 'soft_break'], true)) {
-                            continue;
-                        }
-                        $label = $child instanceof Link ? $child->getReferenceLabel() : null;
-                        if ($label === null || $child->getDestination() !== null && $child->getDestination() !== '' || isset($this->context->definedReferenceLabels[$this->normalizeReferenceLabel($label)]) || !$plain($child->getChildren())) {
-                            return false;
-                        }
-                    }
-
-                    return true;
-                };
-                if (!$plain($paragraphs[0]->getChildren())) {
-                    return null;
-                }
-            }
-            $decodedParts = array_map(function (string $part): string {
-                $decoded = preg_replace_callback(
-                    '/\\\\([!-\/:-@\[-`{-~])|&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/',
-                    fn (array $piece): string => $piece[1] ?? $this->decodeHtmlReferenceText($piece[0]),
-                    $part,
-                ) ?? $part;
-
-                return str_replace(["\r\n", "\r"], "\n", $decoded);
-            }, $parts);
-            foreach ($decodedParts as $part) {
-                if (str_contains($part, '@') && BareLinks::ranges($part, null, 'email') !== []) {
-                    return null;
-                }
-            }
-            $value = implode('', $decodedParts);
-            if ($this->context->nativeCodeSlot && $terminal && !$table && $standaloneCodeSource === $match[0]) {
-                $document = new Document();
-                $paragraph = new Paragraph();
-                $paragraph->appendChild(new Code($value));
-                $document->appendChild($paragraph);
-                try {
-                    $source = (new CarveRenderer())->render($document);
-                    $read = (new CarveConverter())->parse($source)->getChildren();
-                    $children = ($read[0] ?? null) instanceof Paragraph ? $read[0]->getChildren() : [];
-                    if (count($read) === 1 && count($children) === 1 && $children[0] instanceof Code && $children[0]->getContent() === str_replace(["\r\n", "\r"], "\n", $value)) {
-                        return $protect(rtrim($source, "\n"), $match[0]);
-                    }
-                } catch (SourceUnspellableException) {
-                }
-            }
-            $before = substr($line, 0, $offset);
-            // An empty code run is spellable only as an unclosed run ending its paragraph.
-            if (
-                $value === ''
-                && $terminal
-                && !$table
-                && preg_match('/(?:^|[\p{L}\p{N} \t\n.,;:?)\'"-])$/u', $before) === 1
-                && preg_match('/^[ \t]*$/', substr($line, $offset + strlen($match[0]))) === 1
-            ) {
-                return $protect('``', $match[0]);
-            }
-            // A line break in the value continues the paragraph when the caller keeps added lines.
-            if (
-                $this->context->breakableCodeSlot
-                && str_contains($value, "\n")
-                && !str_contains($value, "\r")
-                && !$table
-                && preg_match('/^[ \t]*#{1,6}(?:[ \t]|$)/', $line) !== 1
-                && preg_match('/[!$\\\\`\x00{}\]]$/', $before) !== 1
-            ) {
-                $document = new Document();
-                $paragraph = new Paragraph();
-                $paragraph->appendChild(new Code($value));
-                $document->appendChild($paragraph);
-                try {
-                    $written = rtrim((new CarveRenderer())->render($document), "\n");
-                    $read = (new CarveConverter())->parse('x ' . $written . " y\n")->getChildren();
-                    $children = ($read[0] ?? null) instanceof Paragraph ? $read[0]->getChildren() : [];
-                    if (count($read) === 1 && count($children) === 3 && $children[1] instanceof Code && $children[1]->getContent() === $value) {
-                        return $protect($written, $match[0]);
-                    }
-                } catch (SourceUnspellableException) {
-                }
-            }
-            if ($value === '' || str_contains($value, "\n") || str_contains($value, "\r")) {
-                $htmlCodeSourceLine = $htmlCodeLineAt($offset);
-                $diagnostic = new MigrationDiagnostic(
-                    'raw-code-fallback',
-                    'Preserved an HTML code payload as raw HTML; targets and profiles that escape or omit raw HTML change its code structure and content',
-                    'warning',
-                    'degraded',
-                    'exact',
-                    $htmlCodeSourceLine === null ? null : 'line:' . $htmlCodeSourceLine,
-                );
-
-                $html = preg_replace_callback('/[ !-\/:-@\[-`{-~\t\n]/', static function (array $character): string {
-                    if ($character[0] === "\n") {
-                        return '<!---->&#10;<!---->';
-                    }
-                    $entity = '&#' . ord($character[0]) . ';';
-
-                    return $character[0] === '@' ? $entity . '<!---->' : $entity;
-                }, str_replace(["\r\n", "\r"], "\n", $value)) ?? $value;
-
-                $token = $protect($this->verbatimHtmlInline('<code>' . $html . '</code>'), $match[0]);
-                $codeFallbacks[$token] = $diagnostic;
-
-                return $token;
-            }
-            $document = new Document();
-            $paragraph = new Paragraph();
-            $paragraph->appendChild(new Code($value));
-            $document->appendChild($paragraph);
-
-            return $protect(rtrim((new CarveRenderer())->render($document), "\n"), $match[0]);
+        $htmlCodeState = new HtmlCodeState();
+        $writeHtmlCode = function (array $match, int $offset) use ($protect, $standaloneCodeSource, $terminal, $table, &$line, $htmlCodeLineAt, $htmlCodeState, $work): ?string {
+            return $this->writeHtmlCode($match, $offset, $line, $standaloneCodeSource, $terminal, $table, $protect, $htmlCodeLineAt, $htmlCodeState, $work);
         };
         $line = preg_replace_callback(
             '/\]\(([ \t]*)</',
@@ -651,6 +258,688 @@ final class InlineStage
 
         // A backslash is literal inside an autolink, including before its
         // closing bracket. Leave that bracket available to the autolink pass.
+        $line = $this->escapeHtmlCodeAndBackslashes($line, $protect, $writeHtmlCode, $htmlCodeLineAt, $work, $terminal);
+        $line = $this->guardMarkdownSlashDelimiters($line, $isReferenceDefinition, $protected, $protect);
+        $hasProtectedEscapeBefore = static function (string $subject, int $offset) use (&$protected): bool {
+            $before = substr($subject, max(0, $offset - 32), min(32, $offset));
+
+            return preg_match('/\x00P(\d+)\x00$/', $before, $token) === 1
+                && ($protected[(int)$token[1]] ?? '') === '\\';
+        };
+        $line = $this->rewriteEditorialHtml($line, $work, $protect);
+        // Native inline tags with an exact Carve spelling. They are converted by
+        // `$htmlRules` later in this method in BOTH modes, so neither the
+        // HtmlToCarve import path nor the verbatim raw-HTML path may swallow
+        // them first - carve-js converts `<b>`/`<em>`/`<sup>`/... to Carve even
+        // when other raw HTML passes through verbatim.
+        $nativeInline = 'code|mark|ins|del|s|sup|sub|strong|b|em|i|u';
+        $line = $this->rewriteInlineHtml($line, $work, $protect, $nativeInline);
+
+        $line = preg_replace_callback('/\[\^([^[\]\n]+)\]/', function (array $match) use ($protected, $protect): string {
+            $label = $this->referenceSourceText($match[1], $protected);
+
+            return isset($this->context->importedFootnoteLabels[$label]) ? '[^' . $protect($label) . ']' : $match[0];
+        }, $line) ?? $line;
+        $line = preg_replace_callback(
+            '/&(?:#[xX][0-9A-Fa-f]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/',
+            function (array $match) use ($protect): string {
+                $decoded = $this->decodeHtmlReferenceText($match[0]);
+                if ($decoded === $match[0]) {
+                    return $match[0];
+                }
+                if ($decoded === "\r" || $decoded === "\n") {
+                    $decoded = ' ';
+                }
+
+                return $protect($this->escapeDecodedCharacterReference($decoded), $match[0]);
+            },
+            $line,
+        ) ?? $line;
+        $line = $this->dropDecodedLeadingWhitespace($line, $protected, $bareContentStart, $contentPrefix, $protect, $headingHead);
+        $line = $this->escapeMarkerRunADecodedSeparatorPromotes($line, $protected, $contentPrefix, $headingHead, $table);
+
+        $closers = [];
+        $line = $this->protectClosersOfLinksHoldingALink($line, $protected, $protect, $closers);
+
+        $line = $this->rewriteEmptyDestinations($line, $work, $protect, $unwrapEmptyDestinations);
+
+        $imageLabel = function (string $label) use (&$protected, &$protectedSources): string {
+            $alt = $this->plainAltText(substr($label, 2, -1), $protected, $protectedSources);
+
+            return '![' . (BracketScanner::rawRunCloses($alt) && AttributeParser::processEscapes($alt) === $alt
+                ? $alt : str_replace(['\\', '[', ']', '`'], ['\\\\', '\\[', '\\]', '\\`'], $alt)) . ']';
+        };
+
+        $encodeDest = fn (string $paren, bool $reference = false): ?string => $this->encodeInlineDestination($paren, $reference, $protected, $protectedSources, $table);
+
+        $protectDestination = function (string $alt, string $paren, ?string $source = null, bool $reference = false) use ($encodeDest, $protect): string {
+            $encoded = $encodeDest($paren, $reference);
+
+            $originalLabel = $source === null ? $alt : substr($source, 0, -strlen($paren));
+
+            return $encoded === null ? $originalLabel . $protect('\\(', '(') . substr($paren, 1) : $protect($alt . $encoded, $source ?? $alt . $paren);
+        };
+
+        // A bare destination can stop at whitespace even with open parentheses.
+        // The regular expression below cannot pair that shape without also
+        // accepting invalid destinations, so read its closing offset directly.
+        $line = $this->protectBareInlineDestinations($line, $imageLabel, $protectDestination);
+
+        $line = preg_replace_callback(
+            '/(!?\[(?:[^\[\]\n]|\n(?![ \t]*\n)|\[(?:[^\[\]\n]|\n(?![ \t]*\n))*\])*\])(\([ \t\n]*(?:[^()\s]|\([^()\n]*\))+[ \t\n]+(?:"(?:[^"\n]|\n(?![ \t]*\n))*"|\'(?:[^\'\n]|\n(?![ \t]*\n))*\'|\((?:[^()\n]|\n(?![ \t]*\n))*\))[ \t\n]*\))/',
+            fn (array $match): string => str_starts_with($match[1], '!')
+                ? $protectDestination($imageLabel($match[1]), $match[2], $match[1] . $match[2])
+                : $match[1] . $protectDestination('', $match[2]),
+            $line,
+        ) ?? $line;
+
+        $activeDestinationClosers = $this->destinationClosers($line);
+        $line = preg_replace_callback(
+            '/(?<=\])(\([ \t\n]*(?:[^()\s]|\([^()\n]*\))+[ \t\n]+(?:"(?:[^"\n]|\n(?![ \t]*\n))*"|\'(?:[^\'\n]|\n(?![ \t]*\n))*\'|\((?:[^()\n]|\n(?![ \t]*\n))*\))[ \t\n]*\))/',
+            static fn (array $match): string => isset($activeDestinationClosers[$match[1][1] - 1])
+                ? $protectDestination('', $match[1][0]) : $match[0][0],
+            $line,
+            -1,
+            $destinationCount,
+            PREG_OFFSET_CAPTURE,
+        ) ?? $line;
+
+        $destination = '\((?:[ \t]*\n(?![ \t]*\n))?(?:[^()\n]|\([^()\n]*\)|\n(?=[ \t]*\)))*\)';
+        $line = preg_replace_callback(
+            '/(!\[(?:[^[\]]|\[[^\]]*\])*\])(' . $destination . ')/',
+            fn (array $match): string => $protectDestination($imageLabel($match[1]), $match[2], $match[1] . $match[2]),
+            $line,
+        ) ?? $line;
+        $activeDestinationClosers = $this->destinationClosers($line);
+        $line = preg_replace_callback(
+            '/(?<=\])(' . $destination . ')/',
+            static fn (array $match): string => isset($activeDestinationClosers[$match[1][1] - 1])
+                ? $protectDestination('', $match[1][0]) : $match[0][0],
+            $line,
+            -1,
+            $destinationCount,
+            PREG_OFFSET_CAPTURE,
+        ) ?? $line;
+
+        $line = preg_replace_callback(
+            '/\[\^([^\[\]\n]+)\](?=\x00P(\d+)\x00)/',
+            static fn (array $match): string => str_starts_with($protected[(int)$match[2]] ?? '', '(')
+                ? '[' . $protect('\\^', '^') . $match[1] . ']' : $match[0],
+            $line,
+        ) ?? $line;
+
+        $chainSubject = $line;
+        $chainCursor = 0;
+        $line = preg_replace_callback(
+            '/(?<![\\\\\]])\[([^[\]\n^]+)\]\[([^[\]\n^]+)\]\[([^[\]\n^]+)\]/u',
+            function (array $match) use ($chainSubject, &$chainCursor, $protect, $protected, $protectedSources, $protectDestination): string {
+                return $this->rewriteReferenceChain($match, $chainSubject, $chainCursor, $protect, $protected, $protectedSources, $protectDestination);
+            },
+            $line,
+            flags: PREG_OFFSET_CAPTURE,
+        ) ?? $line;
+        $line = preg_replace_callback(
+            '/!\[((?:[^\[\]]|\[[^\]]*\])*)\](?:\[([^\]\n]*)\])?/',
+            function (array $match) use ($protected, $protectedSources, $protect, $protectDestination, $imageLabel, $table): string {
+                $label = ($match[2] ?? '') !== '' ? $match[2] : $match[1];
+                $target = $this->complexReferenceTarget($label, $protectedSources);
+                if ($target !== null) {
+                    return $protectDestination($imageLabel('![' . $match[1] . ']'), '(' . $target . ')', reference: true);
+                }
+                $canonical = $this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($label, $protected))] ?? null;
+                if ($table && $canonical !== null && str_contains($canonical, '|') && $this->normalizeReferenceLabel($label) !== $this->normalizeReferenceLabel($canonical)) {
+                    $canonical = null;
+                }
+                if ($canonical === null) {
+                    return $table && str_contains($match[0], '|') ? $protect(str_replace(['[', ']'], ['\\[', '\\]'], $match[0])) : $match[0];
+                }
+                if (strpbrk($canonical, '[]') !== false) {
+                    return $match[0];
+                }
+
+                return $protect($imageLabel('![' . $match[1] . ']') . '[' . ($canonical === $match[1] && preg_match('/^[\p{L}\p{N} .-]*$/u', $canonical) === 1 ? '' : $canonical) . ']');
+            },
+            $line,
+        ) ?? $line;
+        $line = preg_replace_callback('/\[\^(?=[^[\]\n]*\[(?!\^))/', fn (): string => $protect('\\[') . '^', $line) ?? $line;
+
+        $line = $this->rewriteInlineFootnotes($line, $protected, $protect, $table);
+
+        if ($table) {
+            $line = $this->rewriteTableReferences($line, $protected, $protectedSources, $protect, $writeLiteralReference);
+        }
+        [$line, $literalReferenceOpeners] = $this->protectInlineReferenceChains($line, $protected, $protectedSources, $protect);
+        $linkClosers = $this->inlineLinkClosers($line);
+        $referenceClosers = [];
+        $subject = $line;
+        $line = preg_replace_callback(
+            '/(?<=\])\[([^\]]*)\]/',
+            function (array $match) use ($subject, $protected, $protectedSources, $protect, $protectDestination, $linkClosers, &$referenceClosers, &$literalReferenceOpeners, $table, $writeLiteralReference): string {
+                return $this->rewriteReferenceLabelMatch($match, $subject, $protected, $protectedSources, $protect, $protectDestination, $linkClosers, $referenceClosers, $literalReferenceOpeners, $table, $writeLiteralReference);
+            },
+            $line,
+            flags: PREG_OFFSET_CAPTURE,
+        ) ?? $line;
+        $line = preg_replace_callback(
+            '/<([A-Za-z][A-Za-z0-9+.-]*):[^<>\s]*>/',
+            function (array $match) use ($protect, $protected, $table): string {
+                // CommonMark requires 2–32 scheme characters. Keep a Carve-only
+                // autolink literal while the surrounding Markdown still parses.
+                if (strlen($match[1]) < 2 || strlen($match[1]) > 32) {
+                    return $protect('\\<') . substr($match[0], 1);
+                }
+                $body = substr($match[0], 1, -1);
+                do {
+                    $previous = $body;
+                    $body = preg_replace_callback('/\x00P(\d+)\x00/', static fn (array $part): string => $protected[(int)$part[1]], $body) ?? $body;
+                } while ($body !== $previous);
+                if (!str_contains($body, '\\') && strpbrk($body, '`|{}^"') === false) {
+                    return $protect($match[0]);
+                }
+                $url = $table ? DestinationEncoding::destination($body, true) : $body;
+                $html = '<a href="' . htmlspecialchars($url, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '">'
+                    . htmlspecialchars($body, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</a>';
+
+                return $protect(rtrim((new HtmlToCarve())->convert($html), "\n"));
+            },
+            $line,
+        ) ?? $line;
+        $line = preg_replace_callback('/<[^>\s@]+@[^>\s]+>/', function (array $match) use ($protect, $table): string {
+            if (str_contains($match[0], "\0") || str_contains($match[0], '\\')) {
+                return $match[0];
+            }
+            if ((!$table || !str_contains($match[0], '|')) && !str_contains($match[0], '`') && !str_contains($match[0], '/')) {
+                return $protect($match[0]);
+            }
+            $body = substr($match[0], 1, -1);
+            $url = 'mailto:' . ($table ? DestinationEncoding::destination($body, true) : $body);
+            $html = '<a href="' . htmlspecialchars($url, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '">'
+                . htmlspecialchars($body, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</a>';
+
+            return $protect(rtrim((new HtmlToCarve())->convert($html), "\n"));
+        }, $line) ?? $line;
+        // A definition kept where it stands is a definition, not link text -
+        // on a nested item's marker line too, which is where fmt writes it.
+        $line = preg_replace_callback(
+            '/^(' . $definitionPrefix . ')(\[([^^\]][^\]]*)\]:\s*\S.*)$/',
+            function (array $match) use ($protect, $protected, $protectedSources, $encodeDest, $isReferenceDefinition): string {
+                if (!$isReferenceDefinition || !isset($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($match[3], $protected))])) {
+                    return $match[0];
+                }
+                $source = $this->referenceSourceText($match[2], $protectedSources);
+                if (preg_match('/^(\[(?:[^\]\\\\]|\\\\.)*\]:[ \t]*)(.*)$/s', $source, $parts) !== 1) {
+                    return $match[1] . $protect($match[2]);
+                }
+                $target = $encodeDest('(' . $parts[2] . ')', reference: true);
+
+                return $target === null ? $match[1] . $protect($match[2]) : $match[1] . $protect($parts[1] . substr($target, 1, -1), $source);
+            },
+            $line,
+        ) ?? $line;
+
+        // Carve has no shortcut reference, so a defined `[r]` is written in the
+        // full form, collapsed only where Carve's exact label match still holds.
+        if ($this->context->referenceDefinitionLabels !== [] || $this->context->complexReferenceTargets !== []) {
+            $referenceUrls = $this->plainMarkdownUrlRanges($line, $protected, $protectedSources);
+            $referenceUrlAt = 0;
+            $subject = $line;
+            // A literal closer written by protectClosersOfLinksHoldingALink() is text, not a reference tail.
+            $line = preg_replace_callback(
+                '/(!?)\[([^[\]\n^][^[\]\n]*)\]/',
+                function (array $match) use ($subject, $protected, $protectedSources, $protect, $protectDestination, $closers, $literalReferenceOpeners, $table, $isReferenceDefinition, &$referenceUrls, &$referenceUrlAt): string {
+                    return $this->rewriteShortcutReference($match, $subject, $protected, $protectedSources, $protect, $protectDestination, $closers, $literalReferenceOpeners, $table, $isReferenceDefinition, $referenceUrls, $referenceUrlAt);
+                },
+                $line,
+                flags: PREG_OFFSET_CAPTURE,
+            ) ?? $line;
+        }
+
+        $line = $this->flattenHtmlAnchorsInLinkLabels($line, $protected);
+        $line = $this->protectBareInlineUrls($line, $protected, $protectedSources, $codeTokens, $protect, $writeCodeSpan, $table);
+
+        if ($this->context->convertMath) {
+            $line = preg_replace_callback('/\$\$([^$]+)\$\$/', fn (array $match): string => $protect('$$`' . $match[1] . '`'), $line) ?? $line;
+            $line = preg_replace_callback('/\$([^$\s][^$]*[^$\s]|\S)\$(?!\d)/', function (array $match) use ($protect): string {
+                return preg_match('/^[\d.,]+$/', $match[1])
+                    ? $match[0]
+                    : $protect('$`' . $match[1] . '`');
+            }, $line) ?? $line;
+        }
+
+        if (!$this->context->convertAttributes) {
+            $line = $this->escapeAttributeBlockOpener($line);
+        }
+
+        $line = preg_replace('/ {2,}\n/', "\\\n", $line) ?? $line;
+
+        $nativeInlineTags = [];
+        $line = preg_replace_callback('/<\/?(?:' . $nativeInline . ')>/i', static function (array $match) use ($protect, &$nativeInlineTags): string {
+            $token = $protect($match[0]);
+            $nativeInlineTags[$token] = $match[0];
+
+            return $token;
+        }, $line) ?? $line;
+
+        $resolved = $this->context->resolvedCrossrefs ?? [];
+        $line = preg_replace_callback(ImportedCrossrefs::RUN, static fn (array $match): string => isset($resolved[$match[1]]) ? $match[0] : $protect($match[0]), $line) ?? $line;
+        $line = $this->escapePlainCarveInlineSyntax($line, self::HANDLED_MARKDOWN);
+        $line = $this->restoreNumericReferenceHashes($line);
+        $line = str_replace('&#', '&\\#', $line);
+
+        $line = $this->escapeLinkLabelSlashes($line, $protected);
+        $line = Emphasis::convert($line, function (): void {
+            $this->context->flattenedEmphasis = true;
+        }, null, $protected, strikethrough: true);
+
+        $line = strtr($line, $nativeInlineTags);
+
+        $line = $this->rewriteNativeInlineTags($line, $work, $protect, $hasProtectedEscapeBefore, $nativeInline);
+
+        $line = $this->escapeFinalInlineText($line, $work, $protect, $hasProtectedEscapeBefore, $table);
+
+        return $this->restoreProtectedInlineOutput($line, $work, $table);
+    }
+
+    /**
+     * @param string $paren
+     * @param array<string> $protected
+     * @param bool $table
+     */
+    private function validateInlineCodeDestination(string $paren, array $protected, bool $table): ?string
+    {
+        $inner = trim(substr($paren, 1, -1), " \t\n");
+        if (str_starts_with($inner, '<')) {
+            preg_match('/^<((?:[^>\\\\]|\\\\.)*)>/s', $inner, $pointy);
+            $end = isset($pointy[0]) ? strlen($pointy[0]) - 1 : false;
+            if ($end === false) {
+                return null;
+            }
+            $url = substr($inner, 1, $end - 1);
+            if (preg_match('/(?<!\\\\)[\r\n]/', $url) === 1) {
+                return null;
+            }
+            $rest = substr($inner, $end + 1);
+        } elseif (preg_match('/^((?:\x00P\d+\x00|[^\x00-\x20\x7f])+)([\s\S]*)$/', $inner, $matches)) {
+            $url = $matches[1];
+            $rest = $matches[2];
+        } else {
+            $url = $inner;
+            $rest = '';
+        }
+
+        if (trim($rest) !== '') {
+            if (preg_match('/^[ \t\n]+("(?:[^"\\\\]|\\\\.)*"|\'(?:[^\'\\\\]|\\\\.)*\'|\((?:[^()\\\\]|\\\\.)*\))[ \t\n]*$/s', $rest, $title) !== 1) {
+                return null;
+            }
+            $decoded = $this->decodeLinkTitle(substr($title[1], 1, -1), $protected);
+            $rest = ' ' . $this->context->importWriter->spellImportedTitle($decoded, $table);
+        }
+
+        return '(' . $this->writeMarkdownDestination($url, $protected, table: $table) . $rest . ')';
+    }
+
+    /**
+     * @return array<int, true>
+     */
+    private function destinationClosers(string $subject): array
+    {
+        $opens = [];
+        $closers = [];
+        for ($at = 0, $length = strlen($subject); $at < $length; $at++) {
+            if ($subject[$at] === '\\') {
+                $at++;
+            } elseif ($subject[$at] === '[') {
+                $opens[] = $at;
+            } elseif ($subject[$at] === ']' && $opens !== []) {
+                array_pop($opens);
+                $closers[$at] = true;
+            }
+        }
+
+        return $closers;
+    }
+
+    /**
+     * @param string $value
+     * @param \Closure(string, ?string=): string $protect
+     * @param array<string, string> $codeScalarTags
+     */
+    private function protectCodeTags(string $value, Closure $protect, array &$codeScalarTags): string
+    {
+        $written = '';
+        $opaqueEnds = [];
+        for ($at = 0, $length = strlen($value); $at < $length;) {
+            $end = $value[$at] === '<' ? $this->opaqueHtmlEnd($value, $at, $opaqueEnds) : null;
+            if ($end === null && $value[$at] === '<') {
+                $end = $this->htmlTagAt($value, $at)['end'] ?? null;
+            }
+            if (
+                $end === null && $value[$at] === '&'
+                && preg_match('/\G&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/', $value, $entity, 0, $at) === 1
+                && strpbrk($this->decodeHtmlReferenceText($entity[0]), "\r\n") !== false
+            ) {
+                $end = $at + strlen($entity[0]);
+            }
+            if ($end === null) {
+                $written .= $value[$at++];
+
+                continue;
+            }
+            $span = substr($value, $at, $end - $at);
+            $token = $protect($span);
+            $codeScalarTags[$token] = $span;
+            $written .= $token;
+            $at = $end;
+        }
+
+        return $written;
+    }
+
+    /**
+     * @param array<\MarkupCarve\Carve\Node\Node> $children
+     */
+    private function htmlCodeChildrenArePlain(array $children): bool
+    {
+        foreach ($children as $child) {
+            if (in_array($child->getType(), ['text', 'escaped_text', 'smart_punctuation', 'non_breaking_space', 'soft_break'], true)) {
+                continue;
+            }
+            $label = $child instanceof Link ? $child->getReferenceLabel() : null;
+            if ($label === null || $child->getDestination() !== null && $child->getDestination() !== '' || isset($this->context->definedReferenceLabels[$this->normalizeReferenceLabel($label)]) || !$this->htmlCodeChildrenArePlain($child->getChildren())) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @param array<int, string> $match
+     * @param int $offset
+     * @param string $line
+     * @param string $standaloneSource
+     * @param bool $terminal
+     * @param bool $table
+     * @param \Closure(string, ?string=): string $protect
+     * @param \Closure(int): ?int $lineAt
+     * @param \MarkupCarve\Carve\Converter\Markdown\HtmlCodeState $state
+     * @param \MarkupCarve\Carve\Converter\Markdown\InlineWork $work
+     */
+    private function writeHtmlCode(
+        array $match,
+        int $offset,
+        string $line,
+        string $standaloneSource,
+        bool $terminal,
+        bool $table,
+        Closure $protect,
+        Closure $lineAt,
+        HtmlCodeState $state,
+        InlineWork $work,
+    ): ?string {
+        $parts = [''];
+        for ($at = 0, $length = strlen($match[1]); $at < $length;) {
+            if ($match[1][$at] === '\\' && preg_match('/[!-\/:-@\[-`{-~]/', $match[1][$at + 1] ?? '') === 1) {
+                $parts[count($parts) - 1] .= substr($match[1], $at, 2);
+                $at += 2;
+            } elseif (substr_compare($match[1], '<!---->', $at, 7) === 0) {
+                $parts[] = '';
+                $at += 7;
+            } else {
+                $parts[count($parts) - 1] .= $match[1][$at++];
+            }
+        }
+        $slashes = 0;
+        for ($at = strlen($match[1]) - 1; $at >= 0 && $match[1][$at] === '\\'; $at--) {
+            $slashes++;
+        }
+        if ($slashes % 2 !== 0) {
+            return null;
+        }
+        if (str_contains($match[1], "\0")) {
+            return null;
+        }
+        if (strpbrk($match[1], '[]') !== false) {
+            if ($state->activeLinkOpeners === null) {
+                $state->activeLinkOpeners = [];
+                $opaqueEnds = [];
+                $state->activeLinkOpeners = $this->markdownLinkScopes(
+                    $line,
+                    $work->protectedSources,
+                    true,
+                    function (int $start) use ($line, &$opaqueEnds): ?int {
+                        return $this->opaqueHtmlEnd($line, $start, $opaqueEnds) ?? ($this->htmlTagAt($line, $start)['end'] ?? null);
+                    },
+                )['active'];
+                sort($state->activeLinkOpeners);
+            }
+            while (isset($state->activeLinkOpeners[$state->nextLinkOpener]) && $state->activeLinkOpeners[$state->nextLinkOpener] < $offset + 6) {
+                $state->nextLinkOpener++;
+            }
+            if (($state->activeLinkOpeners[$state->nextLinkOpener] ?? PHP_INT_MAX) < $offset + strlen($match[0]) - 7) {
+                return null;
+            }
+        }
+        if (strpbrk($match[1], '\\`*_~[]') !== false) {
+            if (strpbrk($match[1], '*_~') !== false) {
+                $state->unchangedByEmphasis ??= $this->htmlCodeUnchangedByEmphasis($line, $work->protected);
+                if (!isset($state->unchangedByEmphasis[$offset])) {
+                    return null;
+                }
+            }
+            $probe = (new CarveConverter())->parse('x ' . (clone $this)->convertInlineFormatting(implode('', $parts)) . "\n");
+            $paragraphs = $probe->getChildren();
+            if (count($paragraphs) !== 1 || !($paragraphs[0] instanceof Paragraph)) {
+                return null;
+            }
+            if (!$this->htmlCodeChildrenArePlain($paragraphs[0]->getChildren())) {
+                return null;
+            }
+        }
+        $decodedParts = array_map(function (string $part): string {
+            $decoded = preg_replace_callback(
+                '/\\\\([!-\/:-@\[-`{-~])|&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/',
+                fn (array $piece): string => $piece[1] ?? $this->decodeHtmlReferenceText($piece[0]),
+                $part,
+            ) ?? $part;
+
+            return str_replace(["\r\n", "\r"], "\n", $decoded);
+        }, $parts);
+        foreach ($decodedParts as $part) {
+            if (str_contains($part, '@') && BareLinks::ranges($part, null, 'email') !== []) {
+                return null;
+            }
+        }
+        $value = implode('', $decodedParts);
+        if ($this->context->nativeCodeSlot && $terminal && !$table && $standaloneSource === $match[0]) {
+            $document = new Document();
+            $paragraph = new Paragraph();
+            $paragraph->appendChild(new Code($value));
+            $document->appendChild($paragraph);
+            try {
+                $source = (new CarveRenderer())->render($document);
+                $read = (new CarveConverter())->parse($source)->getChildren();
+                $children = ($read[0] ?? null) instanceof Paragraph ? $read[0]->getChildren() : [];
+                if (count($read) === 1 && count($children) === 1 && $children[0] instanceof Code && $children[0]->getContent() === str_replace(["\r\n", "\r"], "\n", $value)) {
+                    return $protect(rtrim($source, "\n"), $match[0]);
+                }
+            } catch (SourceUnspellableException) {
+            }
+        }
+        $before = substr($line, 0, $offset);
+        // An empty code run is spellable only as an unclosed run ending its paragraph.
+        if (
+            $value === ''
+            && $terminal
+            && !$table
+            && preg_match('/(?:^|[\p{L}\p{N} \t\n.,;:?)\'"-])$/u', $before) === 1
+            && preg_match('/^[ \t]*$/', substr($line, $offset + strlen($match[0]))) === 1
+        ) {
+            return $protect('``', $match[0]);
+        }
+        // A line break in the value continues the paragraph when the caller keeps added lines.
+        if (
+            $this->context->breakableCodeSlot
+            && str_contains($value, "\n")
+            && !str_contains($value, "\r")
+            && !$table
+            && preg_match('/^[ \t]*#{1,6}(?:[ \t]|$)/', $line) !== 1
+            && preg_match('/[!$\\\\`\x00{}\]]$/', $before) !== 1
+        ) {
+            $document = new Document();
+            $paragraph = new Paragraph();
+            $paragraph->appendChild(new Code($value));
+            $document->appendChild($paragraph);
+            try {
+                $written = rtrim((new CarveRenderer())->render($document), "\n");
+                $read = (new CarveConverter())->parse('x ' . $written . " y\n")->getChildren();
+                $children = ($read[0] ?? null) instanceof Paragraph ? $read[0]->getChildren() : [];
+                if (count($read) === 1 && count($children) === 3 && $children[1] instanceof Code && $children[1]->getContent() === $value) {
+                    return $protect($written, $match[0]);
+                }
+            } catch (SourceUnspellableException) {
+            }
+        }
+        if ($value === '' || str_contains($value, "\n") || str_contains($value, "\r")) {
+            $htmlCodeSourceLine = $lineAt($offset);
+            $diagnostic = new MigrationDiagnostic(
+                'raw-code-fallback',
+                'Preserved an HTML code payload as raw HTML; targets and profiles that escape or omit raw HTML change its code structure and content',
+                'warning',
+                'degraded',
+                'exact',
+                $htmlCodeSourceLine === null ? null : 'line:' . $htmlCodeSourceLine,
+            );
+
+            $html = preg_replace_callback('/[ !-\/:-@\[-`{-~\t\n]/', static function (array $character): string {
+                if ($character[0] === "\n") {
+                    return '<!---->&#10;<!---->';
+                }
+                $entity = '&#' . ord($character[0]) . ';';
+
+                return $character[0] === '@' ? $entity . '<!---->' : $entity;
+            }, str_replace(["\r\n", "\r"], "\n", $value)) ?? $value;
+
+            $token = $protect($this->verbatimHtmlInline('<code>' . $html . '</code>'), $match[0]);
+            $work->codeFallbacks[$token] = $diagnostic;
+
+            return $token;
+        }
+        $document = new Document();
+        $paragraph = new Paragraph();
+        $paragraph->appendChild(new Code($value));
+        $document->appendChild($paragraph);
+
+        return $protect(rtrim((new CarveRenderer())->render($document), "\n"), $match[0]);
+    }
+
+    /**
+     * @param string $paren
+     * @param bool $reference
+     * @param array<string> $protected
+     * @param array<string> $protectedSources
+     * @param bool $table
+     */
+    private function encodeInlineDestination(string $paren, bool $reference, array $protected, array $protectedSources, bool $table): ?string
+    {
+        $sourceParen = $this->referenceSourceText($paren, $protectedSources);
+        if (
+            $reference ? ReferenceDefinition::read('[x]: ' . substr($sourceParen, 1, -1), 0) === null
+                : $this->markdownActivationTailEnd($sourceParen, 0) !== strlen($sourceParen) - 1
+        ) {
+            return null;
+        }
+        $paren = $sourceParen;
+        $inner = trim(substr($paren, 1, -1), " \t\n");
+        if (str_starts_with($inner, '<')) {
+            preg_match('/^<((?:[^>\\\\]|\\\\.)*)>/s', $inner, $pointy);
+            $end = isset($pointy[0]) ? strlen($pointy[0]) - 1 : false;
+            if ($end === false) {
+                return null;
+            }
+            $url = substr($inner, 1, $end - 1);
+            $pointyLine = 0;
+            $url = preg_replace_callback('/\\\\\n[ \t]*/', function (array $match) use (&$pointyLine): string {
+                $pointyLine++;
+
+                return "\\\n" . (($this->context->pointyContinuationStrip[$pointyLine] ?? false) ? '' : substr($match[0], 2));
+            }, $url) ?? $url;
+            if (preg_match('/(?<!\\\\)[\r\n]/', $url) === 1) {
+                return null;
+            }
+            $rest = substr($inner, $end + 1);
+        } elseif (preg_match('/^((?:\x00P\d+\x00|[^\x00-\x20\x7f])+)([\s\S]*)$/', $inner, $matches)) {
+            $url = $matches[1];
+            $rest = $matches[2];
+        } else {
+            $url = $inner;
+            $rest = '';
+        }
+
+        if (trim($rest) !== '') {
+            if (preg_match('/^[ \t\n]+("(?:[^"\\\\]|\\\\.)*"|\'(?:[^\'\\\\]|\\\\.)*\'|\((?:[^()\\\\]|\\\\.)*\))[ \t\n]*$/s', $rest, $title) !== 1) {
+                return null;
+            }
+            $decoded = $this->decodeMarkdownScalar($this->referenceSourceText(substr($title[1], 1, -1), $protected));
+            $rest = ' ' . $this->context->importWriter->spellImportedTitle($decoded, $table);
+        }
+
+        return '(' . $this->writeMarkdownDestination($url, originalSource: true, table: $table) . $rest . ')';
+    }
+
+    /**
+     * @param string $value
+     * @param array<string> $protected
+     * @param \Closure(string): string $preserveReferenceAutolinks
+     */
+    private function literalReferenceText(string $value, array $protected, Closure $preserveReferenceAutolinks): string
+    {
+        return implode('', array_map(function (string $part) use (&$protected, $preserveReferenceAutolinks): string {
+            if (str_starts_with($part, '<') && str_ends_with($part, '>')) {
+                return $preserveReferenceAutolinks($part);
+            }
+            if (preg_match('/^\x00P(\d+)\x00$/', $part, $token) === 1 && preg_match('/^!?`/', $protected[(int)$token[1]] ?? '') === 1) {
+                return $part;
+            }
+
+            return preg_replace('/[!-\/:-@\[-`{-~]/', '\\\\$0', $this->decodeLinkTitle($part, $protected)) ?? $part;
+        }, preg_split('/(\x00P\d+\x00|<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[a-zA-Z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>)/', $value, flags: PREG_SPLIT_DELIM_CAPTURE) ?: []));
+    }
+
+    /**
+     * @param string $value
+     * @param \Closure(string, ?string=): string $protect
+     * @param bool $table
+     */
+    private function preserveReferenceAutolinks(string $value, Closure $protect, bool $table): string
+    {
+        return preg_replace_callback('/<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[a-zA-Z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/', static function (array $match) use ($protect, $table): string {
+            $body = substr($match[0], 1, -1);
+            $prefix = preg_match('/^[A-Za-z][A-Za-z0-9+.-]{1,31}:/', $body) === 1 ? '' : 'mailto:';
+            $url = $prefix . ($table ? DestinationEncoding::destination($body, true) : $body);
+            $html = '<a href="' . htmlspecialchars($url, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '">'
+                . htmlspecialchars($body, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</a>';
+
+            return $protect(rtrim((new HtmlToCarve())->convert($html), "\n"));
+        }, $value) ?? $value;
+    }
+
+    /**
+     * @param string $line
+     * @param \Closure(string, ?string=): string $protect
+     * @param \Closure(array<int, string>, int): ?string $writeHtmlCode
+     * @param \Closure(int): ?int $lineAt
+     * @param \MarkupCarve\Carve\Converter\Markdown\InlineWork $work
+     * @param bool $terminal
+     */
+    private function escapeHtmlCodeAndBackslashes(
+        string $line,
+        Closure $protect,
+        Closure $writeHtmlCode,
+        Closure $lineAt,
+        InlineWork $work,
+        bool $terminal,
+    ): string {
         $escaped = '';
         $htmlCodeDepth = 0;
         $opaqueEnds = [];
@@ -694,7 +983,7 @@ final class InlineStage
                 if ($tag['name'] === 'code') {
                     $htmlCodeDepth = max(0, $htmlCodeDepth + ($tag['closing'] ? -1 : 1));
                     if (!$tag['closing']) {
-                        $htmlCodeSourceLine = $htmlCodeLineAt($i);
+                        $htmlCodeSourceLine = $lineAt($i);
                         $diagnostic = new MigrationDiagnostic(
                             'raw-code-fallback',
                             'Preserved HTML code markup as raw HTML; targets and profiles that escape or omit raw HTML change its code structure and content',
@@ -706,7 +995,7 @@ final class InlineStage
                     }
                     $token = $protect($this->verbatimHtmlInline($sourceTag), $sourceTag);
                     if (!$tag['closing']) {
-                        $codeFallbacks[$token] = $diagnostic;
+                        $work->codeFallbacks[$token] = $diagnostic;
                     }
                     $escaped .= $token;
                 } elseif ($htmlCodeDepth > 0 && $tag['name'] === 'br') {
@@ -724,7 +1013,18 @@ final class InlineStage
                 $i++;
             }
         }
-        $line = $escaped;
+
+        return $escaped;
+    }
+
+    /**
+     * @param string $line
+     * @param bool $isReferenceDefinition
+     * @param array<string> $protected
+     * @param \Closure(string, ?string=): string $protect
+     */
+    private function guardMarkdownSlashDelimiters(string $line, bool $isReferenceDefinition, array $protected, Closure $protect): string
+    {
         if (
             !$isReferenceDefinition && str_contains($line, '/')
             && (preg_match('/<(?:em|i)\\b/i', $line) === 1
@@ -783,21 +1083,894 @@ final class InlineStage
             }
             $line = $guarded;
         }
+
+        return $line;
+    }
+
+    /**
+     * @param string $line
+     * @param \Closure(string): string $imageLabel
+     * @param \Closure(string, string, ?string=, bool=): string $protectDestination
+     */
+    private function protectBareInlineDestinations(string $line, Closure $imageLabel, Closure $protectDestination): string
+    {
+        if (str_contains($line, '](')) {
+            $source = $line;
+            $opens = [];
+            $pieces = [];
+            $copied = 0;
+            for ($at = 0, $length = strlen($source); $at < $length; $at++) {
+                if ($source[$at] === "\0" && preg_match('/\G\x00P\d+\x00/', $source, $token, 0, $at) === 1) {
+                    $at += strlen($token[0]) - 1;
+
+                    continue;
+                }
+                if ($source[$at] === '\\') {
+                    $at++;
+
+                    continue;
+                }
+                if ($source[$at] === '[') {
+                    $opens[] = $at;
+
+                    continue;
+                }
+                if ($source[$at] !== ']' || $opens === []) {
+                    continue;
+                }
+                $open = array_pop($opens);
+                if (($source[$at + 1] ?? '') !== '(') {
+                    continue;
+                }
+                $end = $this->markdownActivationTailEnd($source, $at + 1);
+                if ($end === null || $open < $copied) {
+                    continue;
+                }
+                $paren = substr($source, $at + 1, $end - $at);
+                $image = $open > 0 && $source[$open - 1] === '!';
+                if (!$image && strpbrk($paren, " \t\n") === false) {
+                    continue;
+                }
+                $label = substr($source, $open, $at - $open + 1);
+                $start = $image ? $open - 1 : $at + 1;
+                if ($start < $copied) {
+                    continue;
+                }
+                $pieces[] = substr($source, $copied, $start - $copied);
+                $pieces[] = $image
+                    ? $protectDestination($imageLabel('!' . $label), $paren, '!' . $label . $paren)
+                    : $protectDestination('', $paren);
+                $copied = $end + 1;
+                $at = $end;
+            }
+            if ($pieces !== []) {
+                $line = implode('', $pieces) . substr($source, $copied);
+            }
+        }
+
+        return $line;
+    }
+
+    /**
+     * @param array<int, array{string, int}> $match
+     * @param string $subject
+     * @param int $cursor
+     * @param \Closure(string, ?string=): string $protect
+     * @param array<string> $protected
+     * @param array<string> $protectedSources
+     * @param \Closure(string, string, ?string=, bool=): string $protectDestination
+     */
+    private function rewriteReferenceChain(
+        array $match,
+        string $subject,
+        int &$cursor,
+        Closure $protect,
+        array $protected,
+        array $protectedSources,
+        Closure $protectDestination,
+    ): string {
+            $offset = $match[0][1];
+        while ($cursor < $offset) {
+            if ($subject[$cursor] === '<') {
+                $tag = $this->htmlTagAt($subject, $cursor);
+                if ($tag !== null) {
+                    $cursor = $tag['end'];
+
+                    continue;
+                }
+                if (preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s]+)>/', $subject, $auto, 0, $cursor) === 1) {
+                    $cursor += strlen($auto[0]);
+
+                    continue;
+                }
+            }
+            $cursor++;
+        }
+        if ($cursor > $offset) {
+            return $match[0][0];
+        }
+        if (
+                preg_match('/\G\x00P(\d+)\x00/', $subject, $tail, 0, $offset + strlen($match[0][0])) === 1
+                && str_starts_with($protected[(int)$tail[1]] ?? '', '(')
+        ) {
+            return $match[0][0];
+        }
+        [$first, $second, $third] = [$match[1][0], $match[2][0], $match[3][0]];
+        $middleTarget = $this->complexReferenceTarget($second, $protectedSources);
+        $lastTarget = $this->complexReferenceTarget($third, $protectedSources);
+        $middle = $this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($second)] ?? null;
+        $last = $this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($third)] ?? null;
+        $middleTail = $middleTarget !== null ? $protectDestination('', '(' . $middleTarget . ')', null, true) : ($middle !== null ? $protect('[' . $middle . ']') : null);
+        $lastTail = $lastTarget !== null ? $protectDestination('', '(' . $lastTarget . ')', null, true) : ($last !== null ? $protect('[' . $last . ']') : null);
+        if ($middleTail !== null) {
+            if (($subject[$offset - 1] ?? '') === '!' || ($subject[$offset + strlen($match[0][0])] ?? '') === '[') {
+                return $match[0][0];
+            }
+
+            return '[' . $first . ']' . $middleTail . '[' . $third . ']' . ($lastTail ?? '');
+        }
+        if ($lastTail !== null) {
+            return $protect('\\[' . $first . ']') . '[' . $second . ']' . $lastTail;
+        }
+
+        return $match[0][0];
+    }
+
+    /**
+     * @param array<int, array{string, int}> $match
+     * @param \Closure(string): ?string $validateCodeScalar
+     * @param \Closure(string): string $protectCodeTags
+     * @param \Closure(string, ?string=): string $protect
+     * @param string $subject
+     * @param array<int, array{int, int}> $opaqueRanges
+     * @param array<int, true> $destinationClosers
+     * @param int $cursor
+     */
+    private function protectScalarDestinationMatch(
+        array $match,
+        Closure $validateCodeScalar,
+        Closure $protectCodeTags,
+        Closure $protect,
+        string $subject,
+        array $opaqueRanges,
+        array $destinationClosers,
+        int &$cursor,
+    ): string {
+            $start = $match[0][1];
+        while (isset($opaqueRanges[$cursor]) && $opaqueRanges[$cursor][1] <= $start) {
+            $cursor++;
+        }
+        if (isset($opaqueRanges[$cursor]) && $opaqueRanges[$cursor][0] <= $start) {
+            return $match[0][0];
+        }
+        $match = array_map(static fn (array $capture): string => $capture[0], $match);
+        if (!isset($destinationClosers[$start + strlen($match[1]) - 1])) {
+            return $match[0];
+        }
+        $slashes = 0;
+        for ($at = $start - 1; $at >= 0 && $subject[$at] === '\\'; $at--) {
+            $slashes++;
+        }
+        $closingSlashes = 0;
+        for ($at = strlen($match[1]) - 2; $at >= 0 && $match[1][$at] === '\\'; $at--) {
+            $closingSlashes++;
+        }
+        if (($match[1][0] === '[' && $slashes % 2 !== 0) || $closingSlashes % 2 !== 0) {
+            return $match[0];
+        }
+        if ($validateCodeScalar($match[2]) === null) {
+            return preg_match('/<\/?code\b/i', $match[2]) === 1
+                ? $match[1] . $protect('\\(', '(') . substr($match[2], 1) : $match[0];
+        }
+        if (!str_starts_with($match[1], '!') && preg_match_all('/\[[^\[\]\n]*\](\([^()\n]*\))/', $match[1], $nestedDestinations) !== false) {
+            foreach ($nestedDestinations[1] as $destination) {
+                if ($validateCodeScalar($destination) !== null) {
+                    return $match[0];
+                }
+            }
+        }
+        $label = str_starts_with($match[1], '!') && $slashes % 2 === 0 ? $protectCodeTags($match[1]) : $match[1];
+
+        return $label . $protectCodeTags($match[2]);
+    }
+
+    /**
+     * @param array<int, array{string, int}> $match
+     * @param string $subject
+     * @param array<string> $protected
+     * @param array<string> $protectedSources
+     * @param \Closure(string, ?string=): string $protect
+     * @param \Closure(string, string, ?string=, bool=): string $protectDestination
+     * @param array<int, int> $linkClosers
+     * @param array<int, true> $referenceClosers
+     * @param array<string, true> $literalReferenceOpeners
+     * @param bool $table
+     * @param \Closure(string): string $writeLiteralReference
+     */
+    private function rewriteReferenceLabelMatch(
+        array $match,
+        string $subject,
+        array $protected,
+        array $protectedSources,
+        Closure $protect,
+        Closure $protectDestination,
+        array $linkClosers,
+        array &$referenceClosers,
+        array &$literalReferenceOpeners,
+        bool $table,
+        Closure $writeLiteralReference,
+    ): string {
+            $reference = $match[1][0];
+        if (str_starts_with($reference, '^')) {
+            return $protect($match[0][0]);
+        }
+        $offset = $match[0][1];
+        if (!isset($linkClosers[$offset - 1]) || isset($referenceClosers[$offset - 1])) {
+            return $match[0][0];
+        }
+        $referenceClosers[$offset + strlen($match[0][0]) - 1] = true;
+        $labelStart = $reference === '' ? strrpos(substr($subject, 0, max(0, $offset - 1)), '[') : false;
+        $preceding = $labelStart === false ? '' : substr($subject, $labelStart + 1, $offset - $labelStart - 2);
+        $label = $reference !== '' ? $reference : (strpbrk($preceding, "]\n") === false ? $preceding : null);
+        $target = $label !== null ? $this->complexReferenceTarget($label, $protectedSources) : null;
+        if ($target !== null) {
+            return $protectDestination('', '(' . $target . ')', null, true);
+        }
+        $canonical = $label !== null && ($reference === '' || strpbrk($label, "\\&\0") === false)
+                ? ($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($label, $protected))] ?? null)
+                : null;
+        if ($table && $canonical !== null && str_contains($canonical, '|') && $this->normalizeReferenceLabel($label) !== $this->normalizeReferenceLabel($canonical)) {
+            $canonical = null;
+        }
+        $firstStart = $linkClosers[$offset - 1];
+        $firstLabel = substr($subject, $firstStart + 1, $offset - $firstStart - 2);
+        $literal = $this->decodeLinkTitle($reference, $protected);
+        $raw = $reference;
+        $protectedCount = count($protected);
+        for ($pass = 0; $pass < $protectedCount; $pass++) {
+            $restored = preg_replace_callback('/\x00P(\d+)\x00/', static fn (array $part): string => $protected[(int)$part[1]] ?? $part[0], $raw) ?? $raw;
+            if ($restored === $raw) {
+                break;
+            }
+            $raw = $restored;
+        }
+        if (
+                $canonical === null && preg_match('/\\\\[!*]/', $raw) === 1 && $literal !== $reference
+                && $this->normalizeReferenceLabel($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($literal)] ?? '') !== $this->normalizeReferenceLabel($raw)
+        ) {
+            $firstStart = $linkClosers[$offset - 1];
+            $firstLabel = substr($subject, $firstStart + 1, $offset - $firstStart - 2);
+            if (!isset($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($firstLabel, $protected))])) {
+                return $protect('\\[' . $writeLiteralReference($reference) . '\\]');
+            }
+        }
+        if ($canonical === null && str_contains($raw, '|')) {
+            return $protect('\\[' . $writeLiteralReference($reference) . '\\]');
+        }
+        $definedReference = isset($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($literal)])
+                || isset($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->referenceSourceText($reference, $protectedSources))]);
+        $end = $offset + strlen($match[0][0]);
+        $inlineTail = preg_match('/\G\x00P(\d+)\x00/', $subject, $next, 0, $end) === 1
+                && str_starts_with($protected[(int)$next[1]] ?? '', '(');
+        if ($canonical === null && !$definedReference && !$inlineTail && preg_match('/[\x00*_`\\\\<&~"\'=^]/', $firstLabel . $reference) === 1) {
+            $opener = $protect('\\[', '[');
+            $literalReferenceOpeners[$opener] = true;
+
+            return $opener . $reference . $protect('\\]', ']');
+        }
+        $collapsed = $reference === '' && $label === $canonical && preg_match('/^[\p{L}\p{N} .-]*$/u', $label ?? '') === 1
+                && preg_match('/(?:\.{3,}|--)/', $label ?? '') !== 1;
+
+        return $protect($canonical === null || strpbrk($canonical, '[]') !== false || $collapsed ? $match[0][0] : '[' . $canonical . ']');
+    }
+
+    /**
+     * @param array<int, array{string, int}> $match
+     * @param string $subject
+     * @param array<string> $protected
+     * @param array<string> $protectedSources
+     * @param \Closure(string, ?string=): string $protect
+     * @param \Closure(string, string, ?string=, bool=): string $protectDestination
+     * @param array<int, true> $closers
+     * @param array<string, true> $literalReferenceOpeners
+     * @param bool $table
+     * @param bool $isReferenceDefinition
+     * @param array<int, array{start:int, end:int}> $referenceUrls
+     * @param int $referenceUrlAt
+     */
+    private function rewriteShortcutReference(
+        array $match,
+        string $subject,
+        array $protected,
+        array $protectedSources,
+        Closure $protect,
+        Closure $protectDestination,
+        array $closers,
+        array $literalReferenceOpeners,
+        bool $table,
+        bool $isReferenceDefinition,
+        array &$referenceUrls,
+        int &$referenceUrlAt,
+    ): string {
+                $offset = $match[0][1];
+        while (isset($referenceUrls[$referenceUrlAt]) && $referenceUrls[$referenceUrlAt]['end'] <= $offset) {
+            $referenceUrlAt++;
+        }
+        $url = $referenceUrls[$referenceUrlAt] ?? null;
+        if ($url !== null && $offset >= $url['start'] && $offset < $url['end']) {
+            return $match[0][0];
+        }
+        $label = $match[2][0];
+        $end = $match[0][1] + strlen($match[0][0]);
+        if (preg_match('/\G\x00P(\d+)\x00/', $subject, $next, 0, $end) === 1 && !isset($closers[(int)$next[1]])) {
+            $tail = $protectedSources[(int)$next[1]] ?? '';
+            if (isset($literalReferenceOpeners[$next[0]]) || str_starts_with($tail, '(') && ($protected[(int)$next[1]] ?? '') !== '\\(' || str_starts_with($tail, '{title=') || preg_match('/^\[[^\]]*\]$/', $tail) === 1) {
+                return $match[0][0];
+            }
+        }
+        if ($isReferenceDefinition && ($subject[$end] ?? '') === ':' && preg_match('/^[ \t>]*' . self::DEFINITION_MARKER . '$/', substr($subject, 0, $match[0][1])) === 1) {
+            return $match[0][0];
+        }
+                // A task checkbox, whose label the reader never resolves.
+        if (($this->cmarkReadsTaskCheckbox)($subject, $match[0][1])) {
+            return $match[0][0];
+        }
+        $target = $this->complexReferenceTarget($label, $protectedSources);
+        $rawLabel = $this->referenceSourceText($label, $protectedSources);
+        $definition = preg_match('/&(?:#[xX][0-9A-Fa-f]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/', $rawLabel) === 1
+                    && !isset($this->context->authoredReferenceLabelKeys[$this->normalizeReferenceLabel($rawLabel)])
+                    ? null
+                    : ($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($label, $protectedSources))] ?? null);
+        if ($url !== null && $offset < $url['start'] && ($target !== null || $definition !== null)) {
+            for ($at = $referenceUrlAt; isset($referenceUrls[$at]) && $referenceUrls[$at]['start'] < $end; $at++) {
+                $referenceUrls[$at]['end'] = min($referenceUrls[$at]['end'], $end);
+            }
+        }
+        if ($target !== null) {
+            return $match[1][0] . '[' . $label . ']' . $protectDestination('', '(' . $target . ')', null, true);
+        }
+        if ($table && str_contains($label, '|') && ($definition === null || $this->normalizeReferenceLabel($definition) !== $this->normalizeReferenceLabel($label))) {
+            return $protect(str_replace(['[', ']'], ['\\[', '\\]'], $match[0][0]));
+        }
+        if ($definition === null) {
+            return $match[0][0];
+        }
+
+        return $match[1][0] . '[' . $label . ']'
+                    . ($definition === $label && preg_match('/^[\p{L}\p{N} .-]*$/u', $label) === 1 && preg_match('/(?:\.{3,}|--)/', $label) !== 1 ? '[]' : $protect('[' . $definition . ']'));
+    }
+
+    /**
+     * @param string $line
+     * @param array<string> $protected
+     */
+    private function flattenHtmlAnchorsInLinkLabels(string $line, array $protected): string
+    {
+        if (!str_contains($line, '[') || !str_contains($line, "\x00P")) {
+            return $line;
+        }
+        $removed = [];
+        foreach (Emphasis::linkLabelRanges($line, $protected) as $range) {
+            $openings = [];
+            preg_match_all('/\x00P(\d+)\x00/', substr($line, $range['start'], $range['end'] - $range['start']), $tokens, PREG_OFFSET_CAPTURE);
+            foreach ($tokens[0] as $index => $token) {
+                $span = $protected[(int)$tokens[1][$index][0]] ?? '';
+                $fenceLength = strspn($span, '`');
+                if ($fenceLength === 0) {
+                    continue;
+                }
+                $fence = str_repeat('`', $fenceLength);
+                if (!str_ends_with($span, $fence . '{=html}')) {
+                    continue;
+                }
+                $html = substr($span, $fenceLength, -$fenceLength - strlen('{=html}'));
+                $tag = $this->htmlTagAt($html, 0);
+                if ($tag === null || $tag['name'] !== 'a' || $tag['end'] !== strlen($html)) {
+                    continue;
+                }
+                $offset = $range['start'] + $token[1];
+                if (!$tag['closing'] && !str_ends_with($html, '/>')) {
+                    $openings[] = $offset;
+                } elseif ($tag['closing'] && $openings !== []) {
+                    $removed[array_pop($openings)] = true;
+                    $removed[$offset] = true;
+                    $this->context->flattenedAnchorDiagnostics[] = new MigrationDiagnostic(
+                        'structure-unspellable',
+                        'Flattened an HTML link inside a Markdown link label; its text was kept',
+                        'warning',
+                        'dropped',
+                        'exact',
+                        $this->context->inlineRunSourceLine === null ? null : 'line:' . $this->context->inlineRunSourceLine,
+                    );
+                }
+            }
+        }
+        if ($removed === []) {
+            return $line;
+        }
+
+        return preg_replace_callback('/\x00P\d+\x00/', static fn (array $match): string => isset($removed[$match[0][1]]) ? '' : $match[0][0], $line, flags: PREG_OFFSET_CAPTURE) ?? $line;
+    }
+
+    /**
+     * @param string $line
+     * @param array<string> $protected
+     * @param array<string> $protectedSources
+     * @param array<string, string> $codeTokens
+     * @param \Closure(string, ?string=): string $protect
+     * @param \Closure(string, int=, ?string=): string $writeCodeSpan
+     * @param bool $table
+     */
+    private function protectBareInlineUrls(
+        string $line,
+        array $protected,
+        array $protectedSources,
+        array $codeTokens,
+        Closure $protect,
+        Closure $writeCodeSpan,
+        bool $table,
+    ): string {
+        if (str_contains($line, ':') || str_contains($line, 'www.')) {
+            $labelRanges = Emphasis::linkLabelRanges($line, $protected);
+            $labelAt = $urlCursor = 0;
+            $protectedUrls = '';
+            $reparseCode = false;
+            foreach (
+                BareLinks::ranges($line, function (string $token) use ($protected, $protectedSources): string|array|null {
+                    $index = (int)substr($token, 2, -1);
+
+                    return $this->markdownUrlTokenSource($index, $protected, $protectedSources);
+                }, 'url') as $candidate
+            ) {
+                $offset = $candidate['start'];
+                while (isset($labelRanges[$labelAt]) && $labelRanges[$labelAt]['end'] <= $offset) {
+                    $labelAt++;
+                }
+                $label = $labelRanges[$labelAt] ?? null;
+                if ($label !== null && $offset >= $label['start'] && $offset < $label['end']) {
+                    continue;
+                }
+                $body = $candidate['body'] ?? substr($line, $offset, $candidate['end'] - $offset);
+                $href = $candidate['prefix'] . $body;
+                $document = new Document();
+                $paragraph = new Paragraph();
+                $link = new Link($href);
+                foreach (preg_split('/([\[\]])/', $body, flags: PREG_SPLIT_DELIM_CAPTURE) ?: [] as $piece) {
+                    if ($piece !== '') {
+                        $link->appendChild(new Text($piece));
+                    }
+                }
+                $paragraph->appendChild($link);
+                $document->appendChild($paragraph);
+                $written = rtrim((new CarveRenderer())->render($document), "\n");
+                if ($table) {
+                    $written = ($this->escapeTablePipes)($written);
+                }
+                preg_match_all('/\x00P\d+\x00/', substr($line, $offset, $candidate['end'] - $offset), $consumedTokens);
+                foreach ($consumedTokens[0] as $token) {
+                    if (isset($codeTokens[$token])) {
+                        $reparseCode = true;
+                    }
+                }
+                $protectedUrls .= $this->guardBareLinkPrefix(substr($line, $urlCursor, $offset - $urlCursor), $protect) . $protect($written) . ($candidate['tail'] ?? '');
+                $urlCursor = $candidate['end'];
+            }
+            $line = $protectedUrls . substr($line, $urlCursor);
+            if ($reparseCode) {
+                $line = preg_replace_callback('/\x00P\d+\x00/', static fn (array $token): string => $codeTokens[$token[0]] ?? $token[0], $line) ?? $line;
+                $line = $this->protectCodeSpans($line, $writeCodeSpan);
+            }
+        }
+
+        return $line;
+    }
+
+    /**
+     * @return array<int, int>
+     */
+    private function inlineLinkClosers(string $line): array
+    {
+        $linkClosers = [];
+        $openLabels = [];
+        for ($at = 0, $length = strlen($line); $at < $length; $at++) {
+            if ($this->context->convertMath && $line[$at] === '$' && preg_match('/\G(?:\$\$[^$]+\$\$|\$(?:[^$\s][^$]*[^$\s]|\S)\$(?!\d))/', $line, $math, 0, $at) === 1) {
+                $at += strlen($math[0]) - 1;
+
+                continue;
+            }
+            if (($line[$at] === '<' || ($line[$at] === 'h' && $openLabels === [])) && preg_match('~\G(?:<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*>|https?://[^\s<>`\x00]+)~', $line, $url, 0, $at) === 1) {
+                $at += strlen($url[0]) - 1;
+
+                continue;
+            }
+            if ($line[$at] === '[') {
+                $openLabels[] = $at;
+            } elseif ($line[$at] === ']' && $openLabels !== []) {
+                $open = array_pop($openLabels);
+                if (($line[$open + 1] ?? '') !== '^') {
+                    $linkClosers[$at] = $open;
+                }
+            }
+        }
+
+        return $linkClosers;
+    }
+
+    /**
+     * @param string $line
+     * @param array<string> $protected
+     * @param array<string> $protectedSources
+     * @param \Closure(string, ?string=): string $protect
+     *
+     * @return array{string, array<string, true>}
+     */
+    private function protectInlineReferenceChains(string $line, array $protected, array $protectedSources, Closure $protect): array
+    {
+        $literalReferenceOpeners = [];
+        if (str_contains($line, '][') && preg_match('/\]\[[^\[\]\n]+\]\x00P\d+\x00/', $line) === 1) {
+            $inlineChainMath = [];
+            if ($this->context->convertMath && str_contains($line, '$')) {
+                preg_match_all('/\$\$[^$]+\$\$|\$(?:[^$\s][^$]*[^$\s]|\S)\$(?!\d)/', $line, $mathRanges, PREG_OFFSET_CAPTURE);
+                foreach ($mathRanges[0] as [$body, $start]) {
+                    $inlineChainMath[] = [$start, $start + strlen($body)];
+                }
+            }
+            $resolvedReferenceTailOpeners = [];
+            $referenceScopes = $this->markdownLinkScopes($line, $protected, scopeOnly: true)['active'];
+            for ($at = 1, $count = count($referenceScopes); $at < $count; $at += 2) {
+                $tailAt = $referenceScopes[$at] + 1;
+                if (($line[$tailAt] ?? '') === '[') {
+                    $resolvedReferenceTailOpeners[$tailAt] = true;
+                }
+            }
+            $inlineChainUrls = $this->plainMarkdownUrlRanges($line, $protected, $protectedSources);
+            $inlineChainMathAt = 0;
+            $inlineChainUrlAt = 0;
+            $line = preg_replace_callback(
+                '/(?<!\\\\)\[((?!\^)[^\[\]\n]+)\]\[([^\[\]\n]+)\](?=\x00P(\d+)\x00)/',
+                function (array $match) use ($inlineChainUrls, $inlineChainMath, &$inlineChainMathAt, &$inlineChainUrlAt, $resolvedReferenceTailOpeners, $protected, $protectedSources, $protect, &$literalReferenceOpeners): string {
+                    $offset = $match[0][1];
+                    if (isset($resolvedReferenceTailOpeners[$offset])) {
+                        return $match[0][0];
+                    }
+                    while (isset($inlineChainMath[$inlineChainMathAt]) && $inlineChainMath[$inlineChainMathAt][1] <= $offset) {
+                        $inlineChainMathAt++;
+                    }
+                    if (isset($inlineChainMath[$inlineChainMathAt]) && $inlineChainMath[$inlineChainMathAt][0] <= $offset) {
+                        return $match[0][0];
+                    }
+                    while (isset($inlineChainUrls[$inlineChainUrlAt]) && $inlineChainUrls[$inlineChainUrlAt]['end'] <= $offset) {
+                        $inlineChainUrlAt++;
+                    }
+                    if (isset($inlineChainUrls[$inlineChainUrlAt]) && $inlineChainUrls[$inlineChainUrlAt]['start'] <= $offset) {
+                        return $match[0][0];
+                    }
+                    $tail = $protected[(int)$match[3][0]] ?? '';
+                    $label = $match[2][0];
+                    $defined = isset($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($label, $protected))])
+                        || $this->complexReferenceTarget($label, $protectedSources) !== null;
+                    if (!str_starts_with($tail, '(') || $defined) {
+                        return $match[0][0];
+                    }
+
+                    $opener = $protect('\\[', '[');
+                    $literalReferenceOpeners[$opener] = true;
+
+                    return $opener . $match[1][0] . $protect('\\]', ']') . '[' . $label . ']';
+                },
+                $line,
+                flags: PREG_OFFSET_CAPTURE,
+            ) ?? $line;
+        }
+
+        return [$line, $literalReferenceOpeners];
+    }
+
+    /**
+     * @param string $line
+     * @param array<string> $protected
+     * @param \Closure(string, ?string=): string $protect
+     * @param bool $table
+     */
+    private function rewriteInlineFootnotes(string $line, array $protected, Closure $protect, bool $table): string
+    {
+        $footnoteSource = $line;
+        $footnoteCursor = 0;
+        $line = preg_replace_callback('/\[\^([^[\]\n]+)\]/', function (array $match) use ($protected, $protect, $table, $footnoteSource, &$footnoteCursor): string {
+            $offset = $match[0][1];
+            while ($footnoteCursor < $offset) {
+                if ($footnoteSource[$footnoteCursor] === '<') {
+                    $tag = $this->htmlTagAt($footnoteSource, $footnoteCursor);
+                    if ($tag !== null) {
+                        $footnoteCursor = $tag['end'];
+
+                        continue;
+                    }
+                    if (preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s]+)>/', $footnoteSource, $auto, 0, $footnoteCursor) === 1) {
+                        $footnoteCursor += strlen($auto[0]);
+
+                        continue;
+                    }
+                }
+                $footnoteCursor++;
+            }
+            if ($footnoteCursor > $offset) {
+                return $match[0][0];
+            }
+            $label = $this->referenceSourceText($match[1][0], $protected);
+            $renamed = $this->context->importedFootnoteLabels[$label] ?? null;
+
+            return $renamed === null
+                ? ($table && str_contains($label, '|') ? $protect(str_replace(['[', ']'], ['\\[', '\\]'], $match[0][0])) : $match[0][0])
+                : '[^' . $renamed . ']';
+        }, $line, flags: PREG_OFFSET_CAPTURE) ?? $line;
+
+        return $line;
+    }
+
+    /**
+     * @param string $line
+     * @param array<string> $protected
+     * @param array<string> $protectedSources
+     * @param \Closure(string, ?string=): string $protect
+     * @param \Closure(string): string $writeLiteralReference
+     */
+    private function rewriteTableReferences(string $line, array $protected, array $protectedSources, Closure $protect, Closure $writeLiteralReference): string
+    {
+            $line = preg_replace_callback('/(?<!\\\\)\[([^[\]\n^]+)\]\[([^[\]\n]+)\]/', function (array $match) use ($protected, $protectedSources, $protect, $writeLiteralReference): string {
+                if (!str_contains($match[1], '|') || $this->complexReferenceTarget($match[2], $protectedSources) !== null) {
+                    return $match[0];
+                }
+                $canonical = $this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($match[2], $protected))] ?? null;
+                if ($canonical !== null && (!str_contains($canonical, '|') || $this->normalizeReferenceLabel($canonical) === $this->normalizeReferenceLabel($match[2]))) {
+                    return $match[0];
+                }
+
+                return $protect($writeLiteralReference($match[0]));
+            }, $line) ?? $line;
+        $line = preg_replace_callback(
+            '/(?<!\\\\)(!?)\[([^[\]\n^][^[\]\n]*)\]\[\]/',
+            function (array $match) use ($protected, $protectedSources, $protect, $writeLiteralReference): string {
+                if (!str_contains($match[2], '|') || $this->complexReferenceTarget($match[2], $protectedSources) !== null) {
+                    return $match[0];
+                }
+                $canonical = $this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($match[2], $protected))] ?? null;
+                if ($canonical !== null && $this->normalizeReferenceLabel($canonical) === $this->normalizeReferenceLabel($match[2])) {
+                    return $match[0];
+                }
+
+                return $protect($writeLiteralReference($match[0]));
+            },
+            $line,
+        ) ?? $line;
+
+        return $line;
+    }
+
+    /**
+     * @param string $before
+     * @param \Closure(string, ?string=): string $protect
+     */
+    private function guardBareLinkPrefix(string $before, Closure $protect): string
+    {
+        if ($before === '') {
+            return $before;
+        }
+        $last = $before[strlen($before) - 1];
+        if ($last === ']') {
+            $depth = 1;
+            $matchedLabel = false;
+            for ($open = strlen($before) - 2; $open >= 0; $open--) {
+                if ($before[$open] !== '[' && $before[$open] !== ']') {
+                    continue;
+                }
+                $slashes = 0;
+                for ($escape = $open - 1; $escape >= 0 && $before[$escape] === '\\'; $escape--) {
+                    $slashes++;
+                }
+                if ($slashes % 2 !== 0) {
+                    continue;
+                }
+                $depth += $before[$open] === '[' ? -1 : 1;
+                if ($depth === 0) {
+                    $matchedLabel = true;
+                    $label = substr($before, $open + 1, strlen($before) - $open - 2);
+                    $key = $this->normalizeReferenceLabel($this->decodeLinkTitle($label));
+                    $canonical = $this->context->referenceDefinitionLabels[$key] ?? null;
+                    if (
+                        ($canonical !== null && $this->normalizeReferenceLabel($canonical) === $this->normalizeReferenceLabel($label))
+                        || isset($this->context->emptyDestinationLabels[$key])
+                    ) {
+                        return $before;
+                    }
+
+                    break;
+                }
+            }
+            if (!$matchedLabel) {
+                return $before;
+            }
+        }
+        if (!in_array($last, ['!', '^', ']', '\\'], true)) {
+            return $before;
+        }
+        $at = strlen($before) - ($last === '\\' ? 1 : 2);
+        while ($at >= 0 && $before[$at] === '\\') {
+            $at--;
+        }
+        $source = substr($before, $at + 1);
+        $slashes = strlen($source) - ($last === '\\' ? 0 : 1);
+        $written = $last === '\\'
+            ? str_repeat('\\', 2 * intdiv($slashes + 1, 2))
+            : str_repeat('\\', 2 * intdiv($slashes, 2)) . '\\' . $last;
+
+        return substr($before, 0, $at + 1) . $protect($written, $source);
+    }
+
+    /**
+     * @param string $sourceInput
+     * @param \Closure(string, ?string=): string $protect
+     * @param bool $table
+     */
+    private function protectBareLinks(string $sourceInput, Closure $protect, bool $table): string
+    {
+        $cursor = 0;
+        $captured = '';
+        $rawOpaqueEnds = [];
+        $rawUrls = BareLinks::rawUrls($sourceInput, function (int $at) use ($sourceInput, &$rawOpaqueEnds): ?int {
+            $end = $this->opaqueHtmlEnd($sourceInput, $at, $rawOpaqueEnds) ?? ($this->htmlTagAt($sourceInput, $at)['end'] ?? null);
+            if ($end !== null) {
+                return $end;
+            }
+            if (preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[A-Za-z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[A-Za-z0-9.-]+)>/', $sourceInput, $angle, 0, $at) === 1) {
+                return $at + strlen($angle[0]);
+            }
+
+            return null;
+        }, fn (int $at): ?int => $this->markdownActivationTailEnd($sourceInput, $at));
+        foreach ($rawUrls as $candidate) {
+            $body = substr($sourceInput, $candidate['start'], $candidate['end'] - $candidate['start']);
+            $href = $candidate['prefix'] . $body;
+            $document = new Document();
+            $paragraph = new Paragraph();
+            $link = new Link($href);
+            foreach (preg_split('/([\[\]])/', $body, flags: PREG_SPLIT_DELIM_CAPTURE) ?: [] as $piece) {
+                if ($piece !== '') {
+                    $link->appendChild(new Text($piece));
+                }
+            }
+            $paragraph->appendChild($link);
+            $document->appendChild($paragraph);
+            $written = rtrim((new CarveRenderer())->render($document), "\n");
+            if (preg_match('/\[[^]]+\]\([^)]*$/', $body) === 1) {
+                $destinationAt = strrpos($written, '](');
+                if ($destinationAt !== false) {
+                    $label = substr($written, 0, $destinationAt);
+                    $unclosedAt = strrpos($label, ']\\(');
+                    $bareAt = strrpos($label, '](');
+                    if ($unclosedAt !== false && ($bareAt === false || $bareAt < $unclosedAt)) {
+                        $written = substr_replace($label, '](', $unclosedAt, 3) . substr($written, $destinationAt);
+                    }
+                }
+            }
+            if ($table) {
+                $written = ($this->escapeTablePipes)($written);
+            }
+            $captured .= $this->guardBareLinkPrefix(substr($sourceInput, $cursor, $candidate['start'] - $cursor), $protect) . $protect($written, $body);
+            $cursor = $candidate['end'];
+        }
+
+        return ($this->escapeCarveOnlyMarker)($captured . substr($sourceInput, $cursor));
+    }
+
+    /**
+     * @param string $line
+     * @param \MarkupCarve\Carve\Converter\Markdown\InlineWork $work
+     * @param \Closure(string, ?string=): string $protect
+     * @param bool $unwrapEmptyDestinations
+     */
+    private function rewriteEmptyDestinations(string $line, InlineWork $work, Closure $protect, bool $unwrapEmptyDestinations): string
+    {
+        $protected =&$work->protected;
+        // CommonMark links an empty destination; Carve reads `[t]()` as literal
+        // text, so a link is written as its text and an image as its alt text
+        // (markup-carve/carve#2069).
+        $label = '(?<label>(?:[^[\]\n]|(?<nest>\[(?:[^[\]\n]|(?&nest))*\]))*)';
+        $boundarySubject = null;
+        $autolinkRanges = [];
+        $unwrap = function (array $match, string $title, string $subject, bool $hasTitle = false) use ($protected, $protect, $unwrapEmptyDestinations, &$boundarySubject, &$autolinkRanges): string {
+            if (!$unwrapEmptyDestinations) {
+                return $match[0][0];
+            }
+            if ($boundarySubject !== $subject) {
+                $boundarySubject = $subject;
+                $autolinkRanges = [];
+                $autolinks = [];
+                preg_match_all('/<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[a-zA-Z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/', $subject, $autolinks, PREG_OFFSET_CAPTURE);
+                foreach ($autolinks[0] as [$text, $offset]) {
+                    $autolinkRanges[] = [$offset, $offset + strlen($text)];
+                }
+            }
+            foreach ($autolinkRanges as [$start, $end]) {
+                if ($match[0][1] > $start && $match[0][1] < $end) {
+                    return $match[0][0];
+                }
+            }
+
+            return $this->unwrapEmptyDestination(
+                $match['label'][0],
+                $match[0][0][0] === '!',
+                $title,
+                substr($subject, 0, $match[0][1]),
+                $protected,
+                $protect,
+                $hasTitle,
+            );
+        };
+        if ($this->context->emptyDestinationLabels !== []) {
+            $unwrapReference = function (array $match, string $reference, string $subject) use ($protected, $unwrap): string {
+                $key = $this->normalizeReferenceLabel($this->decodeLinkTitle($reference, $protected));
+                if (!isset($this->context->emptyDestinationLabels[$key])) {
+                    return $match[0][0];
+                }
+
+                $definition = $this->context->emptyDestinationLabels[$key];
+
+                return $unwrap($match, $definition['title'], $subject, $definition['hasTitle']);
+            };
+            $subject = $line;
+            $line = preg_replace_callback(
+                '/!?\[' . $label . '\](?:\[\]|\[(?<reference>[^[\]\n]+)\])/',
+                fn (array $match): string => $unwrapReference($match, isset($match['reference']) && $match['reference'][1] >= 0 ? $match['reference'][0] : $match['label'][0], $subject),
+                $line,
+                flags: PREG_OFFSET_CAPTURE,
+            ) ?? $line;
+            $subject = $line;
+            $line = preg_replace_callback(
+                '/!?\[(?<label>[^[\]\n]+)\](?![[(:])/',
+                fn (array $match): string => $unwrapReference($match, $match['label'][0], $subject),
+                $line,
+                flags: PREG_OFFSET_CAPTURE,
+            ) ?? $line;
+        }
+        $subject = $line;
+        $line = preg_replace_callback(
+            '/!?\[' . $label . '\]\([ \t]*(?:<>(?:[ \t]+(?<title>"[^"\n]*"|\'[^\'\n]*\'|\([^()\n]*\)))?[ \t]*)?\)/',
+            fn (array $match): string => $unwrap(
+                $match,
+                isset($match['title']) && $match['title'][1] >= 0 ? $this->decodeLinkTitle(substr($match['title'][0], 1, -1), $protected) : '',
+                $subject,
+                isset($match['title']) && $match['title'][1] >= 0,
+            ),
+            $line,
+            flags: PREG_OFFSET_CAPTURE,
+        ) ?? $line;
+
+        return $line;
+    }
+
+    /**
+     * Rewrite editorial and abbreviation tags before general HTML handling.
+     *
+     * @param string $line
+     * @param \MarkupCarve\Carve\Converter\Markdown\InlineWork $work
+     * @param \Closure(string, ?string=): string $protect
+     */
+    private function rewriteEditorialHtml(string $line, InlineWork $work, Closure $protect): string
+    {
+        if (!str_contains($line, '<')) {
+            return $line;
+        }
+        $protectedSources = $work->protectedSources;
         // PART 11 §8c writes two constructs with no Markdown delimiter spelling
         // as an ATTRIBUTE-BEARING inline tag: an abbreviation as
         // `<abbr title="...">` and an editorial comment as
-        // `<span class="critic-comment">`. `$htmlRules` below excludes
+        // `<span class="critic-comment">`. Later native-tag rules exclude
         // attribute-bearing tags because migrating one would drop its
         // attributes - the Carve construct carries them here, so nothing drops
         // and the exclusion does not apply (carve#2838). The match is on the
-        // shape §8c emits and refuses anything wider, falling back to the raw
-        // span the rest of this method would otherwise write.
-        $hasProtectedEscapeBefore = static function (string $subject, int $offset) use (&$protected): bool {
-            $before = substr($subject, max(0, $offset - 32), min(32, $offset));
-
-            return preg_match('/\x00P(\d+)\x00$/', $before, $token) === 1
-                && ($protected[(int)$token[1]] ?? '') === '\\';
-        };
+        // shape §8c emits and refuses anything wider, leaving the general
+        // inline HTML phase to write the raw span.
         if (!$this->context->convertRawHtml) {
             $line = preg_replace_callback(
                 '/<span[ \t]+class[ \t]*=[ \t]*"critic-comment"[ \t]*>([^<]*)<\/span[ \t]*>/i',
@@ -870,927 +2043,156 @@ final class InlineStage
                 $line,
             ) ?? $line;
         }
-        // Native inline tags with an exact Carve spelling. They are converted by
-        // `$htmlRules` later in this method in BOTH modes, so neither the
-        // HtmlToCarve import path nor the verbatim raw-HTML path may swallow
-        // them first - carve-js converts `<b>`/`<em>`/`<sup>`/... to Carve even
-        // when other raw HTML passes through verbatim.
-        $nativeInline = 'code|mark|ins|del|s|sup|sub|strong|b|em|i|u';
+
+        return $line;
+    }
+
+    /**
+     * Convert or preserve raw inline HTML according to the import mode.
+     *
+     * @param string $line
+     * @param \MarkupCarve\Carve\Converter\Markdown\InlineWork $work
+     * @param \Closure(string, ?string=): string $protect
+     * @param string $nativeInline
+     */
+    private function rewriteInlineHtml(string $line, InlineWork $work, Closure $protect, string $nativeInline): string
+    {
+        if (!str_contains($line, '<')) {
+            return $line;
+        }
         if ($this->context->convertRawHtml) {
-            $htmlBodyIndex = 0;
-            preg_match_all('/CarveHtmlBody(\d+)/', $this->decodeHtmlReferenceText($line), $htmlBodyMatches);
-            $htmlBodyReserved = array_fill_keys(array_map(static fn (string $index): string => 'CarveHtmlBody' . $index, $htmlBodyMatches[1]), true);
-            $line = $this->mapOpaqueHtmlFragments($line, fn (string $span): string => str_starts_with($span, '<!--')
-                ? '' : $protect(rtrim((new HtmlToCarve())->convert($span), "\n")));
-            $line = preg_replace_callback(
-                '/<(?!(?:' . $nativeInline . ')\b)([A-Za-z][A-Za-z0-9-]*)(?:[ \t]+(?:"[^"]*"|\'[^\']*\'|[^<>"\'])*?)?>[\s\S]*?<\/\1[ \t]*>/i',
-                function (array $match) use ($protect, &$protectedSources, &$htmlBodyIndex, $htmlBodyReserved): string {
-                    if (preg_match('/^<(?:address|article|aside|blockquote|details|dialog|div|dl|fieldset|figure|footer|form|h[1-6]|header|main|nav|ol|p|pre|script|section|style|table|template|ul|noscript)\b/i', $match[0]) === 1) {
-                        $html = $this->referenceSourceText($match[0], $protectedSources);
-
-                        return $protect(rtrim((new HtmlToCarve())->convert($html), "\n"), $html);
-                    }
-                    while (isset($htmlBodyReserved['CarveHtmlBody' . $htmlBodyIndex])) {
-                        $htmlBodyIndex++;
-                    }
-                    $marker = 'CarveHtmlBody' . $htmlBodyIndex++;
-                    $opening = $this->htmlTagAt($match[0], 0);
-                    $closing = strripos($match[0], '</');
-                    if ($opening === null || $closing === false) {
-                        return $match[0];
-                    }
-                    $body = substr($match[0], $opening['end'], $closing - $opening['end']);
-                    $depth = 0;
-                    $unbalanced = false;
-                    for ($at = 0, $length = strlen($body); $at < $length; $at++) {
-                        if ($body[$at] === '\\') {
-                            $at++;
-                        } elseif ($body[$at] === '[') {
-                            $depth++;
-                        } elseif ($body[$at] === ']' && --$depth < 0) {
-                            $unbalanced = true;
-
-                            break;
-                        }
-                    }
-                    if ($unbalanced || $depth !== 0) {
-                        $html = $this->referenceSourceText($match[0], $protectedSources);
-
-                        return $protect(rtrim((new HtmlToCarve())->convert($html), "\n"), $html);
-                    }
-                    $template = substr($match[0], 0, $opening['end']) . $marker . substr($match[0], $closing);
-                    $converted = rtrim((new HtmlToCarve())->convert($template), "\n");
-
-                    $parts = explode($marker, $converted, 2);
-                    if (count($parts) !== 2) {
-                        return $match[0];
-                    }
-
-                    return $protect($parts[0], substr($match[0], 0, $opening['end'])) . $body . $protect($parts[1], substr($match[0], $closing));
-                },
-                $line,
-            ) ?? $line;
-            $line = preg_replace_callback(
-                '/<br(?:[ \t]+[^<>]*?)?[ \t]*\/?>/i',
-                fn (array $match): string => $protect((new HtmlToCarve())->convert($match[0])),
-                $line,
-            ) ?? $line;
-            $line = preg_replace_callback(
-                '/<(?:area|base|col|embed|hr|img|input|link|meta|param|source|track|wbr)(?:[ \t]+[^<>]*?)?[ \t]*\/?>/i',
-                fn (array $match): string => $protect(rtrim((new HtmlToCarve())->convert($match[0]), "\n")),
-                $line,
-            ) ?? $line;
-        } else {
-            $rawInline = function (array $match) use ($protect, &$protected): string {
-                $head = substr($match[0], 0, strcspn($match[0], '>'));
-                preg_match_all('/\x00P(\d+)\x00/', $head, $tokens);
-                foreach ($tokens[1] as $index) {
-                    if (str_starts_with($protected[(int)$index] ?? '', '`')) {
-                        return $match[0];
-                    }
-                }
-
-                return $protect($this->verbatimHtmlInline($match[0]), $match[0]);
-            };
-            $line = $this->mapOpaqueHtmlFragments($line, fn (string $span): string => $rawInline([$span]));
-            $written = '';
-            for ($i = 0, $length = strlen($line); $i < $length;) {
-                $tag = $line[$i] === '<' ? $this->htmlTagAt($line, $i) : null;
-                if ($tag === null) {
-                    $written .= $line[$i++];
-
-                    continue;
-                }
-                $end = $tag['end'];
-                if (preg_match('~^</?(?:' . $nativeInline . ')>$~i', substr($line, $i, $end - $i)) === 1) {
-                    $written .= substr($line, $i, $end - $i);
-                } else {
-                    $written .= $rawInline([substr($line, $i, $end - $i)]);
-                }
-                $i = $end;
-            }
-            $line = $written;
+            return $this->convertRawInlineHtml($line, $work, $protect, $nativeInline);
         }
 
-        $line = preg_replace_callback('/\[\^([^[\]\n]+)\]/', function (array $match) use ($protected, $protect): string {
-            $label = $this->referenceSourceText($match[1], $protected);
+        return $this->preserveRawInlineHtml($line, $work, $protect, $nativeInline);
+    }
 
-            return isset($this->context->importedFootnoteLabels[$label]) ? '[^' . $protect($label) . ']' : $match[0];
-        }, $line) ?? $line;
+    /**
+     * @param string $line
+     * @param \MarkupCarve\Carve\Converter\Markdown\InlineWork $work
+     * @param \Closure(string, ?string=): string $protect
+     * @param string $nativeInline
+     */
+    private function convertRawInlineHtml(string $line, InlineWork $work, Closure $protect, string $nativeInline): string
+    {
+        $protectedSources =&$work->protectedSources;
+        $htmlBodyIndex = 0;
+        preg_match_all('/CarveHtmlBody(\d+)/', $this->decodeHtmlReferenceText($line), $htmlBodyMatches);
+        $htmlBodyReserved = array_fill_keys(array_map(static fn (string $index): string => 'CarveHtmlBody' . $index, $htmlBodyMatches[1]), true);
+        $line = $this->mapOpaqueHtmlFragments($line, fn (string $span): string => str_starts_with($span, '<!--')
+            ? '' : $protect(rtrim((new HtmlToCarve())->convert($span), "\n")));
         $line = preg_replace_callback(
-            '/&(?:#[xX][0-9A-Fa-f]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/',
-            function (array $match) use ($protect): string {
-                $decoded = $this->decodeHtmlReferenceText($match[0]);
-                if ($decoded === $match[0]) {
+            '/<(?!(?:' . $nativeInline . ')\b)([A-Za-z][A-Za-z0-9-]*)(?:[ \t]+(?:"[^"]*"|\'[^\']*\'|[^<>"\'])*?)?>[\s\S]*?<\/\1[ \t]*>/i',
+            function (array $match) use ($protect, &$protectedSources, &$htmlBodyIndex, $htmlBodyReserved): string {
+                if (preg_match('/^<(?:address|article|aside|blockquote|details|dialog|div|dl|fieldset|figure|footer|form|h[1-6]|header|main|nav|ol|p|pre|script|section|style|table|template|ul|noscript)\b/i', $match[0]) === 1) {
+                    $html = $this->referenceSourceText($match[0], $protectedSources);
+
+                    return $protect(rtrim((new HtmlToCarve())->convert($html), "\n"), $html);
+                }
+                while (isset($htmlBodyReserved['CarveHtmlBody' . $htmlBodyIndex])) {
+                    $htmlBodyIndex++;
+                }
+                $marker = 'CarveHtmlBody' . $htmlBodyIndex++;
+                $opening = $this->htmlTagAt($match[0], 0);
+                $closing = strripos($match[0], '</');
+                if ($opening === null || $closing === false) {
                     return $match[0];
                 }
-                if ($decoded === "\r" || $decoded === "\n") {
-                    $decoded = ' ';
-                }
+                $body = substr($match[0], $opening['end'], $closing - $opening['end']);
+                $depth = 0;
+                $unbalanced = false;
+                for ($at = 0, $length = strlen($body); $at < $length; $at++) {
+                    if ($body[$at] === '\\') {
+                        $at++;
+                    } elseif ($body[$at] === '[') {
+                        $depth++;
+                    } elseif ($body[$at] === ']' && --$depth < 0) {
+                        $unbalanced = true;
 
-                return $protect($this->escapeDecodedCharacterReference($decoded), $match[0]);
-            },
-            $line,
-        ) ?? $line;
-        $line = $this->dropDecodedLeadingWhitespace($line, $protected, $bareContentStart, $contentPrefix, $protect, $headingHead);
-        $line = $this->escapeMarkerRunADecodedSeparatorPromotes($line, $protected, $contentPrefix, $headingHead, $table);
-
-        $closers = [];
-        $line = $this->protectClosersOfLinksHoldingALink($line, $protected, $protect, $closers);
-
-        // CommonMark links an empty destination; Carve reads `[t]()` as literal
-        // text, so a link is written as its text and an image as its alt text
-        // (markup-carve/carve#2069).
-        $label = '(?<label>(?:[^[\]\n]|(?<nest>\[(?:[^[\]\n]|(?&nest))*\]))*)';
-        $boundarySubject = null;
-        $boundaryLines = [];
-        $imageRanges = [];
-        $autolinkRanges = [];
-        $unwrap = function (array $match, string $title, string $subject, bool $hasTitle = false) use ($protected, $protectedSources, $protect, $sourceInput, $foldedSourceLines, $unwrapEmptyDestinations, &$boundarySubject, &$boundaryLines, &$imageRanges, &$autolinkRanges): string {
-            if (!$unwrapEmptyDestinations) {
-                return $match[0][0];
-            }
-            if ($boundarySubject !== $subject) {
-                $boundarySubject = $subject;
-                $boundaryLines = [];
-                $events = [];
-                preg_match_all('/\n|\x00P(\d+)\x00/', $subject, $events, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
-                $count = 0;
-                $delta = 0;
-                foreach ($events as $event) {
-                    $source = $this->referenceSourceText($event[0][0], $protectedSources);
-                    $count += substr_count($source, "\n");
-                    $delta += strlen($source) - strlen($event[0][0]);
-                    $boundaryLines[] = [$event[0][1] + strlen($event[0][0]) - 1, $count, $delta];
-                }
-                $autolinkRanges = [];
-                $autolinks = [];
-                preg_match_all('/<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[a-zA-Z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/', $subject, $autolinks, PREG_OFFSET_CAPTURE);
-                foreach ($autolinks[0] as [$text, $offset]) {
-                    $autolinkRanges[] = [$offset, $offset + strlen($text)];
-                }
-                $imageRanges = [];
-                $images = [];
-                preg_match_all('/!\[(?<description>(?:[^\[\]\n]|(?<nested>\[(?:[^\[\]\n]|(?&nested))*\]))*)\](?:(?<destination>\((?:[^()\n]|\([^()\n]*\))*\))|\[(?<reference>[^\[\]\n]*)\])?/', $subject, $images, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
-                foreach ($images as $image) {
-                    $reference = isset($image['reference']) && $image['reference'][1] >= 0 && $image['reference'][0] !== '' ? $image['reference'][0] : $image['description'][0];
-                    $key = $this->normalizeReferenceLabel($this->decodeLinkTitle($reference, $protected));
-                    if (isset($image['destination']) && $image['destination'][1] >= 0 || isset($this->context->definedReferenceLabels[$key])) {
-                        $imageRanges[] = [$image[0][1], $image['description'][1] + strlen($image['description'][0])];
-                    }
-                }
-            }
-            foreach ($autolinkRanges as [$start, $end]) {
-                if ($match[0][1] > $start && $match[0][1] < $end) {
-                    return $match[0][0];
-                }
-            }
-            $low = 0;
-            $high = count($boundaryLines);
-            while ($low < $high) {
-                $mid = ($low + $high) >> 1;
-                if ($boundaryLines[$mid][0] < $match[0][1]) {
-                    $low = $mid + 1;
-                } else {
-                    $high = $mid;
-                }
-            }
-            $sourceLine = $this->context->inlineRunSourceLine === null ? null : $this->context->inlineRunSourceLine + ($boundaryLines[$low - 1][1] ?? 0);
-            $sourceOffset = $match[0][1] + ($boundaryLines[$low - 1][2] ?? 0);
-            if ($foldedSourceLines !== []) {
-                $sourceMatch = $this->referenceSourceText($match[0][0], $protectedSources);
-                $originalOffset = strpos($sourceInput, $sourceMatch);
-                $restoredSubject = $this->referenceSourceText($subject, $protectedSources);
-                if ($originalOffset !== false && substr_count($sourceInput, $sourceMatch) === 1 && substr_count($restoredSubject, $sourceMatch) === 1) {
-                    $sourceOffset = $originalOffset;
-                } elseif ($restoredSubject !== $sourceInput) {
-                    // Earlier rewrites can make a repeated or changed label ambiguous.
-                    // Keep the loss report without claiming an exact source line.
-                    $sourceOffset = null;
-                    $sourceLine = null;
-                }
-                if ($sourceOffset !== null) {
-                    foreach ($foldedSourceLines as $segment) {
-                        if ($segment['offset'] > $sourceOffset) {
-                            break;
-                        }
-                        $sourceLine = $segment['line'];
-                    }
-                }
-            }
-            $insideImage = false;
-            foreach ($imageRanges as [$start, $end]) {
-                if ($match[0][1] > $start && $match[0][1] < $end) {
-                    $insideImage = true;
-
-                    break;
-                }
-            }
-
-            return $this->unwrapEmptyDestination(
-                $match['label'][0],
-                $match[0][0][0] === '!',
-                $title,
-                substr($subject, 0, $match[0][1]),
-                $protected,
-                $protect,
-                $hasTitle,
-            );
-        };
-        if ($this->context->emptyDestinationLabels !== []) {
-            $unwrapReference = function (array $match, string $reference, string $subject) use ($protected, $unwrap): string {
-                $key = $this->normalizeReferenceLabel($this->decodeLinkTitle($reference, $protected));
-                if (!isset($this->context->emptyDestinationLabels[$key])) {
-                    return $match[0][0];
-                }
-
-                $definition = $this->context->emptyDestinationLabels[$key];
-
-                return $unwrap($match, $definition['title'], $subject, $definition['hasTitle']);
-            };
-            $subject = $line;
-            $line = preg_replace_callback(
-                '/!?\[' . $label . '\](?:\[\]|\[(?<reference>[^[\]\n]+)\])/',
-                fn (array $match): string => $unwrapReference($match, isset($match['reference']) && $match['reference'][1] >= 0 ? $match['reference'][0] : $match['label'][0], $subject),
-                $line,
-                flags: PREG_OFFSET_CAPTURE,
-            ) ?? $line;
-            $subject = $line;
-            $line = preg_replace_callback(
-                '/!?\[(?<label>[^[\]\n]+)\](?![[(:])/',
-                fn (array $match): string => $unwrapReference($match, $match['label'][0], $subject),
-                $line,
-                flags: PREG_OFFSET_CAPTURE,
-            ) ?? $line;
-        }
-        $subject = $line;
-        $line = preg_replace_callback(
-            '/!?\[' . $label . '\]\([ \t]*(?:<>(?:[ \t]+(?<title>"[^"\n]*"|\'[^\'\n]*\'|\([^()\n]*\)))?[ \t]*)?\)/',
-            fn (array $match): string => $unwrap(
-                $match,
-                isset($match['title']) && $match['title'][1] >= 0 ? $this->decodeLinkTitle(substr($match['title'][0], 1, -1), $protected) : '',
-                $subject,
-                isset($match['title']) && $match['title'][1] >= 0,
-            ),
-            $line,
-            flags: PREG_OFFSET_CAPTURE,
-        ) ?? $line;
-
-        $imageLabel = function (string $label) use (&$protected, &$protectedSources): string {
-            $alt = $this->plainAltText(substr($label, 2, -1), $protected, $protectedSources);
-
-            return '![' . (BracketScanner::rawRunCloses($alt) && AttributeParser::processEscapes($alt) === $alt
-                ? $alt : str_replace(['\\', '[', ']', '`'], ['\\\\', '\\[', '\\]', '\\`'], $alt)) . ']';
-        };
-
-        $encodeDest = function (string $paren, bool $reference = false) use ($protected, &$protectedSources, $table): ?string {
-            $sourceParen = $this->referenceSourceText($paren, $protectedSources);
-            if (
-                $reference ? ReferenceDefinition::read('[x]: ' . substr($sourceParen, 1, -1), 0) === null
-                    : $this->markdownActivationTailEnd($sourceParen, 0) !== strlen($sourceParen) - 1
-            ) {
-                return null;
-            }
-            $paren = $sourceParen;
-            $inner = trim(substr($paren, 1, -1), " \t\n");
-            if (str_starts_with($inner, '<')) {
-                preg_match('/^<((?:[^>\\\\]|\\\\.)*)>/s', $inner, $pointy);
-                $end = isset($pointy[0]) ? strlen($pointy[0]) - 1 : false;
-                if ($end === false) {
-                    return null;
-                }
-                $url = substr($inner, 1, $end - 1);
-                $pointyLine = 0;
-                $url = preg_replace_callback('/\\\\\n[ \t]*/', function (array $match) use (&$pointyLine): string {
-                    $pointyLine++;
-
-                    return "\\\n" . (($this->context->pointyContinuationStrip[$pointyLine] ?? false) ? '' : substr($match[0], 2));
-                }, $url) ?? $url;
-                if (preg_match('/(?<!\\\\)[\r\n]/', $url) === 1) {
-                    return null;
-                }
-                $rest = substr($inner, $end + 1);
-            } elseif (preg_match('/^((?:\x00P\d+\x00|[^\x00-\x20\x7f])+)([\s\S]*)$/', $inner, $matches)) {
-                $url = $matches[1];
-                $rest = $matches[2];
-            } else {
-                $url = $inner;
-                $rest = '';
-            }
-
-            if (trim($rest) !== '') {
-                if (preg_match('/^[ \t\n]+("(?:[^"\\\\]|\\\\.)*"|\'(?:[^\'\\\\]|\\\\.)*\'|\((?:[^()\\\\]|\\\\.)*\))[ \t\n]*$/s', $rest, $title) !== 1) {
-                    return null;
-                }
-                $decoded = $this->decodeMarkdownScalar($this->referenceSourceText(substr($title[1], 1, -1), $protected));
-                $rest = ' ' . $this->context->importWriter->spellImportedTitle($decoded, $table);
-            }
-
-            return '(' . $this->writeMarkdownDestination($url, originalSource: true, table: $table) . $rest . ')';
-        };
-
-        $protectDestination = function (string $alt, string $paren, ?string $source = null, bool $reference = false) use ($encodeDest, $protect): string {
-            $encoded = $encodeDest($paren, $reference);
-
-            $originalLabel = $source === null ? $alt : substr($source, 0, -strlen($paren));
-
-            return $encoded === null ? $originalLabel . $protect('\\(', '(') . substr($paren, 1) : $protect($alt . $encoded, $source ?? $alt . $paren);
-        };
-
-        // A bare destination can stop at whitespace even with open parentheses.
-        // The regular expression below cannot pair that shape without also
-        // accepting invalid destinations, so read its closing offset directly.
-        if (str_contains($line, '](')) {
-            $source = $line;
-            $opens = [];
-            $pieces = [];
-            $copied = 0;
-            for ($at = 0, $length = strlen($source); $at < $length; $at++) {
-                if ($source[$at] === "\0" && preg_match('/\G\x00P\d+\x00/', $source, $token, 0, $at) === 1) {
-                    $at += strlen($token[0]) - 1;
-
-                    continue;
-                }
-                if ($source[$at] === '\\') {
-                    $at++;
-
-                    continue;
-                }
-                if ($source[$at] === '[') {
-                    $opens[] = $at;
-
-                    continue;
-                }
-                if ($source[$at] !== ']' || $opens === []) {
-                    continue;
-                }
-                $open = array_pop($opens);
-                if (($source[$at + 1] ?? '') !== '(') {
-                    continue;
-                }
-                $end = $this->markdownActivationTailEnd($source, $at + 1);
-                if ($end === null || $open < $copied) {
-                    continue;
-                }
-                $paren = substr($source, $at + 1, $end - $at);
-                $image = $open > 0 && $source[$open - 1] === '!';
-                if (!$image && strpbrk($paren, " \t\n") === false) {
-                    continue;
-                }
-                $label = substr($source, $open, $at - $open + 1);
-                $start = $image ? $open - 1 : $at + 1;
-                if ($start < $copied) {
-                    continue;
-                }
-                $pieces[] = substr($source, $copied, $start - $copied);
-                $pieces[] = $image
-                    ? $protectDestination($imageLabel('!' . $label), $paren, '!' . $label . $paren)
-                    : $protectDestination('', $paren);
-                $copied = $end + 1;
-                $at = $end;
-            }
-            if ($pieces !== []) {
-                $line = implode('', $pieces) . substr($source, $copied);
-            }
-        }
-
-        $line = preg_replace_callback(
-            '/(!?\[(?:[^\[\]\n]|\n(?![ \t]*\n)|\[(?:[^\[\]\n]|\n(?![ \t]*\n))*\])*\])(\([ \t\n]*(?:[^()\s]|\([^()\n]*\))+[ \t\n]+(?:"(?:[^"\n]|\n(?![ \t]*\n))*"|\'(?:[^\'\n]|\n(?![ \t]*\n))*\'|\((?:[^()\n]|\n(?![ \t]*\n))*\))[ \t\n]*\))/',
-            fn (array $match): string => str_starts_with($match[1], '!')
-                ? $protectDestination($imageLabel($match[1]), $match[2], $match[1] . $match[2])
-                : $match[1] . $protectDestination('', $match[2]),
-            $line,
-        ) ?? $line;
-
-        $activeDestinationClosers = $destinationClosers($line);
-        $line = preg_replace_callback(
-            '/(?<=\])(\([ \t\n]*(?:[^()\s]|\([^()\n]*\))+[ \t\n]+(?:"(?:[^"\n]|\n(?![ \t]*\n))*"|\'(?:[^\'\n]|\n(?![ \t]*\n))*\'|\((?:[^()\n]|\n(?![ \t]*\n))*\))[ \t\n]*\))/',
-            static fn (array $match): string => isset($activeDestinationClosers[$match[1][1] - 1])
-                ? $protectDestination('', $match[1][0]) : $match[0][0],
-            $line,
-            -1,
-            $destinationCount,
-            PREG_OFFSET_CAPTURE,
-        ) ?? $line;
-
-        $destination = '\((?:[ \t]*\n(?![ \t]*\n))?(?:[^()\n]|\([^()\n]*\)|\n(?=[ \t]*\)))*\)';
-        $line = preg_replace_callback(
-            '/(!\[(?:[^[\]]|\[[^\]]*\])*\])(' . $destination . ')/',
-            fn (array $match): string => $protectDestination($imageLabel($match[1]), $match[2], $match[1] . $match[2]),
-            $line,
-        ) ?? $line;
-        $activeDestinationClosers = $destinationClosers($line);
-        $line = preg_replace_callback(
-            '/(?<=\])(' . $destination . ')/',
-            static fn (array $match): string => isset($activeDestinationClosers[$match[1][1] - 1])
-                ? $protectDestination('', $match[1][0]) : $match[0][0],
-            $line,
-            -1,
-            $destinationCount,
-            PREG_OFFSET_CAPTURE,
-        ) ?? $line;
-
-        $line = preg_replace_callback(
-            '/\[\^([^\[\]\n]+)\](?=\x00P(\d+)\x00)/',
-            static fn (array $match): string => str_starts_with($protected[(int)$match[2]] ?? '', '(')
-                ? '[' . $protect('\\^', '^') . $match[1] . ']' : $match[0],
-            $line,
-        ) ?? $line;
-
-        $chainSubject = $line;
-        $chainCursor = 0;
-        $line = preg_replace_callback(
-            '/(?<![\\\\\]])\[([^[\]\n^]+)\]\[([^[\]\n^]+)\]\[([^[\]\n^]+)\]/u',
-            function (array $match) use ($chainSubject, &$chainCursor, $protect, $protected, $protectedSources, $protectDestination): string {
-                $offset = $match[0][1];
-                while ($chainCursor < $offset) {
-                    if ($chainSubject[$chainCursor] === '<') {
-                        $tag = $this->htmlTagAt($chainSubject, $chainCursor);
-                        if ($tag !== null) {
-                            $chainCursor = $tag['end'];
-
-                            continue;
-                        }
-                        if (preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s]+)>/', $chainSubject, $auto, 0, $chainCursor) === 1) {
-                            $chainCursor += strlen($auto[0]);
-
-                            continue;
-                        }
-                    }
-                    $chainCursor++;
-                }
-                if ($chainCursor > $offset) {
-                    return $match[0][0];
-                }
-                if (
-                    preg_match('/\G\x00P(\d+)\x00/', $chainSubject, $tail, 0, $offset + strlen($match[0][0])) === 1
-                    && str_starts_with($protected[(int)$tail[1]] ?? '', '(')
-                ) {
-                    return $match[0][0];
-                }
-                [$first, $second, $third] = [$match[1][0], $match[2][0], $match[3][0]];
-                $middleTarget = $this->complexReferenceTarget($second, $protectedSources);
-                $lastTarget = $this->complexReferenceTarget($third, $protectedSources);
-                $middle = $this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($second)] ?? null;
-                $last = $this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($third)] ?? null;
-                $middleTail = $middleTarget !== null ? $protectDestination('', '(' . $middleTarget . ')', reference: true) : ($middle !== null ? $protect('[' . $middle . ']') : null);
-                $lastTail = $lastTarget !== null ? $protectDestination('', '(' . $lastTarget . ')', reference: true) : ($last !== null ? $protect('[' . $last . ']') : null);
-                if ($middleTail !== null) {
-                    if (($chainSubject[$offset - 1] ?? '') === '!' || ($chainSubject[$offset + strlen($match[0][0])] ?? '') === '[') {
-                        return $match[0][0];
-                    }
-
-                    return '[' . $first . ']' . $middleTail . '[' . $third . ']' . ($lastTail ?? '');
-                }
-                if ($lastTail !== null) {
-                    return $protect('\\[' . $first . ']') . '[' . $second . ']' . $lastTail;
-                }
-
-                return $match[0][0];
-            },
-            $line,
-            flags: PREG_OFFSET_CAPTURE,
-        ) ?? $line;
-        $line = preg_replace_callback(
-            '/!\[((?:[^\[\]]|\[[^\]]*\])*)\](?:\[([^\]\n]*)\])?/',
-            function (array $match) use ($protected, $protectedSources, $protect, $protectDestination, $imageLabel, $table): string {
-                $label = ($match[2] ?? '') !== '' ? $match[2] : $match[1];
-                $target = $this->complexReferenceTarget($label, $protectedSources);
-                if ($target !== null) {
-                    return $protectDestination($imageLabel('![' . $match[1] . ']'), '(' . $target . ')', reference: true);
-                }
-                $canonical = $this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($label, $protected))] ?? null;
-                if ($table && $canonical !== null && str_contains($canonical, '|') && $this->normalizeReferenceLabel($label) !== $this->normalizeReferenceLabel($canonical)) {
-                    $canonical = null;
-                }
-                if ($canonical === null) {
-                    return $table && str_contains($match[0], '|') ? $protect(str_replace(['[', ']'], ['\\[', '\\]'], $match[0])) : $match[0];
-                }
-                if (strpbrk($canonical, '[]') !== false) {
-                    return $match[0];
-                }
-
-                return $protect($imageLabel('![' . $match[1] . ']') . '[' . ($canonical === $match[1] && preg_match('/^[\p{L}\p{N} .-]*$/u', $canonical) === 1 ? '' : $canonical) . ']');
-            },
-            $line,
-        ) ?? $line;
-        $line = preg_replace_callback('/\[\^(?=[^[\]\n]*\[(?!\^))/', fn (): string => $protect('\\[') . '^', $line) ?? $line;
-
-        $footnoteSource = $line;
-        $footnoteCursor = 0;
-        $line = preg_replace_callback('/\[\^([^[\]\n]+)\]/', function (array $match) use ($protected, $protect, $table, $footnoteSource, &$footnoteCursor): string {
-            $offset = $match[0][1];
-            while ($footnoteCursor < $offset) {
-                if ($footnoteSource[$footnoteCursor] === '<') {
-                    $tag = $this->htmlTagAt($footnoteSource, $footnoteCursor);
-                    if ($tag !== null) {
-                        $footnoteCursor = $tag['end'];
-
-                        continue;
-                    }
-                    if (preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s]+)>/', $footnoteSource, $auto, 0, $footnoteCursor) === 1) {
-                        $footnoteCursor += strlen($auto[0]);
-
-                        continue;
-                    }
-                }
-                $footnoteCursor++;
-            }
-            if ($footnoteCursor > $offset) {
-                return $match[0][0];
-            }
-            $label = $this->referenceSourceText($match[1][0], $protected);
-            $renamed = $this->context->importedFootnoteLabels[$label] ?? null;
-
-            return $renamed === null
-                ? ($table && str_contains($label, '|') ? $protect(str_replace(['[', ']'], ['\\[', '\\]'], $match[0][0])) : $match[0][0])
-                : '[^' . $renamed . ']';
-        }, $line, flags: PREG_OFFSET_CAPTURE) ?? $line;
-
-        if ($table) {
-            $line = preg_replace_callback('/(?<!\\\\)\[([^[\]\n^]+)\]\[([^[\]\n]+)\]/', function (array $match) use ($protected, $protectedSources, $protect, $writeLiteralReference): string {
-                if (!str_contains($match[1], '|') || $this->complexReferenceTarget($match[2], $protectedSources) !== null) {
-                    return $match[0];
-                }
-                $canonical = $this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($match[2], $protected))] ?? null;
-                if ($canonical !== null && (!str_contains($canonical, '|') || $this->normalizeReferenceLabel($canonical) === $this->normalizeReferenceLabel($match[2]))) {
-                    return $match[0];
-                }
-
-                return $protect($writeLiteralReference($match[0]));
-            }, $line) ?? $line;
-            $line = preg_replace_callback(
-                '/(?<!\\\\)(!?)\[([^[\]\n^][^[\]\n]*)\]\[\]/',
-                function (array $match) use ($protected, $protectedSources, $protect, $writeLiteralReference): string {
-                    if (!str_contains($match[2], '|') || $this->complexReferenceTarget($match[2], $protectedSources) !== null) {
-                        return $match[0];
-                    }
-                    $canonical = $this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($match[2], $protected))] ?? null;
-                    if ($canonical !== null && $this->normalizeReferenceLabel($canonical) === $this->normalizeReferenceLabel($match[2])) {
-                        return $match[0];
-                    }
-
-                    return $protect($writeLiteralReference($match[0]));
-                },
-                $line,
-            ) ?? $line;
-        }
-        $literalReferenceOpeners = [];
-        if (str_contains($line, '][') && preg_match('/\]\[[^\[\]\n]+\]\x00P\d+\x00/', $line) === 1) {
-            $inlineChainMath = [];
-            if ($this->context->convertMath && str_contains($line, '$')) {
-                preg_match_all('/\$\$[^$]+\$\$|\$(?:[^$\s][^$]*[^$\s]|\S)\$(?!\d)/', $line, $mathRanges, PREG_OFFSET_CAPTURE);
-                foreach ($mathRanges[0] as [$body, $start]) {
-                    $inlineChainMath[] = [$start, $start + strlen($body)];
-                }
-            }
-            $resolvedReferenceTailOpeners = [];
-            $referenceScopes = $this->markdownLinkScopes($line, $protected, scopeOnly: true)['active'];
-            for ($at = 1, $count = count($referenceScopes); $at < $count; $at += 2) {
-                $tailAt = $referenceScopes[$at] + 1;
-                if (($line[$tailAt] ?? '') === '[') {
-                    $resolvedReferenceTailOpeners[$tailAt] = true;
-                }
-            }
-            $inlineChainUrls = $this->plainMarkdownUrlRanges($line, $protected, $protectedSources);
-            $inlineChainMathAt = 0;
-            $inlineChainUrlAt = 0;
-            $line = preg_replace_callback(
-                '/(?<!\\\\)\[((?!\^)[^\[\]\n]+)\]\[([^\[\]\n]+)\](?=\x00P(\d+)\x00)/',
-                function (array $match) use ($inlineChainUrls, $inlineChainMath, &$inlineChainMathAt, &$inlineChainUrlAt, $resolvedReferenceTailOpeners, $protected, $protectedSources, $protect, &$literalReferenceOpeners): string {
-                    $offset = $match[0][1];
-                    if (isset($resolvedReferenceTailOpeners[$offset])) {
-                        return $match[0][0];
-                    }
-                    while (isset($inlineChainMath[$inlineChainMathAt]) && $inlineChainMath[$inlineChainMathAt][1] <= $offset) {
-                        $inlineChainMathAt++;
-                    }
-                    if (isset($inlineChainMath[$inlineChainMathAt]) && $inlineChainMath[$inlineChainMathAt][0] <= $offset) {
-                        return $match[0][0];
-                    }
-                    while (isset($inlineChainUrls[$inlineChainUrlAt]) && $inlineChainUrls[$inlineChainUrlAt]['end'] <= $offset) {
-                        $inlineChainUrlAt++;
-                    }
-                    if (isset($inlineChainUrls[$inlineChainUrlAt]) && $inlineChainUrls[$inlineChainUrlAt]['start'] <= $offset) {
-                        return $match[0][0];
-                    }
-                    $tail = $protected[(int)$match[3][0]] ?? '';
-                    $label = $match[2][0];
-                    $defined = isset($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($label, $protected))])
-                        || $this->complexReferenceTarget($label, $protectedSources) !== null;
-                    if (!str_starts_with($tail, '(') || $defined) {
-                        return $match[0][0];
-                    }
-
-                    $opener = $protect('\\[', '[');
-                    $literalReferenceOpeners[$opener] = true;
-
-                    return $opener . $match[1][0] . $protect('\\]', ']') . '[' . $label . ']';
-                },
-                $line,
-                flags: PREG_OFFSET_CAPTURE,
-            ) ?? $line;
-        }
-        $linkClosers = [];
-        $openLabels = [];
-        for ($at = 0, $length = strlen($line); $at < $length; $at++) {
-            if ($this->context->convertMath && $line[$at] === '$' && preg_match('/\G(?:\$\$[^$]+\$\$|\$(?:[^$\s][^$]*[^$\s]|\S)\$(?!\d))/', $line, $math, 0, $at) === 1) {
-                $at += strlen($math[0]) - 1;
-
-                continue;
-            }
-            if (($line[$at] === '<' || ($line[$at] === 'h' && $openLabels === [])) && preg_match('~\G(?:<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*>|https?://[^\s<>`\x00]+)~', $line, $url, 0, $at) === 1) {
-                $at += strlen($url[0]) - 1;
-
-                continue;
-            }
-            if ($line[$at] === '[') {
-                $openLabels[] = $at;
-            } elseif ($line[$at] === ']' && $openLabels !== []) {
-                $open = array_pop($openLabels);
-                if (($line[$open + 1] ?? '') !== '^') {
-                    $linkClosers[$at] = $open;
-                }
-            }
-        }
-        $referenceClosers = [];
-        $subject = $line;
-        $line = preg_replace_callback(
-            '/(?<=\])\[([^\]]*)\]/',
-            function (array $match) use ($subject, $protected, $protectedSources, $protect, $protectDestination, $linkClosers, &$referenceClosers, &$literalReferenceOpeners, $table, $writeLiteralReference): string {
-                $reference = $match[1][0];
-                if (str_starts_with($reference, '^')) {
-                    return $protect($match[0][0]);
-                }
-                $offset = $match[0][1];
-                if (!isset($linkClosers[$offset - 1]) || isset($referenceClosers[$offset - 1])) {
-                    return $match[0][0];
-                }
-                $referenceClosers[$offset + strlen($match[0][0]) - 1] = true;
-                $labelStart = $reference === '' ? strrpos(substr($subject, 0, max(0, $offset - 1)), '[') : false;
-                $preceding = $labelStart === false ? '' : substr($subject, $labelStart + 1, $offset - $labelStart - 2);
-                $label = $reference !== '' ? $reference : (strpbrk($preceding, "]\n") === false ? $preceding : null);
-                $target = $label !== null ? $this->complexReferenceTarget($label, $protectedSources) : null;
-                if ($target !== null) {
-                    return $protectDestination('', '(' . $target . ')', reference: true);
-                }
-                $canonical = $label !== null && ($reference === '' || strpbrk($label, "\\&\0") === false)
-                    ? ($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($label, $protected))] ?? null)
-                    : null;
-                if ($table && $canonical !== null && str_contains($canonical, '|') && $this->normalizeReferenceLabel($label) !== $this->normalizeReferenceLabel($canonical)) {
-                    $canonical = null;
-                }
-                $firstStart = $linkClosers[$offset - 1];
-                $firstLabel = substr($subject, $firstStart + 1, $offset - $firstStart - 2);
-                $literal = $this->decodeLinkTitle($reference, $protected);
-                $raw = $reference;
-                $protectedCount = count($protected);
-                for ($pass = 0; $pass < $protectedCount; $pass++) {
-                    $restored = preg_replace_callback('/\x00P(\d+)\x00/', static fn (array $part): string => $protected[(int)$part[1]] ?? $part[0], $raw) ?? $raw;
-                    if ($restored === $raw) {
                         break;
                     }
-                    $raw = $restored;
                 }
-                if (
-                    $canonical === null && preg_match('/\\\\[!*]/', $raw) === 1 && $literal !== $reference
-                    && $this->normalizeReferenceLabel($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($literal)] ?? '') !== $this->normalizeReferenceLabel($raw)
-                ) {
-                    $firstStart = $linkClosers[$offset - 1];
-                    $firstLabel = substr($subject, $firstStart + 1, $offset - $firstStart - 2);
-                    if (!isset($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($firstLabel, $protected))])) {
-                        return $protect('\\[' . $writeLiteralReference($reference) . '\\]');
-                    }
-                }
-                if ($canonical === null && str_contains($raw, '|')) {
-                    return $protect('\\[' . $writeLiteralReference($reference) . '\\]');
-                }
-                $definedReference = isset($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($literal)])
-                    || isset($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->referenceSourceText($reference, $protectedSources))]);
-                $end = $offset + strlen($match[0][0]);
-                $inlineTail = preg_match('/\G\x00P(\d+)\x00/', $subject, $next, 0, $end) === 1
-                    && str_starts_with($protected[(int)$next[1]] ?? '', '(');
-                if ($canonical === null && !$definedReference && !$inlineTail && preg_match('/[\x00*_`\\\\<&~"\'=^]/', $firstLabel . $reference) === 1) {
-                    $opener = $protect('\\[', '[');
-                    $literalReferenceOpeners[$opener] = true;
+                if ($unbalanced || $depth !== 0) {
+                    $html = $this->referenceSourceText($match[0], $protectedSources);
 
-                    return $opener . $reference . $protect('\\]', ']');
+                    return $protect(rtrim((new HtmlToCarve())->convert($html), "\n"), $html);
                 }
-                $collapsed = $reference === '' && $label === $canonical && preg_match('/^[\p{L}\p{N} .-]*$/u', $label ?? '') === 1
-                    && preg_match('/(?:\.{3,}|--)/', $label ?? '') !== 1;
+                $template = substr($match[0], 0, $opening['end']) . $marker . substr($match[0], $closing);
+                $converted = rtrim((new HtmlToCarve())->convert($template), "\n");
 
-                return $protect($canonical === null || strpbrk($canonical, '[]') !== false || $collapsed ? $match[0][0] : '[' . $canonical . ']');
-            },
-            $line,
-            flags: PREG_OFFSET_CAPTURE,
-        ) ?? $line;
-        $line = preg_replace_callback(
-            '/<([A-Za-z][A-Za-z0-9+.-]*):[^<>\s]*>/',
-            function (array $match) use ($protect, $protected, $table): string {
-                // CommonMark requires 2–32 scheme characters. Keep a Carve-only
-                // autolink literal while the surrounding Markdown still parses.
-                if (strlen($match[1]) < 2 || strlen($match[1]) > 32) {
-                    return $protect('\\<') . substr($match[0], 1);
-                }
-                $body = substr($match[0], 1, -1);
-                do {
-                    $previous = $body;
-                    $body = preg_replace_callback('/\x00P(\d+)\x00/', static fn (array $part): string => $protected[(int)$part[1]], $body) ?? $body;
-                } while ($body !== $previous);
-                if (!str_contains($body, '\\') && strpbrk($body, '`|{}^"') === false) {
-                    return $protect($match[0]);
-                }
-                $url = $table ? DestinationEncoding::destination($body, true) : $body;
-                $html = '<a href="' . htmlspecialchars($url, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '">'
-                    . htmlspecialchars($body, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</a>';
-
-                return $protect(rtrim((new HtmlToCarve())->convert($html), "\n"));
-            },
-            $line,
-        ) ?? $line;
-        $line = preg_replace_callback('/<[^>\s@]+@[^>\s]+>/', function (array $match) use ($protect, $table): string {
-            if (str_contains($match[0], "\0") || str_contains($match[0], '\\')) {
-                return $match[0];
-            }
-            if ((!$table || !str_contains($match[0], '|')) && !str_contains($match[0], '`') && !str_contains($match[0], '/')) {
-                return $protect($match[0]);
-            }
-            $body = substr($match[0], 1, -1);
-            $url = 'mailto:' . ($table ? DestinationEncoding::destination($body, true) : $body);
-            $html = '<a href="' . htmlspecialchars($url, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '">'
-                . htmlspecialchars($body, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</a>';
-
-            return $protect(rtrim((new HtmlToCarve())->convert($html), "\n"));
-        }, $line) ?? $line;
-        // A definition kept where it stands is a definition, not link text -
-        // on a nested item's marker line too, which is where fmt writes it.
-        $line = preg_replace_callback(
-            '/^(' . $definitionPrefix . ')(\[([^^\]][^\]]*)\]:\s*\S.*)$/',
-            function (array $match) use ($protect, $protected, $protectedSources, $encodeDest, $isReferenceDefinition): string {
-                if (!$isReferenceDefinition || !isset($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($match[3], $protected))])) {
+                $parts = explode($marker, $converted, 2);
+                if (count($parts) !== 2) {
                     return $match[0];
                 }
-                $source = $this->referenceSourceText($match[2], $protectedSources);
-                if (preg_match('/^(\[(?:[^\]\\\\]|\\\\.)*\]:[ \t]*)(.*)$/s', $source, $parts) !== 1) {
-                    return $match[1] . $protect($match[2]);
-                }
-                $target = $encodeDest('(' . $parts[2] . ')', reference: true);
 
-                return $target === null ? $match[1] . $protect($match[2]) : $match[1] . $protect($parts[1] . substr($target, 1, -1), $source);
+                return $protect($parts[0], substr($match[0], 0, $opening['end'])) . $body . $protect($parts[1], substr($match[0], $closing));
             },
             $line,
         ) ?? $line;
+        $line = preg_replace_callback(
+            '/<br(?:[ \t]+[^<>]*?)?[ \t]*\/?>/i',
+            fn (array $match): string => $protect((new HtmlToCarve())->convert($match[0])),
+            $line,
+        ) ?? $line;
+        $line = preg_replace_callback(
+            '/<(?:area|base|col|embed|hr|img|input|link|meta|param|source|track|wbr)(?:[ \t]+[^<>]*?)?[ \t]*\/?>/i',
+            fn (array $match): string => $protect(rtrim((new HtmlToCarve())->convert($match[0]), "\n")),
+            $line,
+        ) ?? $line;
 
-        // Carve has no shortcut reference, so a defined `[r]` is written in the
-        // full form, collapsed only where Carve's exact label match still holds.
-        if ($this->context->referenceDefinitionLabels !== [] || $this->context->complexReferenceTargets !== []) {
-            $referenceUrls = $this->plainMarkdownUrlRanges($line, $protected, $protectedSources);
-            $referenceUrlAt = 0;
-            $subject = $line;
-            // A literal closer written by protectClosersOfLinksHoldingALink() is text, not a reference tail.
-            $line = preg_replace_callback(
-                '/(!?)\[([^[\]\n^][^[\]\n]*)\]/',
-                function (array $match) use ($subject, $protected, $protectedSources, $protect, $protectDestination, $closers, $literalReferenceOpeners, $table, $isReferenceDefinition, &$referenceUrls, &$referenceUrlAt): string {
-                    $offset = $match[0][1];
-                    while (isset($referenceUrls[$referenceUrlAt]) && $referenceUrls[$referenceUrlAt]['end'] <= $offset) {
-                        $referenceUrlAt++;
-                    }
-                    $url = $referenceUrls[$referenceUrlAt] ?? null;
-                    if ($url !== null && $offset >= $url['start'] && $offset < $url['end']) {
-                        return $match[0][0];
-                    }
-                    $label = $match[2][0];
-                    $end = $match[0][1] + strlen($match[0][0]);
-                    if (preg_match('/\G\x00P(\d+)\x00/', $subject, $next, 0, $end) === 1 && !isset($closers[(int)$next[1]])) {
-                        $tail = $protectedSources[(int)$next[1]] ?? '';
-                        if (isset($literalReferenceOpeners[$next[0]]) || str_starts_with($tail, '(') && ($protected[(int)$next[1]] ?? '') !== '\\(' || str_starts_with($tail, '{title=') || preg_match('/^\[[^\]]*\]$/', $tail) === 1) {
-                            return $match[0][0];
-                        }
-                    }
-                    if ($isReferenceDefinition && ($subject[$end] ?? '') === ':' && preg_match('/^[ \t>]*' . self::DEFINITION_MARKER . '$/', substr($subject, 0, $match[0][1])) === 1) {
-                        return $match[0][0];
-                    }
-                    // A task checkbox, whose label the reader never resolves.
-                    if (($this->cmarkReadsTaskCheckbox)($subject, $match[0][1])) {
-                        return $match[0][0];
-                    }
-                    $target = $this->complexReferenceTarget($label, $protectedSources);
-                    $rawLabel = $this->referenceSourceText($label, $protectedSources);
-                    $definition = preg_match('/&(?:#[xX][0-9A-Fa-f]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/', $rawLabel) === 1
-                        && !isset($this->context->authoredReferenceLabelKeys[$this->normalizeReferenceLabel($rawLabel)])
-                        ? null
-                        : ($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($label, $protectedSources))] ?? null);
-                    if ($url !== null && $offset < $url['start'] && ($target !== null || $definition !== null)) {
-                        for ($at = $referenceUrlAt; isset($referenceUrls[$at]) && $referenceUrls[$at]['start'] < $end; $at++) {
-                            $referenceUrls[$at]['end'] = min($referenceUrls[$at]['end'], $end);
-                        }
-                    }
-                    if ($target !== null) {
-                        return $match[1][0] . '[' . $label . ']' . $protectDestination('', '(' . $target . ')', reference: true);
-                    }
-                    if ($table && str_contains($label, '|') && ($definition === null || $this->normalizeReferenceLabel($definition) !== $this->normalizeReferenceLabel($label))) {
-                        return $protect(str_replace(['[', ']'], ['\\[', '\\]'], $match[0][0]));
-                    }
-                    if ($definition === null) {
-                        return $match[0][0];
-                    }
+        return $line;
+    }
 
-                    return $match[1][0] . '[' . $label . ']'
-                        . ($definition === $label && preg_match('/^[\p{L}\p{N} .-]*$/u', $label) === 1 && preg_match('/(?:\.{3,}|--)/', $label) !== 1 ? '[]' : $protect('[' . $definition . ']'));
-                },
-                $line,
-                flags: PREG_OFFSET_CAPTURE,
-            ) ?? $line;
-        }
-
-        if (str_contains($line, ':') || str_contains($line, 'www.')) {
-            $labelRanges = Emphasis::linkLabelRanges($line, $protected);
-            $labelAt = $urlCursor = 0;
-            $protectedUrls = '';
-            $reparseCode = false;
-            foreach (
-                BareLinks::ranges($line, function (string $token) use ($protected, $protectedSources): string|array|null {
-                    $index = (int)substr($token, 2, -1);
-
-                    return $this->markdownUrlTokenSource($index, $protected, $protectedSources);
-                }, 'url') as $candidate
-            ) {
-                $offset = $candidate['start'];
-                while (isset($labelRanges[$labelAt]) && $labelRanges[$labelAt]['end'] <= $offset) {
-                    $labelAt++;
+    /**
+     * @param string $line
+     * @param \MarkupCarve\Carve\Converter\Markdown\InlineWork $work
+     * @param \Closure(string, ?string=): string $protect
+     * @param string $nativeInline
+     */
+    private function preserveRawInlineHtml(string $line, InlineWork $work, Closure $protect, string $nativeInline): string
+    {
+        $protected =&$work->protected;
+        $rawInline = function (array $match) use ($protect, &$protected): string {
+            $head = substr($match[0], 0, strcspn($match[0], '>'));
+            preg_match_all('/\x00P(\d+)\x00/', $head, $tokens);
+            foreach ($tokens[1] as $index) {
+                if (str_starts_with($protected[(int)$index] ?? '', '`')) {
+                    return $match[0];
                 }
-                $label = $labelRanges[$labelAt] ?? null;
-                if ($label !== null && $offset >= $label['start'] && $offset < $label['end']) {
-                    continue;
-                }
-                $body = $candidate['body'] ?? substr($line, $offset, $candidate['end'] - $offset);
-                $href = $candidate['prefix'] . $body;
-                $document = new Document();
-                $paragraph = new Paragraph();
-                $link = new Link($href);
-                foreach (preg_split('/([\[\]])/', $body, flags: PREG_SPLIT_DELIM_CAPTURE) ?: [] as $piece) {
-                    if ($piece !== '') {
-                        $link->appendChild(new Text($piece));
-                    }
-                }
-                $paragraph->appendChild($link);
-                $document->appendChild($paragraph);
-                $written = rtrim((new CarveRenderer())->render($document), "\n");
-                if ($table) {
-                    $written = ($this->escapeTablePipes)($written);
-                }
-                preg_match_all('/\x00P\d+\x00/', substr($line, $offset, $candidate['end'] - $offset), $consumedTokens);
-                foreach ($consumedTokens[0] as $token) {
-                    if (isset($codeTokens[$token])) {
-                        $reparseCode = true;
-                    }
-                }
-                $protectedUrls .= $guardBareLinkPrefix(substr($line, $urlCursor, $offset - $urlCursor)) . $protect($written) . ($candidate['tail'] ?? '');
-                $urlCursor = $candidate['end'];
             }
-            $line = $protectedUrls . substr($line, $urlCursor);
-            if ($reparseCode) {
-                $line = preg_replace_callback('/\x00P\d+\x00/', static fn (array $token): string => $codeTokens[$token[0]] ?? $token[0], $line) ?? $line;
-                $line = $this->protectCodeSpans($line, $writeCodeSpan);
+
+            return $protect($this->verbatimHtmlInline($match[0]), $match[0]);
+        };
+        $line = $this->mapOpaqueHtmlFragments($line, fn (string $span): string => $rawInline([$span]));
+        $written = '';
+        for ($i = 0, $length = strlen($line); $i < $length;) {
+            $tag = $line[$i] === '<' ? $this->htmlTagAt($line, $i) : null;
+            if ($tag === null) {
+                $written .= $line[$i++];
+
+                continue;
             }
+            $end = $tag['end'];
+            if (preg_match('~^</?(?:' . $nativeInline . ')>$~i', substr($line, $i, $end - $i)) === 1) {
+                $written .= substr($line, $i, $end - $i);
+            } else {
+                $written .= $rawInline([substr($line, $i, $end - $i)]);
+            }
+            $i = $end;
         }
 
-        if ($this->context->convertMath) {
-            $line = preg_replace_callback('/\$\$([^$]+)\$\$/', fn (array $match): string => $protect('$$`' . $match[1] . '`'), $line) ?? $line;
-            $line = preg_replace_callback('/\$([^$\s][^$]*[^$\s]|\S)\$(?!\d)/', function (array $match) use ($protect): string {
-                return preg_match('/^[\d.,]+$/', $match[1])
-                    ? $match[0]
-                    : $protect('$`' . $match[1] . '`');
-            }, $line) ?? $line;
-        }
+        return $written;
+    }
 
-        if (!$this->context->convertAttributes) {
-            $line = $this->escapeAttributeBlockOpener($line);
-        }
-
-        $line = preg_replace('/ {2,}\n/', "\\\n", $line) ?? $line;
-
-        $nativeInlineTags = [];
-        $line = preg_replace_callback('/<\/?(?:' . $nativeInline . ')>/i', static function (array $match) use ($protect, &$nativeInlineTags): string {
-            $token = $protect($match[0]);
-            $nativeInlineTags[$token] = $match[0];
-
-            return $token;
-        }, $line) ?? $line;
-
-        $resolved = $this->context->resolvedCrossrefs ?? [];
-        $line = preg_replace_callback(ImportedCrossrefs::RUN, static fn (array $match): string => isset($resolved[$match[1]]) ? $match[0] : $protect($match[0]), $line) ?? $line;
-        $line = $this->escapePlainCarveInlineSyntax($line, self::HANDLED_MARKDOWN);
-        $line = $this->restoreNumericReferenceHashes($line);
-        $line = str_replace('&#', '&\\#', $line);
-
-        $line = $this->escapeLinkLabelSlashes($line, $protected);
-        $line = Emphasis::convert($line, function (): void {
-            $this->context->flattenedEmphasis = true;
-        }, null, $protected, strikethrough: true);
-
-        $line = strtr($line, $nativeInlineTags);
-
+    /**
+     * @param string $line
+     * @param \MarkupCarve\Carve\Converter\Markdown\InlineWork $work
+     * @param \Closure(string, ?string=): string $protect
+     * @param \Closure(string, int): bool $hasProtectedEscapeBefore
+     * @param string $nativeInline
+     */
+    private function rewriteNativeInlineTags(string $line, InlineWork $work, Closure $protect, Closure $hasProtectedEscapeBefore, string $nativeInline): string
+    {
         // ==highlight== -> =highlight=. Carve highlight is a single `=`; a
         // doubled `==x==` is literal text in Carve, so a Markdown highlight
         // left unchanged would silently mis-render. Off by default: `==x==` is
@@ -1878,6 +2280,7 @@ final class InlineStage
             $line = $replaceNativeInline($pattern, $replacement, $line);
         }
         foreach (['strong|b', 'em|i'] as $tagPattern) {
+            $protected = $work->protected;
             $htmlSource = $line;
             $line = preg_replace_callback(
                 '/<(' . $tagPattern . ')>([^<]+)<\/\1>/i',
@@ -1923,9 +2326,7 @@ final class InlineStage
             $line,
         ) ?? $line;
 
-        $line = $this->escapeFinalInlineText($line, $work, $protect, $hasProtectedEscapeBefore, $table);
-
-        return $this->restoreProtectedInlineOutput($line, $work, $table);
+        return $line;
     }
 
     /**

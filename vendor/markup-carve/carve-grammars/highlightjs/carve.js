@@ -926,7 +926,7 @@
         // below starts at column 0 or at that line's column.
         // Every `>` needs its space: `- >+`, `- > >+` and `- >> +` are item text.
         var d = at(g + 4);
-        var stacked = '(?=\\+)(?<=' + lineAt + '(?:(?:[-*] +(?:\\[[ xX\\-_>?]\\] +)?|' + item + ' +)+)(?:> )+)'
+        var stacked = '(?=\\+)(?<=' + lineAt + '(?:(?:[-*] +(?:\\[[ xX\\-_>\\/!?]\\] +)?|' + item + ' +)+)(?:> )+)'
             + lone + '(?:' + d.q + d.s + ')?(?![ \\t])' + notItem + '[^\\r\\n])';
         // The hosted branches capture groups numbered after all of the above.
         var groups = function (source) { return RegExp(source + ')|').exec('').length - 1; };
@@ -948,7 +948,7 @@
         end: /\|[ \t]*$(?![^\r\n])|(?=\n(?![ \t]*\+(?:\\.|[^\\\n])*\|[ \t]*$(?![^\r\n])))/,
         endScope: 'table-boundary',
         contains: [
-            { className: 'table-operator', begin: /\+(?=(?:\\.|[^\\\n])*\|[ \t]*$(?![^\r\n]))/ },
+            { className: 'table-continuation', begin: /\+(?=(?:\\.|[^\\\n])*\|[ \t]*$(?![^\r\n]))/ },
             TABLE_INLINE_CODE,
             ESCAPE,
             { className: 'table-boundary', begin: /\|(?=[^\n]*\|)/ },
@@ -1056,7 +1056,7 @@
     // (carve-grammars#259).
     const LIST_MARKER_BEFORE_BLOCK =
         '^(?<![^\\r\\n])(?:(?<![\\s\\S])\\uFEFF)?[ \\t]*'
-        + '(?:(?:[-*] +)*[-*] +(?:\\[[ xX\\-_>?]\\] +)?'
+        + '(?:(?:[-*] +)*[-*] +(?:\\[[ xX\\-_>\\/!?]\\] +)?'
         + '|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)] +|\\. +)';
 
     // The lookbehinds built from this prefix are variable length. The modes
@@ -1174,7 +1174,7 @@
     // it at the same quote prefix, as `TERM_HOSTED` reads an unquoted one. Each
     // call names its groups by `tag`, since one regex may hold several.
     function quotedTermHostedSource(tag, opener) {
-        var list = '(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?: \\[[ xX\\-_>?]\\])?';
+        var list = '(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?: \\[[ xX\\-_>\\/!?]\\])?';
         // A description hosts only at column 0 or after list markers on its
         // line, and two blank lines end it.
         var leads = ['[ \\t]*' + list + ' +', '(?:' + list + ' +)*: +'];
@@ -1201,7 +1201,7 @@
     const NO_EMPTY = '(?![ \\t]*$(?![^\\r\\n]))';
     BLOCKQUOTE.contains.push(
         { className: 'section', begin: RegExp('(?=#)' + QUOTED + '#{1,6}(?= )' + NO_EMPTY) },
-        { className: 'bullet', begin: RegExp('(?=[-*])' + QUOTED + '[-*] \\[[ xX\\-_>?]\\](?= )' + NO_EMPTY) },
+        { className: 'bullet', begin: RegExp('(?=[-*])' + QUOTED + '[-*] \\[[ xX\\-_>\\/!?]\\](?= )' + NO_EMPTY) },
         { className: 'bullet', begin: RegExp('(?=[-*])' + QUOTED + '(?:[-*] +)*[-*](?:(?= )|' + GLUED_ATTR_BLOCK + ')' + NO_EMPTY) },
         { className: 'bullet', begin: RegExp('(?=[\\dA-Za-z.])' + QUOTED + '(?:\\d+[.)]|[a-zA-Z][.)]|[ivxlcdm]+[.)]|[IVXLCDM]+[.)]|\\.)(?:(?= )|' + GLUED_ATTR_BLOCK + ')' + NO_EMPTY) },
         // The `+` continuation marker: after a quoted list marker always, and
@@ -1209,7 +1209,7 @@
         {
             className: 'punctuation',
             begin: RegExp('(?=\\+)' + QUOTED.slice(0, -1)
-                + '(?:[-*] \\[[ xX\\-_>?]\\] +|(?:[-*] +)+|(?:\\d+[.)]|[a-zA-Z][.)]|[ivxlcdm]+[.)]|[IVXLCDM]+[.)]|\\.) +|'
+                + '(?:[-*] \\[[ xX\\-_>\\/!?]\\] +|(?:[-*] +)+|(?:\\d+[.)]|[a-zA-Z][.)]|[ivxlcdm]+[.)]|[IVXLCDM]+[.)]|\\.) +|'
                 + GLUED_MARKER + '))\\+[ \\t]*$(?![^\\r\\n])'),
         },
         { className: 'punctuation', begin: RegExp(relativePlusSource(1)) },
@@ -1254,7 +1254,9 @@
         const end = input.indexOf('\n', start);
         return input.slice(start, end === -1 ? undefined : end).replace(/\r$/, '');
     };
-    const previousLineStart = (input, start) => (start === 0 ? -1 : input.lastIndexOf('\n', start - 2) + 1);
+    // `lastIndexOf` clamps a negative start to 0, so the line after a leading
+    // newline must not search at all: it would find itself.
+    const previousLineStart = (input, start) => (start < 2 ? start - 1 : input.lastIndexOf('\n', start - 2) + 1);
     // A line after which a new block starts: it ends any paragraph above.
     const BLOCK_BOUNDARY_LINE = /^\uFEFF?(?:[ \t]*(?:#{1,6}(?: |$)|`{3,}|~{3,}|:{3,}|%{3,}|(?:-{3,}|\*{3,}|_{3,})[ \t]*$|\|.*\|(?:\{[^{}]*\})?[ \t]*$|\{[^{}]*\}[ \t]*$|%%|\[\^?[^\]]+\]:(?: |$)|\*\[[A-Za-z0-9]+\]:|:: )|\+[ \t]*$)/;
     const LIST_ITEM_LINE = /^\uFEFF?[ \t]*(?:[-*]|\d{1,9}[.)]|[A-Za-z][.)]|[ivxlcdm]+[.)]|[IVXLCDM]+[.)]|\.)(?: +[^ \t]|\{)/;
@@ -1346,12 +1348,12 @@
     };
 
     // Task list items: - [ ] or - [x]
-    // `task_state` is ` `, `x`, `X`, `-`, `_`, `>` or `?` (grammar.ebnf
+    // `task_state` is ` `, `x`, `X`, `-`, `_`, `/`, `!`, `>` or `?` (grammar.ebnf
     // `task_state`). Only `x`/`X` render checked; the rest are still task
-    // markers, and corpus 06-task-lists-2 uses all four of the others.
+    // markers, and corpus 06-task-lists-2 covers the named states.
     const TASK_LIST = {
         className: 'bullet',
-        begin: /^(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*[-*] \[[ xX\-_>?]\](?= )(?![ \t]*$(?![^\r\n]))/,
+        begin: /^(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*[-*] \[[ xX\-_>\/!?]\](?= )(?![ \t]*$(?![^\r\n]))/,
         'on:begin': scopeUnless('bullet', markerIsParagraphText),
         relevance: 5,
     };
@@ -1361,7 +1363,7 @@
     const MARKER_LINE_CONTINUATION = {
         className: 'punctuation',
         begin: RegExp('(?=\\+)(?<=' + LIST_MARKER_BEFORE_BLOCK + '|^(?<![^\\r\\n])(?:(?<![\\s\\S])\\uFEFF)?[ \\t]*'
-            + GLUED_MARKER + '|^(?<![^\\r\\n])(?:(?<![\\s\\S])\\uFEFF)?[ \\t]*(?:(?:[-*] +(?:\\[[ xX\\-_>?]\\] +)?'
+            + GLUED_MARKER + '|^(?<![^\\r\\n])(?:(?<![\\s\\S])\\uFEFF)?[ \\t]*(?:(?:[-*] +(?:\\[[ xX\\-_>\\/!?]\\] +)?'
             + '|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)] +|\\. +))+)\\+[ \\t]*$(?![^\\r\\n])'),
         relevance: 0,
     };
@@ -1376,6 +1378,126 @@
     let entryColumn = 0;
     // The column of the last term the entry accepted.
     let termColumn = 0;
+    const indentColumns = (text) => [...text].reduce((col, ch) => (ch === '\t' ? col + 4 - (col % 4) : col + 1), 0);
+    // The column-0 line that opens the container a line sits in: an item, a
+    // description or a footnote. `nested` is set past an indented item marker.
+    // Memoized per line, so a long run of indented lines is walked once.
+    const CONTAINER_MEMO = new Map();
+    const containerAbove = (input, lineStart) => {
+        let memo = CONTAINER_MEMO.get(input);
+        if (!memo) {
+            memo = new Map();
+            CONTAINER_MEMO.set(input, memo);
+            if (CONTAINER_MEMO.size > 4) CONTAINER_MEMO.delete(CONTAINER_MEMO.keys().next().value);
+        }
+        const path = [];
+        let at = lineStart;
+        let found = null;
+        while (at > 0) {
+            if (memo.has(at)) {
+                found = memo.get(at);
+                break;
+            }
+            const above = previousLineStart(input, at);
+            const line = lineAt(input, above);
+            if (/^[^ \t]/.test(line) && !line.startsWith('%%')) {
+                const marker = /^((?:[-*]|\d+[.)]) +)?\[\^[^\]\r\n]+\]:/.exec(line);
+                if (marker) {
+                    // After an ordered marker the spec model measures a tab from the line start.
+                    const widths = !marker[1] ? [2] : /^[-*] $/.test(marker[1]) ? [2, 2] : null;
+                    found = { kind: 'footnote', widths, body: (marker[1] ? marker[1].length : 0) + 2, nested: false };
+                } else if (/^: (?! )/.test(line)) found = { kind: 'description', widths: [2], nested: false };
+                else if (/^[-*] (?! )/.test(line)) found = { kind: 'item', widths: [2], nested: false };
+                path.push([at, null]);
+                break;
+            }
+            path.push([at, /^[ \t]+(?:[-*] |\w+[.)] )/.test(line) ? line : null]);
+            at = above;
+        }
+        for (let i = path.length - 1; i >= 0; i--) {
+            const marker = path[i][1];
+            if (found && marker !== null && !found.nested) {
+                // An item at a footnote body's column is one more container.
+                const atBody = found.kind === 'footnote' && found.widths && found.widths.length < 3
+                    && /^ */.exec(marker)[0].length === found.widths.reduce((a, b) => a + b);
+                if (!atBody) found = { ...found, nested: true };
+                else if (/^ +[-*] (?! )/.test(marker)) found = { ...found, widths: [...found.widths, 2] };
+            }
+            memo.set(path[i][0], found);
+        }
+        return found;
+    };
+    // Inside a footnote body or a description a tab is measured from the
+    // container's column (PART 9 §24 C5), so `  \t` stands at column 6, not 4.
+    // In a description the spec model does so only for a tab at column 2 or 3;
+    // in a list item the engines and the model disagree (markup-carve/carve#3550).
+    const lineColumns = (input, lineStart, indent) => {
+        if (!indent.includes('\t')) return indentColumns(indent);
+        const container = containerAbove(input, lineStart);
+        if (!container || container.nested || container.kind === 'item' || !container.widths
+            || (container.kind === 'description' && !/^ {2,3}\t *$/.test(indent))) return indentColumns(indent);
+        return relativeColumns(indent, container.widths);
+    };
+    // The column of an indentation inside containers of the given widths: each
+    // dedents its columns in turn, and a tab straddling one keeps its residual.
+    function relativeColumns(indent, widths) {
+        let rest = indent;
+        let base = 0;
+        for (const width of widths) {
+            let col = 0;
+            let i = 0;
+            while (i < rest.length && col < width) col = rest[i++] === '\t' ? col + 4 - (col % 4) : col + 1;
+            if (col < width) return base + col;
+            rest = ' '.repeat(col - width) + rest.slice(i);
+            base += width;
+        }
+        return base + indentColumns(rest);
+    }
+    // A quoted line's `>` depth and its text after the prefix and one space.
+    const quotedLine = (line) => {
+        const prefix = /^\uFEFF?[ \t]*>(?: ?>)*/.exec(line);
+        if (!prefix) return null;
+        const rest = line.slice(prefix[0].length);
+        return { depth: prefix[0].split('>').length - 1, content: rest.startsWith(' ') ? rest.slice(1) : rest };
+    };
+    // Whether a quoted line sits in a footnote body at the same quote depth:
+    // only blank, indented or comment lines between it and the footnote line.
+    const inQuotedFootnote = (input, lineStart, depth) => {
+        let at = lineStart;
+        for (let n = 0; n < 130 && at > 0; n++) {
+            at = previousLineStart(input, at);
+            const quoted = quotedLine(lineAt(input, at));
+            if (!quoted || quoted.depth !== depth) return false;
+            const text = quoted.content;
+            if (/^[ \t]*$|^[ \t]+\S|^%%/.test(text)) continue;
+            return /^\[\^[^\]\r\n]+\]:/.test(text);
+        }
+        return false;
+    };
+    // A quoted term indented into a footnote body is hosted by it.
+    const quotedFootnoteTerm = (input, lineStart) => {
+        const quoted = quotedLine(lineAt(input, lineStart));
+        const indent = /^[ \t]*/.exec(quoted.content)[0];
+        return relativeColumns(indent, [2]) >= 2 && inQuotedFootnote(input, lineStart, quoted.depth) ? indent : null;
+    };
+    // A quoted description below such a term: at the term's column or the
+    // footnote body's, a tab counting from the body's column.
+    const quotedFootnoteDescription = (input, lineStart) => {
+        const quoted = quotedLine(lineAt(input, lineStart));
+        const indent = /^[ \t]*/.exec(quoted.content)[0];
+        let at = lineStart;
+        for (let n = 0; n < 130 && at > 0; n++) {
+            at = previousLineStart(input, at);
+            const above = quotedLine(lineAt(input, at));
+            if (!above || above.depth !== quoted.depth) return false;
+            if (/^[ \t]*:: /.test(above.content)) {
+                const term = quotedFootnoteTerm(input, at);
+                return term !== null && (indent === '  ' || relativeColumns(indent, [2]) === relativeColumns(term, [2]));
+            }
+            if (!/^[ \t]*(?:: |$)|^[ \t]+\S/.test(above.content)) return false;
+        }
+        return false;
+    };
     // Inside a two-column container (`- x`, `: d`) a tab is measured from the
     // container's column, so `  \t:: t` stands at its column 4 and a description
     // at 4 columns or a tab is not its column (PART 9 §24 C5).
@@ -1398,12 +1520,18 @@
         }
         return false;
     };
-    const indentColumns = (text) => [...text].reduce((col, ch) => (ch === '\t' ? col + 4 - (col % 4) : col + 1), 0);
+    // A footnote body's entry also takes a description at the body's column.
+    let entryFootnoteBody = -1;
+    // Whether the last term's indentation holds a tab.
+    let lastTermTabbed = false;
+    // The start of the last term line folded into a paragraph: a `:` right
+    // below it is that paragraph's text too.
+    let foldedTermLine = -1;
     // A description marker sits at the column of a term or description within
     // 64 lines above it, which may follow list or description markers on its
     // line (markup-carve/carve#3458); any other `:` line is no marker.
     const DESCRIPTION_ALIGNED = (function () {
-        var unit = '(?:[ \\t]|[-*+] |[0-9A-Za-z]+[.)] |\\[[ xX\\-_>?]\\] |::? )';
+        var unit = '(?:[ \\t]|[-*+] |[0-9A-Za-z]+[.)] |\\[[ xX\\-_>\\/!?]\\] |::? )';
         var lines = '[^\\n]*\\n(?:[^\\n]*\\n){0,64}';
         var at = ['\\1::? '];
         // n columns, a tab running to the next multiple of 4.
@@ -1415,15 +1543,25 @@
         }
         // Past 64 lines with no marker line the column cannot be read: accept it.
         at.push('(?:(?![ \\t]*::? )[^\\n]*\\n){64}[ \\t]*');
+        // Below a tab-indented marker the column is relative to a container;
+        // `on:begin` compares it. A footnote body also takes its own column.
+        at.push('[ \\t]*\\t[ \\t]*::? ' + lines + '[ \\t]*', '(?:(?:[-*]|\\d+[.)]) +)?\\[\\^[^\\]\\r\\n]+\\]:[^\\n]*\\n(?:(?:[ \\t]*\\r?|[ \\t]+[^ \\t\\r\\n][^\\n]*|%%[^\\n]*)\\n){0,64}(?:  | {4,5}| {0,3}\\t)');
         return '(?<=(?<![^\\n])(?:(?<![\\s\\S])\\uFEFF)?(?:' + at[0] + lines + '\\1|' + at.slice(1).join('|') + '))';
     })();
     const DESCRIPTION_MARKER = {
         className: 'punctuation',
         begin: RegExp('^(?<![^\\r\\n])([ \\t]*)(?=:)' + DESCRIPTION_ALIGNED + ':(?= +(?![ \\t]*$(?![^\\r\\n])))'),
         'on:begin': (match) => {
-            const indent = indentColumns(match[1]);
-            if (indent < entryColumn || (indent > entryColumn && indent < descriptionColumn && indent !== termColumn)
-                || ((match[1] === '    ' || match[1] === '\t') && relativeTabTerm(match.input, match.index))) {
+            const indent = lineColumns(match.input, match.index, match[1]);
+            const tabbed = match[1].includes('\t') || lastTermTabbed;
+            if (foldedTermLine !== -1 && previousLineStart(match.input, match.index) === foldedTermLine) {
+                match.rule.scope = undefined;
+                return;
+            }
+            if (!(indent === entryFootnoteBody && termColumn >= entryFootnoteBody)
+                && (indent < entryColumn || (indent > entryColumn && indent < descriptionColumn && indent !== termColumn)
+                    || (tabbed && indent !== termColumn && indent !== entryColumn)
+                    || ((match[1] === '    ' || match[1] === '\t') && relativeTabTerm(match.input, match.index)))) {
                 match.rule.scope = undefined;
                 return;
             }
@@ -1460,16 +1598,22 @@
     // content column of a list item or description above it whose lines reach
     // down to it; anywhere else the engines fold it into a paragraph.
     const TERM_HOSTED = (function () {
-        var list = '(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?: \\[[ xX\\-_>?]\\])?';
+        var list = '(?:[-*]|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\\.)(?: \\[[ xX\\-_>\\/!?]\\])?';
         // A description hosts only at column 0 or after list markers on its line.
         var hostLead = '(?:[ \\t]*' + list + ' +|(?:' + list + ' +)*: +)';
         // A column-0 lazy line right under a non-blank line keeps the item open.
         var dlHostLazy = '(?=[^ \\t\\r\\n])(?<=[^ \\t\\r\\n][^\\r\\n]*\\r?\\n)(?!' + OTHER_BLOCK_OPENER_SOURCE + ')(?!:: |\\{[^\\n]*\\}[ \\t]*\\r?(?![^\\n]))[^ \\t\\r\\n][^\\n]*';
         // A marker line right under paragraph text is that paragraph's lazy
-        // text, so it hosts only below a blank or block line, or at the top.
-        var prevOk = '(?=[^\\n])(?<=(?:(?<![\\s\\S])|(?<![^\\n])(?=(?:> ?)*[ \\t]*(?:[\\r\\n]|(?:-{3,}|\\*{3,}|_{3,})[ \\t]*(?=\\r?\\n)|%%|[`~]{3}|(?::{3}|::? )|#{1,6} |\\[[^\\]^\\n]*\\]:(?=\\s)|'
-            + '(?:\\|.*\\||\\{.*\\})(?=[ \\t]*\\r?\\n))|(?:(?:> ?)*\\[\\^|[ \\t]+\\S).*\\n[ \\t]*[-*\\d]).*\\n)'
-            + '(?:[ \\t]*(?:[-*.] |\\w+[.)] ).*\\n(?!:))*)';
+        // text, so it hosts only below a blank or block line, at the top, or
+        // in a paragraph that an item or description line opened.
+        // A `: ` line is a description only under a term; elsewhere it is text.
+        var dlAbove = '(?<![^\\n])(?:> ?)*[ \\t]*:: [^\\n]*\\n(?:[^\\n]*\\n){0,64}(?:> ?)*[ \\t]*: ';
+        // An indented line continues an item, description or footnote above it,
+        // past a blank line only from two columns in; elsewhere it is text.
+        var inItem = '(?<![^\\n])[ \\t]*(?:(?:[-*]|\\w+[.)]|::?) +\\S|\\[\\^)[^\\n]*\\n(?:(?:[ \\t]+\\S[^\\n]*\\n)*[ \\t]+|(?:(?:[ \\t]*\\r?|[ \\t]+\\S[^\\n]*)\\n){0,64}(?:  | ?\\t)[ \\t]*)\\S';
+        var prevOk = '(?=[^\\n])(?<=(?:(?<![\\s\\S])|(?<![^\\n])(?=(?:> ?)*[ \\t]*(?:[\\r\\n]|(?:-{3,}|\\*{3,}|_{3,})[ \\t]*(?=\\r?\\n)|%%|[`~]{3}|(?::{3}|:: |: (?=[\\s\\S])(?<=' + dlAbove + '))|#{1,6} |\\[[^\\]^\\n]*\\]:(?=\\s)|'
+            + '(?:\\|.*\\||\\{.*\\})(?=[ \\t]*\\r?\\n))|(?:(?:> ?)*\\[\\^|[ \\t]+\\S(?=[\\s\\S])(?<=' + inItem + ')).*\\n[ \\t]*[-*\\d]).*\\n)'
+            + '(?:(?:[ \\t]*(?:[-*.] |\\w+[.)] )[ \\t]*\\S|(?:> ?)*[ \\t]*: (?=[\\s\\S])(?<=' + dlAbove + ')).*\\n(?:(?:> ?)*[ \\t]*\\S.*\\n){0,64}(?!:))?)';
         // n columns of indentation, a tab running to the next multiple of 4.
         var wsCols = function (n) {
             return '(?: {4}| {0,3}\\t){' + (n >> 2) + '} {' + (n & 3) + '}';
@@ -1500,7 +1644,14 @@
             // An inline rule takes `---` or `{.c}` at the line start first, so the entry ends on the newline before it.
             + '|\\n(?=(?:-{3,}|\\*{3,}|_{3,}|\\{[^\\n]*\\})[ \\t]*\\r?$(?![^\\r\\n]))'),
         'on:begin': (match) => {
-            entryColumn = termColumn = indentColumns(/^\uFEFF?([ \t]*)/.exec(match.input.slice(match.index))[1]);
+            const lead = /\uFEFF?([ \t]*)/y;
+            lead.lastIndex = match.index;
+            const indent = lead.exec(match.input)[1];
+            entryColumn = termColumn = lineColumns(match.input, match.index, indent);
+            lastTermTabbed = indent.includes('\t');
+            foldedTermLine = -1;
+            const container = indent && containerAbove(match.input, match.index);
+            entryFootnoteBody = container && container.kind === 'footnote' ? container.body : -1;
         },
         'on:end': (match, response) => {
             if (match[1] !== undefined && match[1].length >= descriptionColumn) response.ignoreMatch();
@@ -1776,7 +1927,7 @@
     const MARKER_CODE_FORMS = [];
     for (let depth = 1; depth <= 8; depth++) {
         MARKER_CODE_FORMS.push([Array(depth).fill('[-*] ').join(''), depth * 2]);
-        MARKER_CODE_FORMS.push([Array(depth).fill('[-*] ').join('') + '\\[[ xX\\-_>?]\\] ', depth * 2]);
+        MARKER_CODE_FORMS.push([Array(depth).fill('[-*] ').join('') + '\\[[ xX\\-_>\\/!?]\\] ', depth * 2]);
     }
     for (let digits = 1; digits <= 9; digits++) {
         MARKER_CODE_FORMS.push(['[0-9]{' + digits + '}[.)] ', digits + 2]);
@@ -1915,7 +2066,7 @@
         + '(?![ \\t\\r]|' + MARKER_LINE + '|' + ONE_LINE_BLOCK + ')(?<![^\\n])[^\\n]+\\n'
         + '(?:(?![ \\t\\r]*\\n)(?!' + ONE_LINE_BLOCK + ')(?<![^\\n])[^\\n]*\\n){0,16})';
     const COMMENT_ONLY_ITEM = MARKER_STARTS_A_BLOCK
-        + '[ \\t]*(?:(?:[-*] +)*[-*] +(?:\\[[ xX\\-_>?]\\] +)?|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)] +|\\. +)%%';
+        + '[ \\t]*(?:(?:[-*] +)*[-*] +(?:\\[[ xX\\-_>\\/!?]\\] +)?|(?:[0-9]+|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)] +|\\. +)%%';
     const FENCE_AFTER_BLOCK = '(?:(?<![\\s\\S])\\uFEFF?(?=[`~]{3})|(?=[`~]{3})(?<=(?<![^\\n])(?:[ \\t\\r]*|(?:' + ONE_LINE_BLOCK + '|' + COMMENT_ONLY_ITEM + ')[^\\n]{0,4096})\\n))';
     // An unclosed fence at column 0: code to the end of the document, or to the
     // closer of the innermost open colon fence, whose width must match exactly.
@@ -2060,7 +2211,7 @@
         const input = m.input;
         const lineStart = input.lastIndexOf('\n', m.index - 1) + 1;
         const prefix = input.slice(lineStart, m.index).replace(/^(?<![^\r\n])\uFEFF/, '');
-        const task = /[-*] +\[[ xX\-_>?]\] +$(?![^\r\n])/.exec(prefix);
+        const task = /[-*] +\[[ xX\-_>\/!?]\] +$(?![^\r\n])/.exec(prefix);
         const contentColumn = task ? columns(prefix.slice(0, task.index)) + 2 : columns(prefix);
         const lineEnd = input.indexOf('\n', m.index);
         if (lineEnd === -1) return false;
@@ -2371,9 +2522,14 @@
     // Table rows: | cell | cell |
     const tableRow = (header) => ({
         begin: header
-            ? /^(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*\|=(?:[<~>][\^~v]?|\?[\^~v])?(?= |\{)(?=(?:\\.|[^\\\n])*\|(?:\{[^}\n]*\})?[ \t]*$(?![^\r\n]))/
+            ? [
+                /^(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*/,
+                /\|/,
+                /=/,
+                /(?:[<~>][\^~v]?|\?[\^~v])?(?= |\{)(?=(?:\\.|[^\\\n])*\|(?:\{[^}\n]*\})?[ \t]*$(?![^\r\n]))/,
+            ]
             : /^(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*\|(?=(?:\\.|[^\\\n])*\|(?:\{[^}\n]*\})?[ \t]*$(?![^\r\n]))/,
-        beginScope: header ? 'table-header' : 'table-boundary',
+        beginScope: header ? { 2: 'table-boundary', 3: 'table-header', 4: 'table-alignment' } : 'table-boundary',
         end: [/\||(?=\n(?![ \t]*\+(?:\\.|[^\\\n])*\|[ \t]*$(?![^\r\n])))/, /(?:\{[^}\n]*\})?/, /[ \t]*$(?![^\r\n])/],
         endScope: { 1: 'table-boundary', 2: 'meta' },
         contains: [
@@ -2388,9 +2544,13 @@
              * reaches inside this mode.
              */
             { className: 'comment', begin: /(?<=[ \t])%{2,}(?:\\.|[^\\|\r\n])*/ },
-            { className: 'table-header', begin: /\|=(?= |\{)/ },
-            { className: 'table-operator', begin: /(?<=\|)[ \t]*[<^](?=[ \t]*\|)/ },
-            { className: 'table-operator', begin: /(?<=\|)[=]?(?:[<~>](?:[\^~v])?|\?[\^~v])(?= |\{)/ },
+            {
+                begin: [/\|/, /=/, /(?:[<~>][\^~v]?|\?[\^~v])(?= |\{)/],
+                beginScope: { 1: 'table-boundary', 2: 'table-header', 3: 'table-alignment' },
+            },
+            { begin: [/\|/, /=(?= |\{)/], beginScope: { 1: 'table-boundary', 2: 'table-header' } },
+            { className: 'table-span', begin: /(?<=\|)[ \t]*[<^](?=[ \t]*\|)/ },
+            { className: 'table-alignment', begin: /(?<=\|)(?:[<~>](?:[\^~v])?|\?[\^~v])(?= |\{)/ },
             { className: 'table-boundary', begin: /\|(?!(?:\{[^}\n]*\})?[ \t]*$(?![^\r\n]))(?=[^\n]*\|(?:\{[^}\n]*\})?[ \t]*$(?![^\r\n]))/ },
         ],
         relevance: 2,
@@ -2706,17 +2866,34 @@
     INLINE_EXTENSION.contains = LABEL_CONTENT.filter((mode) => mode !== BRACKET_PAIR);
     // A definition term is a one-line inline run like a title.
     DEFINITION_TERM.contains = [ESCAPE, ...ONE_LINE_VERBATIM, RAW_FORMAT, LINE_COMMENT, ...LINE_INLINE];
+    // A term and its descriptions in a quoted footnote body.
+    BLOCKQUOTE.contains.push(
+        {
+            className: 'punctuation',
+            begin: /(?=:)(?<=(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*>(?: ?>)*[ \t]+)::(?= +[^ \t\r\n])/,
+            'on:begin': scopeUnless('punctuation', (m) => quotedFootnoteTerm(m.input, m.input.lastIndexOf('\n', m.index - 1) + 1) === null),
+        },
+        {
+            className: 'punctuation',
+            begin: /(?=:)(?<=(?<![^\r\n])(?:(?<![\s\S])\uFEFF)?[ \t]*>(?: ?>)*[ \t]*):(?= +[^ \t\r\n])/,
+            'on:begin': scopeUnless('punctuation', (m) => !quotedFootnoteDescription(m.input, m.input.lastIndexOf('\n', m.index - 1) + 1)),
+        },
+    );
     // A term indented into an open description's paragraph is its lazy text,
     // unless a column-0 comment line right above closed that paragraph.
     DEFINITION_TERM['on:begin'] = (match) => {
-        const indent = indentColumns(/^\uFEFF?([ \t]*)/.exec(match[0])[1]);
+        const lead = /^\uFEFF?([ \t]*)/.exec(match[0])[1];
+        const indent = lineColumns(match.input, match.index, lead);
         if (indent > entryColumn && indent < descriptionColumn
             && !(match.index > 0 && match.input.startsWith('%%', match.input.lastIndexOf('\n', match.index - 2) + 1))) {
             match.rule.scope = undefined;
+            foldedTermLine = match.index;
             return;
         }
         match.rule.scope = 'title';
         termColumn = indent;
+        lastTermTabbed = lead.includes('\t');
+        foldedTermLine = -1;
         descriptionColumn = Infinity;
     };
     // The content of a quoted heading or caption line: entered right after

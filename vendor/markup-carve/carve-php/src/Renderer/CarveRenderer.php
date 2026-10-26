@@ -143,11 +143,6 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
     }
 
     /**
-     * @var list<string>
-     */
-    private const ADMONITION_TYPES = ['note', 'tip', 'warning', 'danger', 'info', 'success', 'example', 'quote'];
-
-    /**
      * Canonical definition marker.
      *
      * @var string
@@ -368,7 +363,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
      *
      * @var string
      */
-    protected const NOT_OFFERED_PER_OCCURRENCE = '\\`"\'^!$';
+    protected const NOT_OFFERED_PER_OCCURRENCE = '`"\'^!$';
 
     /**
      * What separates two backtick runs that would otherwise merge: an empty
@@ -1543,9 +1538,14 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                 $rendered = $this->renderBlock($block);
                 if (
                     $item !== null && $block instanceof Paragraph
-                    && $previousEmitted instanceof ListBlock && $rendered === '\\+'
+                    && $previousEmitted instanceof ListBlock
                 ) {
-                    $rendered = '+';
+                    $taskFence = $this->nestedFenceTailIsTask($previousEmitted);
+                    if ($taskFence === true && ($rendered === '\\+' || str_starts_with($rendered, "\\+\n"))) {
+                        $rendered = ' +' . substr($rendered, 2);
+                    } elseif ($rendered === '\\+') {
+                        $rendered = '+';
+                    }
                 }
                 $moved = $item !== null
                     && self::spellsSomething($rendered)
@@ -2154,7 +2154,10 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                 if ($needsLooseItem) {
                     $this->recordListTightnessLost($item);
                 }
-                $content = $this->trimNonNbsp($this->renderListItem($item, $node->isTight() && !$needsLooseItem));
+                $content = $this->trimNonNbsp($this->renderListItem(
+                    $item,
+                    $node->isTight() && !$needsLooseItem,
+                ));
                 // A definition authored on an item's marker line is collected
                 // into the document, leaving the item empty. Spell it back on
                 // that same marker line. Using `+` for the empty item would
@@ -2555,6 +2558,29 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         return false;
     }
 
+    /**
+     * Null means no fence; false means a plain item; true means a task item.
+     */
+    private function nestedFenceTailIsTask(?Node $previous): ?bool
+    {
+        if (!$previous instanceof ListBlock) {
+            return null;
+        }
+        $items = $previous->getChildren();
+        $item = $items === [] ? null : $items[array_key_last($items)];
+        if (!$item instanceof ListItem) {
+            return null;
+        }
+        $children = $item->getChildren();
+        $tail = $children === [] ? null : $children[array_key_last($children)];
+
+        if (!$tail instanceof CodeBlock && !$tail instanceof RawBlock) {
+            return null;
+        }
+
+        return $item->isTask();
+    }
+
     protected function renderListItem(ListItem $node, bool $tight = false): string
     {
         $children = $node->getChildren();
@@ -2618,8 +2644,15 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                 $rendered = $this->atAnAuthoredBodyColumn(
                     fn (): string => $this->renderBlock($child),
                 );
-                if ($child instanceof Paragraph && $rendered === '+' && ($this->listDepth > 1 || $this->indentedHostDepth > 0)) {
-                    $rendered = '\\+';
+                $barePlus = $rendered === '+' || str_starts_with($rendered, "+\n");
+                $escapedPlus = $rendered === '\\+' || str_starts_with($rendered, "\\+\n");
+                if ($child instanceof Paragraph && ($barePlus || $escapedPlus)) {
+                    $taskFence = $this->nestedFenceTailIsTask($previousEmitted);
+                    if ($taskFence === true) {
+                        $rendered = ' +' . substr($rendered, $escapedPlus ? 2 : 1);
+                    } elseif ($taskFence === null && $rendered === '+' && ($this->listDepth > 1 || $this->indentedHostDepth > 0)) {
+                        $rendered = '\\+';
+                    }
                 }
                 if ($rendered === '') {
                     $previous = $child;
@@ -2664,6 +2697,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                     if (
                         $this->quoteHostDepth > 0 && !$child instanceof Paragraph
                         && !$child instanceof CodeBlock
+                        && !$child instanceof Div && !$child instanceof Figure
                     ) {
                         $out .= "\n" . $rendered;
                         $previous = $child;
@@ -2882,13 +2916,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
 
     protected function admonitionKind(Div $node): ?string
     {
-        foreach ($node->getClassEntries() as $class) {
-            if (in_array($class, self::ADMONITION_TYPES, true)) {
-                return $class;
-            }
-        }
-
-        return null;
+        return $node->admonitionKind();
     }
 
     /**
@@ -3536,19 +3564,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             // different `separatorWidths` and broke `parse(fmt(x)) == parse(x)`.
             // With no field at all the single default cell stands in, which is
             // the pre-existing shape for an importer-forced delimiter row.
-            $separators = [];
-            $cellCount = $columnWidths !== [] ? count($columnWidths) : count($headerCells);
-            for ($index = 0; $index < $cellCount; $index++) {
-                $width = $columnWidths[$index] ?? 3;
-                $alignment = isset($headerCells[$index])
-                    ? $headerCells[$index]->getAlignment()
-                    : TableCell::ALIGN_DEFAULT;
-                if ($width > $this->separatorExpansionRemaining) {
-                    throw new SourceUnspellableException('table', 'separator widths exceed the document expansion budget');
-                }
-                $this->separatorExpansionRemaining -= $width;
-                $separators[] = $this->renderTableSeparator($width, $alignment);
-            }
+            $separators = $this->renderTableSeparators($columnWidths, $headerCells);
             if ($this->alignTables) {
                 array_splice($rowSlots, 1 + count($continuations[0] ?? []), 0, [['prefix' => '|', 'cells' => $separators !== [] ? $separators : ['---'], 'attrs' => '']]);
             } else {
@@ -3556,22 +3572,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             }
         }
         if ($this->alignTables) {
-            $written = $this->writtenSentinelSpellings();
-            $widths = [];
-            $cellWidths = [];
-            foreach ($rowSlots as $slotIndex => $slot) {
-                foreach ($slot['cells'] as $column => $cell) {
-                    $cellWidths[$slotIndex][$column] = TableDisplayWidth::width(strtr($cell, $written));
-                    $widths[$column] = max($widths[$column] ?? 0, $cellWidths[$slotIndex][$column]);
-                }
-            }
-            foreach ($rowSlots as $slotIndex => $slot) {
-                $cells = [];
-                foreach ($slot['cells'] as $column => $cell) {
-                    $cells[] = $cell . str_repeat(' ', $widths[$column] - $cellWidths[$slotIndex][$column]);
-                }
-                $rows[] = $slot['prefix'] . implode('|', $cells) . '|' . $slot['attrs'];
-            }
+            $rows = $this->alignTableRows($rowSlots);
         }
         if ($node->hasCaption()) {
             $caption = $node->getCaption();
@@ -3581,6 +3582,61 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
         }
 
         return implode("\n", $rows);
+    }
+
+    /**
+     * @param array<int, int> $columnWidths
+     * @param list<\MarkupCarve\Carve\Node\Block\TableCell> $headerCells
+     *
+     * @throws \MarkupCarve\Carve\Exception\SourceUnspellableException
+     *
+     * @return list<string>
+     */
+    private function renderTableSeparators(array $columnWidths, array $headerCells): array
+    {
+        $separators = [];
+        $cellCount = $columnWidths !== [] ? count($columnWidths) : count($headerCells);
+        for ($index = 0; $index < $cellCount; $index++) {
+            $width = $columnWidths[$index] ?? 3;
+            $alignment = isset($headerCells[$index])
+                ? $headerCells[$index]->getAlignment()
+                : TableCell::ALIGN_DEFAULT;
+            if ($width > $this->separatorExpansionRemaining) {
+                throw new SourceUnspellableException('table', 'separator widths exceed the document expansion budget');
+            }
+            $this->separatorExpansionRemaining -= $width;
+            $separators[] = $this->renderTableSeparator($width, $alignment);
+        }
+
+        return $separators;
+    }
+
+    /**
+     * @param list<array{prefix: string, cells: array<int, string>, attrs: string}> $rowSlots
+     *
+     * @return list<string>
+     */
+    private function alignTableRows(array $rowSlots): array
+    {
+        $written = $this->writtenSentinelSpellings();
+        $widths = [];
+        $cellWidths = [];
+        foreach ($rowSlots as $slotIndex => $slot) {
+            foreach ($slot['cells'] as $column => $cell) {
+                $cellWidths[$slotIndex][$column] = TableDisplayWidth::width(strtr($cell, $written));
+                $widths[$column] = max($widths[$column] ?? 0, $cellWidths[$slotIndex][$column]);
+            }
+        }
+        $rows = [];
+        foreach ($rowSlots as $slotIndex => $slot) {
+            $cells = [];
+            foreach ($slot['cells'] as $column => $cell) {
+                $cells[] = $cell . str_repeat(' ', $widths[$column] - $cellWidths[$slotIndex][$column]);
+            }
+            $rows[] = $slot['prefix'] . implode('|', $cells) . '|' . $slot['attrs'];
+        }
+
+        return $rows;
     }
 
     /**
@@ -3797,15 +3853,7 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             $this->recordUnspellableField($cell, 'blocks', 'Carve table cells cannot hold blocks');
         }
         $attrs = $this->renderAttrs($cell);
-        // A lone span marker keeps a SPACE before it. Glued to the opening pipe,
-        // `<` is also the left-alignment sigil, and the two readings differ: the
-        // executable spec reads `|<|` as alignment on an empty cell where all
-        // three engines read a colspan (carve#710). `alignment_marker` is
-        // defined as glued and `colspan_marker` may carry surrounding
-        // whitespace, so the padded form means the same thing to every reader
-        // and the writer must not emit the ambiguous one. `^` is not an
-        // alignment sigil, but takes the same shape so a row of span cells stays
-        // readable.
+        // A lone span marker reads as a span with any surrounding padding.
         //
         // A cell attribute block is GLUED to the pipe here, because a span cell
         // has no marker run for it to bind after (PART 9 §5 T10); the space
@@ -3842,6 +3890,29 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
             $this->tableCellDepth--;
             $this->edgeCellBreaks = [];
             $this->flattenedTableCell = $previousFlattenedCell;
+        }
+
+        if (trim($content, ' ') === '') {
+            if ($align === '<' && !($cell->isHeader() && $markHeader)) {
+                $align = '';
+                if ($cell->isHeader()) {
+                    $this->recordUnspellableField($cell, 'align', 'An empty cell cannot spell a left alignment marker');
+                }
+            }
+            if ($valign === '^') {
+                $valign = '';
+                if ($cell->isHeader()) {
+                    $this->recordUnspellableField($cell, 'valign', 'An empty cell cannot spell a top alignment marker');
+                }
+            }
+            $inheritHorizontal = $align === '' && $valign !== '' ? '?' : '';
+            $prefix = ($cell->isHeader() && $markHeader ? '=' : '') . $align . $inheritHorizontal . $valign . $attrs;
+        } elseif (($content === '<' || $content === '^') && $prefix === '') {
+            $content = '\\' . $content;
+        }
+
+        if (!$cell->isHeader() && str_starts_with($content, '\\= ')) {
+            $content = substr($content, 1);
         }
 
         return $this->padCell($prefix, $content);
@@ -6647,6 +6718,9 @@ class CarveRenderer implements RendererInterface, RenderLossAwareRendererInterfa
                 return $escaped ? '\\]' : ']';
             }
             if ($minimal && ($char === '[' || $char === ']' || $char === '(')) {
+                return $char;
+            }
+            if ($minimal && $char === '\\') {
                 return $char;
             }
             // PART 11 section 2's decision is taken per OPENER OCCURRENCE.

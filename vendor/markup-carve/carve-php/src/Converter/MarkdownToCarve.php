@@ -17,15 +17,21 @@ use MarkupCarve\Carve\Converter\Markdown\CarrierContext;
 use MarkupCarve\Carve\Converter\Markdown\CarrierStage;
 use MarkupCarve\Carve\Converter\Markdown\DestinationEncoding;
 use MarkupCarve\Carve\Converter\Markdown\EmailText;
+use MarkupCarve\Carve\Converter\Markdown\FenceWork;
 use MarkupCarve\Carve\Converter\Markdown\HeadingFragments;
 use MarkupCarve\Carve\Converter\Markdown\ImportWork;
 use MarkupCarve\Carve\Converter\Markdown\InlineContext;
 use MarkupCarve\Carve\Converter\Markdown\InlineStage;
+use MarkupCarve\Carve\Converter\Markdown\ListColumns;
 use MarkupCarve\Carve\Converter\Markdown\ListMarkers;
+use MarkupCarve\Carve\Converter\Markdown\QuoteBlankRun;
+use MarkupCarve\Carve\Converter\Markdown\QuoteRunState;
+use MarkupCarve\Carve\Converter\Markdown\RawHtmlBlockState;
 use MarkupCarve\Carve\Converter\Markdown\ReferenceContext;
 use MarkupCarve\Carve\Converter\Markdown\ReferenceStage;
 use MarkupCarve\Carve\Converter\Markdown\TableContext;
 use MarkupCarve\Carve\Converter\Markdown\TableStage;
+use MarkupCarve\Carve\Converter\Markdown\TableWork;
 use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
 use MarkupCarve\Carve\Node\Block\BlockQuote;
 use MarkupCarve\Carve\Node\Block\Heading;
@@ -359,8 +365,6 @@ class MarkdownToCarve
 
     /**
      * Convert Markdown text to Carve text.
-     *
-     * @throws \LogicException
      */
     public function convert(string $markdown): string
     {
@@ -383,11 +387,8 @@ class MarkdownToCarve
         // (markup-carve/carve#2850). Everything this probe dirties is reset
         // below, before the conversion proper reads any of it.
         $carrierOriginal = $markdown;
-        $markdown = $this->carrierStage->prepareCarrierMarkers($markdown, $this->markdownHtmlBlockLines($markdown));
         $inlineCarriers = new InlineCarrierReader();
-        if (!$this->carrierContext->carrierFallbackMode && !$this->carrierContext->carrierDamaged) {
-            $markdown = $inlineCarriers->prepare($markdown);
-        }
+        $markdown = $this->prepareCarrierInput($markdown, $inlineCarriers);
         $this->resetConversionState($markdown);
         if ($whitespaceOnly !== null) {
             return $whitespaceOnly;
@@ -396,13 +397,7 @@ class MarkdownToCarve
         // Preserve exact edges when a plain paragraph needs no rewrite.
         $plain = str_replace(["\r\n", "\r"], "\n", $markdown);
         $plainBody = rtrim($plain, "\n");
-        if (
-            !ImportWork::$on && !$this->carrierContext->carrierFallbackMode && !$this->carrierContext->carrierDamaged
-            && $this->carrierContext->carrierSlots === []
-            && $plainBody !== '' && $plainBody[0] !== ' ' && !str_contains($plainBody, '  ')
-            && !str_contains($plainBody, 'CARVEINLINE')
-            && preg_match('/\A[\p{L}\p{N} ]+\z/u', $plainBody) === 1
-        ) {
+        if ($this->canPreservePlainParagraph($plainBody)) {
             return $plain;
         }
 
@@ -416,50 +411,15 @@ class MarkdownToCarve
         $this->referenceContext->markdownFrontmatterLines = count($frontmatter);
         $this->frontmatterSynthesized = $frontmatter !== [];
         $lines = $this->referenceStage->extractReferenceDefinitions(array_slice($allLines, count($frontmatter)));
-        if (!$this->referenceContext->importingFootnoteBody) {
-            $this->inlineContext->importedFootnoteLabels = [];
-        }
-        $reservedFootnotes = [];
-        preg_match_all('/\[\^([^[\]\n]++)\]/', $markdown, $candidates);
-        foreach ($candidates[1] as $label) {
-            if (preg_match('/^carve-import-footnote-(\d+)$/i', LabelKey::normalize($this->inlineStage->decodeLinkTitle($label)), $reserved) === 1) {
-                $reservedFootnotes[(int)$reserved[1]] = true;
-            }
-        }
-        $serial = 1;
-        foreach ($this->inlineContext->markdownFootnoteLabels as $label) {
-            if (!str_contains($label, '|') && $this->inlineStage->decodeLinkTitle($label) === $label) {
-                continue;
-            }
-            $key = $label;
-            if (!isset($this->inlineContext->importedFootnoteLabels[$key])) {
-                while (isset($reservedFootnotes[$serial])) {
-                    $serial++;
-                }
-                $this->inlineContext->importedFootnoteLabels[$key] = 'carve-import-footnote-' . $serial++;
-            }
-        }
+        $this->prepareImportedFootnoteLabels($markdown);
         $result = [];
         // Where $result holds a thematic break this conversion wrote, so the
         // frontmatter-collision guard below respells those lines and no others.
         $breakLines = [];
-        $inCodeBlock = false;
-        $fenceChar = '';
-        $fenceLength = 0;
-        // Leading spaces to strip from the open fence's opener/body/closer, so
-        // the migrated fence sits at its container's content column (see opener).
-        $fenceStrip = 0;
-        // The list item content column an open fence sits in; 0 at top level.
-        $fenceItemCol = 0;
-        // Where the open fence's opener sits in $result, what precedes its
-        // fence run there, and its info string. The opener is rewritten at the
-        // closer, once the body says how long the canonical fence has to be.
-        $fenceOut = -1;
-        $fenceRun = 0;
-        $fenceInfo = '';
+        $fence = new FenceWork();
         // Stack of enclosing list items' content columns (outermost first), so
         // a fence is re-based to the DEEPEST item that still contains it.
-        $listCols = [];
+        $listCols = new ListColumns();
         // Was the previous line blank? A dedented line leaves a list item only
         // when a blank precedes it; without a blank it is lazy paragraph
         // continuation and the item stays open (CommonMark).
@@ -475,26 +435,11 @@ class MarkdownToCarve
         $shiftFrom = 0;
         $shiftCol = 0;
         $shiftBy = 0;
-        $fenceShift = 0;
 
-        // Raw-HTML block tracking. `$htmlCloser` is the terminator pattern of an
-        // open CommonMark condition 1-5 block (`</script>`, `-->`, ...),
-        // `$htmlBreakOwed` records that such a block ended on the line just
-        // emitted, so the next non-blank line starts a block of its own, and
-        // `$htmlBlockOpen` marks a condition 6 or 7 block, which runs to the
-        // next blank line where a condition 1-5 block runs past one. Inside an
-        // open block nothing opens another, so the `</div>` closing a
-        // multi-line element stays part of it. Every kind ends where its
-        // container does, which `$htmlContainer` records.
-        $htmlCloser = null;
-        $htmlBreakOwed = false;
-        $htmlBlockOpen = false;
-        $htmlPrevHadContent = false;
-        $htmlContainer = null;
+        $rawHtmlBlock = new RawHtmlBlockState();
 
-        // The column count of the GFM table whose body rows are being written,
-        // or 0 outside one.
-        $tableWidth = 0;
+        // The GFM table whose body rows are being written.
+        $tableWork = new TableWork();
 
         // Where $result holds a blank line of the source, as opposed to one the
         // conversion put in to separate two blocks.
@@ -504,20 +449,13 @@ class MarkdownToCarve
         // previous quote line as prefix and text (null once the run breaks),
         // and the prefix a lazy line of the open quote paragraph takes ('' when
         // the paragraph's lines sit at different depths, null for none).
-        $quoteMarkers = [];
-        $quotePrev = null;
-        $quoteLazy = null;
-        $quoteRunContentAt = [];
-        $quoteBlankEnd = -1;
-        $quoteBlankFutureContent = false;
-        $quoteBlankPrefix = '';
+        $quoteState = new QuoteRunState();
+        $quoteBlankRun = new QuoteBlankRun(Closure::fromCallable([$this, 'normalizeBlockquoteMarkers']));
         // Whether the last line left a paragraph open inside a list item, and
         // the quote prefix and column of a quote paragraph it left open there:
         // a lazy line continues either.
         $itemParagraph = false;
         $itemQuote = null;
-        // The column a GFM table under way is written at.
-        $tableCol = 0;
         // Whether the last item line was code or a table the item holds; a
         // block that then leaves every item is set apart from the list.
         $closedItem = false;
@@ -532,45 +470,18 @@ class MarkdownToCarve
             $this->inlineContext->inlineRunContinuesPrevious = $i > 0
                 && trim($lines[$i - 1]) !== ''
                 && $this->nextLineContinuesThisParagraph($lines[$i - 1], $lines[$i], false);
-            if (!$inCodeBlock && $emptyMarkerColumn !== null && trim($lines[$i]) !== '') {
-                if ($prevBlank && $this->indentWidth($lines[$i]) > $emptyMarkerColumn) {
-                    while ($listCols !== [] && end($listCols) > $emptyMarkerColumn) {
-                        array_pop($listCols);
-                    }
-                    $listMarkers->end($emptyMarkerColumn);
-                }
-                $emptyMarkerColumn = null;
-            }
-            if (!$inCodeBlock) {
-                $lines[$i] = $this->normalizeListMarkerPadding($lines[$i], $listCols);
-            }
-            $bareMarker = !$inCodeBlock && preg_match('/^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]*$/', $lines[$i]) === 1;
-            $bareParagraphMarker = $bareMarker
-                && $listCols !== []
-                && $this->indentWidth($lines[$i]) >= (int)end($listCols)
-                && ($itemParagraph || $prevLineType === 'text');
-            if ($bareMarker) {
-                $column = $this->indentWidth($lines[$i]);
-                $holder = 0;
-                foreach ($listCols as $col) {
-                    if ($col <= $column) {
-                        $holder = $col;
-                    }
-                }
-                $marker = rtrim($lines[$i], " \t");
-                $next = $lines[$i + 1] ?? '';
-                if (
-                    $column - $holder < 4
-                    && !$bareParagraphMarker
-                    && ($prevLineType !== 'text' || $listMarkers->hasListAt($column))
-                ) {
-                    $lines[$i] = $marker . ' +';
-                    $emptyMarkerLines[$i] = true;
-                    if (trim($next) === '') {
-                        $emptyMarkerColumn = $column;
-                    }
-                }
-            }
+            $bareParagraphMarker = $this->prepareImportedBareMarker(
+                $lines,
+                $i,
+                $fence,
+                $listCols,
+                $listMarkers,
+                $prevBlank,
+                $itemParagraph,
+                $prevLineType,
+                $emptyMarkerColumn,
+                $emptyMarkerLines,
+            );
             $line = $lines[$i];
             $trimmed = trim($line);
             $wasPrevBlank = $prevBlank;
@@ -589,101 +500,30 @@ class MarkdownToCarve
             // content, so its width is NOT part of the column); a blank line is
             // transparent; a non-blank line pops items whose content starts to
             // its right. Code content never changes list tracking.
-            if (!$inCodeBlock) {
-                // Columns, not bytes: a tab advances to the next four-column
-                // stop, so measuring it as one byte put `\tcode` to the LEFT of
-                // a two-column item and popped the item that holds it.
-                $indent = $this->indentWidth($line);
-                // A dedented line leaves a list item when a blank precedes it OR
-                // the line itself starts a block (heading, block quote, fence,
-                // thematic break) -- those interrupt lazy continuation (§10).
-                // A raw-HTML block opener interrupts lazy continuation the same
-                // way a heading or a fence does, so a dedented one leaves the
-                // item rather than being read as more of its paragraph.
-                // Four columns past the item holding it, an opener starts nothing.
-                $holderCol = 0;
-                foreach ($listCols as $col) {
-                    if ($col <= $indent) {
-                        $holderCol = $col;
-                    }
-                }
-                $startsBlock = $indent - $holderCol < 4 && (
-                    preg_match('/^(#{1,6}([ \t]|$)|>|`{3,}|~{3,}|-{3,}$|\*{3,}$|_{3,}$)/', $trimmed) === 1
-                    || preg_match(self::THEMATIC_BREAK, $trimmed) === 1
-                    || $this->htmlBlockInterrupts($trimmed)
-                );
-                // Four columns past the item holding it, a marker under an open
-                // paragraph is text of that paragraph (indented code cannot
-                // interrupt one).
-                if (($lazyAllowed || $lazyQuote !== null) && preg_match('/^([ \t]*)(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)/', $line, $any) === 1) {
-                    $markerIndent = $this->columnWidth($any[1]);
-                    $parentContent = 0;
-                    foreach ($listCols as $col) {
-                        if ($col <= $markerIndent) {
-                            $parentContent = $col;
-                        }
-                    }
-                    $overMarker = $markerIndent >= $parentContent + 4;
-                }
-                // Only an ordered marker numbered 1 interrupts a paragraph, here one the item holding it has open.
-                $paragraphMarker = !$overMarker
-                    && $lazyAllowed
-                    && $listCols !== []
-                    && end($listCols) <= $indent
-                    && $indent - $holderCol < 4
-                    && $this->isHeldOrderedMarker($line, $listMarkers);
-                if (
-                    !$overMarker
-                    && $indent - $holderCol < 4
-                    && !($prevLineType === 'text' && preg_match('/^[ \t]*0*(?:[2-9]|1\d)\d*[.)]/', $line) === 1 && !$listMarkers->hasListAt($indent))
-                    && !$paragraphMarker
-                    && preg_match('/^([ \t]*)(?:[-*+]|[0-9]+[.)]) +/', $line, $lm) === 1
-                    && preg_match('/\S/', substr($line, strlen($lm[0]))) === 1
-                    // A thematic break outranks a list marker in CommonMark, so
-                    // `- - -` opens no item and closes the ones it dedents past.
-                    && preg_match(self::THEMATIC_BREAK, $trimmed) !== 1
-                ) {
-                    $markerIndent = $this->columnWidth($lm[1]);
-                    while ($listCols !== [] && end($listCols) > $markerIndent) {
-                        array_pop($listCols);
-                    }
-                    $listCols[] = $this->itemContentColumn($lm[0]);
-                    // And the items the line nests (`- - a`), the innermost perhaps
-                    // holding indented code, one column past its marker.
-                    $nestedEnd = strlen($lm[0]);
-                    foreach (ListMarkers::nestedItemsOnLine($line, strlen($lm[0])) as $inner) {
-                        $listCols[] = $inner['content'];
-                        $nestedEnd = $inner['end'];
-                    }
-                    if (preg_match('/^(?:[-*+]|\d{1,9}[.)])(?= {5,}\S)/', substr($line, $nestedEnd), $codeItem) === 1) {
-                        $listCols[] = $this->columnWidth(substr($line, 0, $nestedEnd + strlen($codeItem[0]))) + 1;
-                    }
-                } else {
-                    // A fence takes no lazy line, so a line left of the item after
-                    // one leaves the item too.
-                    if ($trimmed !== '' && ($wasPrevBlank || $startsBlock || in_array($prevLineType, ['code', 'code_fence'], true))) {
-                        while ($listCols !== [] && end($listCols) > $indent) {
-                            array_pop($listCols);
-                        }
-                    }
-                    if ($trimmed !== '') {
-                        $listMarkers->end($listCols === [] ? 0 : (int)end($listCols));
-                    }
-                }
-            }
+            [$overMarker, $paragraphMarker, $holderCol] = $this->trackImportedListColumns(
+                $line,
+                $trimmed,
+                $listCols,
+                $listMarkers,
+                $fence,
+                $lazyAllowed,
+                $lazyQuote,
+                $prevLineType,
+                $wasPrevBlank,
+            );
             if (
-                $afterClosedItem && $trimmed !== '' && ($listCols === [] || $listCols[0] > $this->indentWidth($line)) && end($result) !== ''
+                $afterClosedItem && $trimmed !== '' && ($listCols->isEmpty() || $listCols->outermost() > $this->indentWidth($line)) && end($result) !== ''
                 && !(preg_match('/^[ \t]*(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)/', $line) === 1
                     && preg_match(self::THEMATIC_BREAK, $trimmed) !== 1)
             ) {
                 $result[] = '';
             }
-            $shiftCol = $inCodeBlock ? $fenceItemCol : ($listCols === [] ? 0 : (int)end($listCols));
-            $shiftBy = $inCodeBlock ? $fenceShift : $listMarkers->shiftAt($shiftCol);
+            $shiftCol = $fence->active ? $fence->itemColumn : $listCols->innermost();
+            $shiftBy = $fence->active ? $fence->shift : $listMarkers->shiftAt($shiftCol);
 
             if ($bareParagraphMarker) {
                 $text = rtrim(ltrim($line, " \t"), " \t");
-                $contentCol = (int)end($listCols);
+                $contentCol = $listCols->innermost();
                 $result[] = $this->inlineStage->convertInlineFormatting(str_repeat(' ', $contentCol) . $text, !$this->nextLineContinuesThisParagraph($line, $lines[$i + 1] ?? '', false));
                 $itemParagraph = true;
                 $prevLineType = 'list';
@@ -699,7 +539,7 @@ class MarkdownToCarve
                     $result[] = $this->inlineStage->convertInlineFormatting(str_repeat(' ', $lazyQuote['col']) . $lazyQuote['prefix'] . $text, !$this->nextLineContinuesThisParagraph($line, $lines[$i + 1] ?? '', false));
                     $itemQuote = $lazyQuote;
                 } else {
-                    $result[] = $this->inlineStage->convertInlineFormatting(str_repeat(' ', $listCols === [] ? 0 : (int)end($listCols)) . $text, !$this->nextLineContinuesThisParagraph($line, $lines[$i + 1] ?? '', false));
+                    $result[] = $this->inlineStage->convertInlineFormatting(str_repeat(' ', $listCols->innermost()) . $text, !$this->nextLineContinuesThisParagraph($line, $lines[$i + 1] ?? '', false));
                     $itemParagraph = true;
                 }
                 $prevLineType = 'list';
@@ -712,12 +552,12 @@ class MarkdownToCarve
             // item's content column, as fmt writes it. Four columns past the item
             // holding it a line opens nothing, since indented code cannot
             // interrupt a paragraph.
-            $lazyCol = $listCols === [] ? 0 : (int)end($listCols);
+            $lazyCol = $listCols->innermost();
             $lineIndent = $this->indentWidth($line);
             if (
-                !$inCodeBlock
+                !$fence->active
                 && ($lazyAllowed || $lazyQuote !== null)
-                && $listCols !== []
+                && !$listCols->isEmpty()
                 && $lineIndent < $lazyCol
                 && preg_match('/^[ \t]*(?:[-*+]|\d+[.)])(?:[ \t]|$)/', $line) !== 1
                 && ($this->isParagraphLine($lines, $i) || $lineIndent - $holderCol >= 4)
@@ -745,7 +585,7 @@ class MarkdownToCarve
             // item's content column: on a line continuing a paragraph no indent
             // is code and none is content, so `fmt` writes the line at the
             // container's column (carve-php#2384).
-            if (!$inCodeBlock && $prevLineType === 'text' && $listCols === [] && $trimmed !== '' && $lineIndent >= 4) {
+            if (!$fence->active && $prevLineType === 'text' && $listCols->isEmpty() && $trimmed !== '' && $lineIndent >= 4) {
                 // An ordered marker other than 1 interrupts no paragraph anyway.
                 $opener = preg_match('/^0*(?:[2-9]|1\d)\d*[.)]/', $trimmed) === 1 ? $trimmed : $this->escapeBlockOpener($trimmed);
                 $result[] = $this->inlineStage->convertInlineFormatting($opener, !$this->nextLineContinuesThisParagraph($line, $lines[$i + 1] ?? '', false));
@@ -755,9 +595,9 @@ class MarkdownToCarve
 
             // A fence may be indented up to three columns past its CONTAINER's
             // content column, not past column 0.
-            $fenceContentCol = $listCols === [] ? 0 : (int)end($listCols);
+            $fenceContentCol = $listCols->innermost();
             if (
-                !$inCodeBlock
+                !$fence->active
                 && preg_match('/^([ \t]*)(`{3,}|~{3,})(.*)$/', $line, $matches) === 1
                 && $this->columnWidth($matches[1]) <= $fenceContentCol + 3
                 // A backtick in a backtick fence's info string makes it a code
@@ -770,9 +610,6 @@ class MarkdownToCarve
                     $result[] = '';
                 }
 
-                $inCodeBlock = true;
-                $fenceChar = $matches[2][0];
-                $fenceLength = strlen($matches[2]);
                 $info = $this->fenceLanguage($matches[3], $this->sourceLine($i));
                 // Re-base the fence to its container's content column: strip
                 // only the indentation ABOVE that column. At document level the
@@ -780,13 +617,8 @@ class MarkdownToCarve
                 // fence sitting at its item's content column keeps its place in
                 // the item. The same strip comes off the body and closer.
                 $openerIndent = $this->columnWidth($matches[1]);
-                $fenceStrip = max(0, $openerIndent - $fenceContentCol);
-                $fenceItemCol = $fenceContentCol;
-                $fenceShift = $shiftBy;
-                $fenceOut = count($result);
-                $fenceRun = strlen($matches[2]);
-                $fenceInfo = $info;
-                $result[] = $this->stripColumns($matches[1], $fenceStrip) . $matches[2] . $info;
+                $fence->begin($matches[2], max(0, $openerIndent - $fenceContentCol), $fenceContentCol, $shiftBy, count($result), $info);
+                $result[] = $this->stripColumns($matches[1], $fence->strip) . $matches[2] . $info;
                 $prevLineType = 'code_fence';
 
                 continue;
@@ -794,46 +626,38 @@ class MarkdownToCarve
 
             // A fence in a list item ends where the item does (CommonMark), so
             // a dedented line closes it and is read again outside it.
-            if ($inCodeBlock && $fenceItemCol > 0 && trim($line) !== '' && $this->indentWidth($line) < $fenceItemCol) {
-                $result[] = $this->closeFence($result, $fenceOut, $fenceRun, $fenceInfo, $fenceItemCol);
+            if ($fence->active && $fence->itemColumn > 0 && trim($line) !== '' && $this->indentWidth($line) < $fence->itemColumn) {
+                $result[] = $this->closeFence($result, $fence->outputIndex, $fence->length, $fence->info, $fence->itemColumn);
                 // After a nested item's closer Carve reads the line as lazy content of
                 // the parent item: keep the Markdown blank line, and add one when the line leaves the list.
-                if (count($listCols) > 1 && ($wasPrevBlank || $this->indentWidth($line) < (int)$listCols[0])) {
+                if ($listCols->count() > 1 && ($wasPrevBlank || $this->indentWidth($line) < $listCols->outermost())) {
                     $result[] = '';
                 }
-                $inCodeBlock = false;
-                $fenceChar = '';
-                $fenceLength = 0;
-                $fenceStrip = 0;
-                $fenceItemCol = 0;
+                $fence->end();
                 $i--;
 
                 continue;
             }
 
-            if ($inCodeBlock) {
+            if ($fence->active) {
                 $closerIndent = $this->indentWidth($line);
                 // The strip never reaches below the item's own column: a body
                 // line indented no further than the item keeps its place in it.
-                $lineStrip = min($fenceStrip, max(0, $closerIndent - $fenceItemCol));
+                $lineStrip = min($fence->strip, max(0, $closerIndent - $fence->itemColumn));
                 $dedented = $lineStrip > 0 ? $this->stripColumns($line, $lineStrip) : $line;
                 if (
-                    $closerIndent <= $fenceItemCol + 3
-                    && preg_match('/^' . preg_quote($fenceChar, '/') . '{' . $fenceLength . ',}[ \t]*$/', ltrim($line, " \t")) === 1
+                    $closerIndent <= $fence->itemColumn + 3
+                    && preg_match('/^' . preg_quote($fence->char, '/') . '{' . $fence->length . ',}[ \t]*$/', ltrim($line, " \t")) === 1
                 ) {
-                    $inCodeBlock = false;
-                    $fenceChar = '';
-                    $fenceLength = 0;
-                    $fenceStrip = 0;
-                    $result[] = $this->closeFence($result, $fenceOut, $fenceRun, $fenceInfo, $fenceItemCol);
+                    $result[] = $this->closeFence($result, $fence->outputIndex, $fence->length, $fence->info, $fence->itemColumn);
                     if (
                         $i + 1 < $lineCount && trim($lines[$i + 1]) !== ''
                         && !(preg_match('/^[ \t]*(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)/', $lines[$i + 1]) === 1
-                            && $this->indentWidth($lines[$i + 1]) < $fenceItemCol)
+                            && $this->indentWidth($lines[$i + 1]) < $fence->itemColumn)
                     ) {
                         $result[] = '';
                     }
-                    $fenceItemCol = 0;
+                    $fence->end();
                     $prevLineType = 'code_fence';
                 } else {
                     $result[] = $dedented;
@@ -847,7 +671,7 @@ class MarkdownToCarve
             // it takes the first-block form. After text a bare `-` is a setext underline.
             if (
                 $prevLineType !== 'text'
-                && ($listCols === [] || strspn($line, ' ') < (int)end($listCols))
+                && ($listCols->isEmpty() || strspn($line, ' ') < $listCols->innermost())
                 && preg_match('/^([-*+]|\d{1,9}[.)])[ \t]*$/', $trimmed) === 1
             ) {
                 $line = rtrim($line, " \t") . ' +';
@@ -862,7 +686,7 @@ class MarkdownToCarve
                 && !($prevLineType === 'text' && $ordered !== null && (int)$ordered[1] !== 1)
                 && !$paragraphMarker;
 
-            $contentCol = $listCols === [] ? 0 : (int)end($listCols);
+            $contentCol = $listCols->innermost();
             if (
                 $prevLineType === 'blank' && $contentCol > 0 && !$isList && !$isBlockquote && !$isHeading
                 && $indent > $contentCol && $this->indentWidth($line) - $contentCol <= 3
@@ -876,14 +700,14 @@ class MarkdownToCarve
             // (CommonMark 5.1) unless it opens a block of its own; four columns in
             // it opens none, since indented code cannot interrupt a paragraph.
             // fmt writes it with the quote's marker.
-            if ($prevLineType === 'blockquote' && $quoteLazy !== null && $trimmed !== '' && $listCols === [] && !str_starts_with($trimmed, '>')) {
+            if ($prevLineType === 'blockquote' && $quoteState->lazyPrefix !== null && $trimmed !== '' && $listCols->isEmpty() && !str_starts_with($trimmed, '>')) {
                 $plain = preg_match('/^[ \t]*(?:[-*+]|\d+[.)]) +/', $line) !== 1 && $this->isParagraphLine([$line], 0);
                 if ($plain || $this->indentWidth($line) >= 4) {
                     $text = $plain ? $line : $this->escapeBlockOpener(ltrim($line, " \t"));
                     if (preg_match('/^:{3,}(?:[ \t]|$)/', ltrim($text, " \t")) === 1) {
                         $text = '\\' . ltrim($text, " \t");
                     }
-                    $text = $this->escapeDefinitionContinuation($quoteLazy . $text, $lines[$i - 1] ?? '', (string)end($result));
+                    $text = $this->escapeDefinitionContinuation($quoteState->lazyPrefix . $text, $lines[$i - 1] ?? '', (string)end($result));
                     if (
                         preg_match('/\]\(<[^>\n]*\\\\$/', $text) === 1
                         && preg_match('/^[ \t]*>[ \t]*(.*)$/', $lines[$i + 1] ?? '', $next) === 1
@@ -896,134 +720,35 @@ class MarkdownToCarve
                         }
                     }
                     $result[] = $this->inlineStage->convertInlineFormatting($text, !$this->nextLineContinuesThisParagraph($text, $lines[$i + 1] ?? '', false));
-                    $quotePrev = null;
+                    $quoteState->previous = null;
 
                     continue;
                 }
             }
             if (!str_starts_with($trimmed, '>')) {
-                $quoteMarkers = [];
-                $quotePrev = null;
-                $quoteLazy = null;
-                $quoteRunContentAt = [];
+                $quoteState->reset();
+                $quoteBlankRun->resetContent();
             }
 
             // Inside an open raw-HTML block the line is literal content, not a
             // break, so nothing respells it there.
-            $inHtmlBlock = $this->inlineContext->convertRawHtml && ($htmlCloser !== null || $htmlBlockOpen);
+            $inHtmlBlock = $this->inlineContext->convertRawHtml && $rawHtmlBlock->inBlock();
             // A break closes every open block, so the line after it opens one
             // of its own: 'blank', not 'text', or a bare `-` below the rule
             // would be read as a setext underline and stay text.
             $rule = $inHtmlBlock ? null : $this->thematicBreakLine($line, $contentCol);
             if ($rule !== null) {
-                $rulePrefix = $this->referenceStage->quotePrefixOf(ltrim($line));
-                $ruleKey = str_repeat('> ', substr_count($rulePrefix, '>'));
-                if (isset($quoteMarkers[$ruleKey])) {
-                    $quoteMarkers[$ruleKey]->end($this->indentWidth(substr(ltrim($line), strlen($rulePrefix))));
-                }
-                // `fmt` writes a blank line ABOVE a break as well as below
-                // it, because a break is a block and the writer separates two
-                // sibling blocks with CarveRenderer::BLOCK_SEPARATOR. The
-                // import echoed the source instead, so a break written tight
-                // under its predecessor was not a writer fixed point
-                // (carve-php#2989).
-                //
-                // The separator is measured on the EMITTED lines, not the
-                // source: `>>` is written `> >`, and a separator carrying the
-                // source's own markers was read back as paragraph text. It
-                // sits at the shallower of the two containers, by the same
-                // reading as the one below.
-                $above = $result === [] ? null : (string)end($result);
-                if ($above !== null && trim($above, " \t>") !== '') {
-                    $separator = $this->containerSeparator(
-                        $this->quoteDepth($above) < $this->quoteDepth($rule) ? $above : $rule,
-                        $contentCol,
-                    );
-                    // An EMPTY separator inside a list item would make the list
-                    // loose, which `fmt` does not do: it keeps `- a` over
-                    // `  ---` tight. Inside a quote the separator carries the
-                    // quote's markers, so the item's own content is unbroken
-                    // and `fmt` writes it (`  > >`).
-                    if ($separator !== '' || $contentCol === 0) {
-                        $result[] = $separator;
-                    }
-                }
-                $breakLines[] = count($result);
-                $result[] = $rule;
-                $next = $lines[$i + 1] ?? null;
-                if ($next !== null && trim($next) !== '') {
-                    // The separator goes above ANY block, not only a paragraph.
-                    // `fmt` writes a blank line under every thematic break, and
-                    // the blank cannot change a reading, because nothing
-                    // continues a break. Gating it on the next line's kind left
-                    // a heading, a list, a fence, a quote, a table row and a
-                    // second break importing unformatted (carve-php#2385).
-                    //
-                    // It sits at the SHALLOWER of the two containers, the only
-                    // prefix both lines are inside: `> ---` over `foo` takes a
-                    // bare blank, `> > ---` over `> foo` takes `>`.
-                    $result[] = $this->containerSeparator(
-                        $this->quoteDepth($next) < $this->quoteDepth($line) ? $next : $line,
-                        $contentCol,
-                    );
-                }
+                $this->appendImportedThematicBreak($rule, $line, $lines, $i, $contentCol, $quoteState, $result, $breakLines);
                 $prevLineType = 'blank';
 
                 continue;
             }
 
-            if (!$this->inlineContext->convertRawHtml) {
-                $htmlBlock = $this->collectVerbatimHtmlBlock(
-                    $lines,
-                    $i,
-                    $contentCol,
-                    in_array($prevLineType, ['text', 'list', 'blockquote'], true),
-                    $quoteMarkers,
-                );
-                if ($htmlBlock !== null) {
-                    $container = $this->containerKey($line, $contentCol);
-                    $previousWasContainerBlank = $i > 0
-                        && $this->containerKey($lines[$i - 1], $contentCol) === $container
-                        && $this->stripContainerPrefix($lines[$i - 1], $contentCol) === '';
-                    $lastResultKey = array_key_last($result);
-                    if ($previousWasContainerBlank && $lastResultKey !== null) {
-                        $result[$lastResultKey] = rtrim((string)$result[$lastResultKey]);
-                    }
-                    if ($container === '0|0' && !$previousWasContainerBlank && $prevLineType !== 'blank' && $result !== []) {
-                        $result[] = '';
-                    }
-                    foreach ($htmlBlock['lines'] as $htmlLine) {
-                        $result[] = $htmlLine;
-                    }
-                    $i = $htmlBlock['end'];
-                    if ($container === '0|0' && $i + 1 < $lineCount && trim($lines[$i + 1]) !== '') {
-                        $result[] = '';
-                    }
-                    $prevLineType = $container === '0|0'
-                        ? 'code_fence'
-                        : (str_ends_with($container, '|0') ? 'list' : 'blockquote');
+            $html = $this->collectImportedHtmlBlock($line, $lines, $i, $contentCol, $prevLineType, $quoteState, $result);
+            if ($html !== null) {
+                [$i, $prevLineType] = $html;
 
-                    continue;
-                }
-            }
-
-            if ($this->inlineContext->convertRawHtml) {
-                $htmlBlock = $this->collectPairedHtmlBlock($lines, $i, $contentCol);
-                if ($htmlBlock !== null) {
-                    if ($prevLineType !== 'blank' && $result !== []) {
-                        $result[] = $this->containerSeparator($line, $contentCol);
-                    }
-                    foreach ($htmlBlock['lines'] as $htmlLine) {
-                        $result[] = $htmlLine;
-                    }
-                    $i = $htmlBlock['end'];
-                    if ($i + 1 < $lineCount && trim($lines[$i + 1]) !== '') {
-                        $result[] = $this->containerSeparator($line, $contentCol);
-                    }
-                    $prevLineType = 'text';
-
-                    continue;
-                }
+                continue;
             }
 
             // A block-level HTML element is a BLOCK wherever it stands, and
@@ -1050,11 +775,7 @@ class MarkdownToCarve
                     $contentCol,
                     in_array($prevLineType, ['text', 'list', 'blockquote'], true),
                     $isBlank,
-                    $htmlCloser,
-                    $htmlBreakOwed,
-                    $htmlBlockOpen,
-                    $htmlPrevHadContent,
-                    $htmlContainer,
+                    $rawHtmlBlock,
                 )
                 : null;
             if ($separator !== null && !$separatedByCaller) {
@@ -1062,11 +783,11 @@ class MarkdownToCarve
             }
 
             if ($isBlank) {
-                $tableWidth = 0;
+                $tableWork->end();
                 $sourceBlanks[count($result)] = true;
                 if (isset($this->referenceContext->hardReferenceSeparators[$i])) {
                     $listMarkers->end(0);
-                    $listCols = [];
+                    $listCols->clear();
                     $hardListBlanks[count($result)] = true;
                 }
                 $result[] = $line;
@@ -1117,101 +838,24 @@ class MarkdownToCarve
             // A body row of the table above, rebuilt so its padding is what the
             // formatter writes and its cells are fitted to the header, as GFM
             // reads them.
-            if ($tableWidth > 0 && $this->indentWidth($line) >= $tableCol && $this->tableStage->continuesGfmTableBody($this->stripColumns($line, $tableCol))) {
+            if ($tableWork->active() && $this->indentWidth($line) >= $tableWork->column() && $this->tableStage->continuesGfmTableBody($this->stripColumns($line, $tableWork->column()))) {
                 $cells = $this->tableStage->splitPipeCells($trimmed);
-                $this->tableStage->recordTableRowDiagnostics($trimmed, $i, $tableWidth, $cells);
-                $row = $this->tableStage->writeTableRow($cells, [], $tableWidth);
-                $result[] = str_repeat(' ', $tableCol) . $row;
+                $this->tableStage->recordTableRowDiagnostics($trimmed, $i, $tableWork->width(), $cells);
+                $row = $this->tableStage->writeTableRow($cells, [], $tableWork->width());
+                $result[] = str_repeat(' ', $tableWork->column()) . $row;
 
                 continue;
             }
-            $tableWidth = 0;
+            $tableWork->end();
 
-            $itemQuoteLine = $isBlockquote && $contentCol > 0
-                ? $this->normalizeBlockquoteMarkers($this->stripColumns($line, $contentCol)) : null;
-            if ($itemQuoteLine !== null && trim($itemQuoteLine, '> ') === '') {
-                if (
-                    $lazyQuote !== null && isset($lines[$i + 1]) && $this->indentWidth($lines[$i + 1]) < $contentCol
-                    && preg_match('/^[ \t]*(?:[-*+]|\d+[.)])(?=[ \t]|$)/', $lines[$i + 1]) === 1
-                ) {
-                    $prevLineType = 'list';
-
-                    continue;
-                }
-                $result[] = str_repeat(' ', $contentCol) . rtrim($itemQuoteLine);
+            $itemQuoteEnd = $this->collectImportedItemQuote($line, $lines, $i, $isBlockquote, $contentCol, $lazyQuote, $prevLineType, $quoteState, $result);
+            if ($itemQuoteEnd !== null) {
+                $i = $itemQuoteEnd;
                 $prevLineType = 'list';
+                $itemParagraph = false;
+                $itemQuote = null;
 
                 continue;
-            }
-
-            if ($isBlockquote && $contentCol > 0) {
-                // A quoted setext heading on a line that is NOT the item's
-                // first. writeItemContent sees only that one, so without this
-                // the four indented columns reach collectItemQuotedCode below
-                // and become a code block the source never wrote.
-                //
-                // Only where the line OPENS the quoted paragraph. The item's own
-                // line leaves one open without being indented into the item, so
-                // this reads `$lazyQuote` rather than looking at the line above:
-                // a continuation line's four columns are its paragraph's, and
-                // folding from there invents a heading out of the line's own
-                // indentation.
-                $atContent = $this->stripColumns($line, $contentCol);
-                $quoted = $this->normalizeBlockquoteMarkers($atContent);
-                if (preg_match('/^((?:> )+)(.*)$/s', $quoted, $quote) === 1) {
-                    $quotedParagraph = $lazyQuote !== null && $lazyQuote['col'] === $contentCol;
-                    $heldOrdered = $quotedParagraph && preg_match('/^[ \t]*(?!0*1[.)])\d{1,9}[.)][ \t]+/', $quote[2]) === 1;
-                    $itemTable = $heldOrdered ? null : $this->tableStage->collectQuotedItemBlock($lines, $i, $quote[1], $quote[2], $contentCol, $prevLineType === 'blockquote', $quoteMarkers, $quotePrev, $quoteLazy, $result);
-                    if ($itemTable !== null) {
-                        array_push($result, ...$itemTable['lines']);
-                        $i = $itemTable['end'];
-                        $prevLineType = 'list';
-                        $itemParagraph = false;
-                        $itemQuote = null;
-
-                        continue;
-                    }
-                    $table = $this->tableStage->collectQuotedTable($lines, $i, $quote[1], $quote[2], $contentCol);
-                    if ($table !== null) {
-                        foreach ($table['lines'] as $row) {
-                            $result[] = str_repeat(' ', $contentCol) . $row;
-                        }
-                        $i = $table['end'];
-                        $prevLineType = 'list';
-                        $itemParagraph = false;
-                        $itemQuote = null;
-
-                        continue;
-                    }
-                }
-                $quoteIsOpen = $lazyQuote !== null && $lazyQuote['col'] === $contentCol;
-                $quotedSetext = $quoteIsOpen ? null : $this->foldItemQuotedSetext(
-                    $lines,
-                    $i,
-                    // One to three columns of slack read as none, as they do at
-                    // the top level; four are the paragraph's own.
-                    $this->indentWidth($atContent) <= 3 ? ltrim($atContent, " \t") : $atContent,
-                    $contentCol,
-                );
-                if ($quotedSetext !== null) {
-                    $result[] = str_repeat(' ', $contentCol) . $quotedSetext[0];
-                    $i = $quotedSetext[1];
-                    $prevLineType = 'list';
-                    $itemParagraph = false;
-                    $itemQuote = null;
-
-                    continue;
-                }
-                $quotedCode = $this->collectItemQuotedCode($lines, $i, $contentCol, $lazyQuote);
-                if ($quotedCode !== null) {
-                    array_push($result, ...$quotedCode['lines']);
-                    $i = $quotedCode['end'];
-                    $prevLineType = 'list';
-                    $itemParagraph = false;
-                    $itemQuote = null;
-
-                    continue;
-                }
             }
 
             // A GFM table header: a row whose NEXT line is a delimiter row with
@@ -1221,43 +865,31 @@ class MarkdownToCarve
             // An item or quote line is left to its own branch, which finds a
             // table the item holds; and the delimiter row has to sit in the
             // container the header is in.
-            $delimiterOver = $this->indentWidth($lines[$i + 1] ?? '') - $contentCol;
             if (
-                !$isList
-                && !$isBlockquote
-                && !$isHeading
-                && $delimiterOver >= 0
-                && $delimiterOver < 4
-                && $this->tableStage->startsTableHeader($lines, $i)
+                $this->collectImportedTableHeader(
+                    $lines,
+                    $i,
+                    $contentCol,
+                    $isList,
+                    $isBlockquote,
+                    $isHeading,
+                    $inHtmlBlock,
+                    $prevLineType,
+                    $trimmed,
+                    $tableWork,
+                    $result,
+                )
             ) {
-                // A table interrupts the paragraph of the item holding it.
-                if ($prevLineType !== 'blank' && !($prevLineType === 'list' && $contentCol > 0) && $result !== []) {
-                    $result[] = '';
-                }
-                $this->tableStage->recordTableRowDiagnostics($trimmed, $i);
-                $header = $this->tableStage->gfmHeaderToCarve($trimmed, trim($lines[$i + 1]));
-                if ($this->tableStage->keepHeaderRow($header, $i)) {
-                    $result[] = str_repeat(' ', $contentCol) . $header;
-                } else {
-                    // Keep the block boundary until the writer separates adjacent lists.
-                    $result[] = str_repeat(' ', $contentCol) . '%% ' . $this->tableContext->omittedTableComment;
-                }
-                $tableWidth = count($this->tableStage->splitPipeCells($trimmed));
-                $tableCol = $contentCol;
                 $i++; // skip the delimiter row
                 $prevLineType = 'text';
 
                 continue;
             }
 
-            if (!$inHtmlBlock && !$isList && !$isBlockquote && !$isHeading && $delimiterOver >= 0 && $delimiterOver < 4) {
-                $this->tableStage->recordRejectedTableHeader($trimmed, trim($lines[$i + 1] ?? ''), $i);
-            }
-
             // An indented line after a list line is that item's own text, EXCEPT
             // when it opens a nested item on a fence: that is code, and the
             // fence branch further down owns it.
-            if ($prevLineType === 'list' && !isset($emptyMarkerLines[$i - 1]) && $indent >= 1 && count($listCols) > ($isList ? 1 : 0) && $this->opensItemFence($line, $isList) === null) {
+            if ($prevLineType === 'list' && !isset($emptyMarkerLines[$i - 1]) && $indent >= 1 && $listCols->count() > ($isList ? 1 : 0) && $this->opensItemFence($line, $isList) === null) {
                 if ($isList) {
                     // A list under a quote an item holds is set apart from it, or
                     // Carve reads the marker line as the quote's lazy continuation.
@@ -1274,8 +906,7 @@ class MarkdownToCarve
                         $shiftCol = $contentCol;
                         $shiftBy = $listMarkers->shiftAt($contentCol);
                         if ($item['table'] > 0) {
-                            $tableWidth = $item['table'];
-                            $tableCol = $contentCol;
+                            $tableWork->begin($item['table'], $contentCol);
                         }
                         $prevLineType = 'list';
 
@@ -1317,7 +948,7 @@ class MarkdownToCarve
                             $this->escapeDefinitionContinuation($line, $lines[$i - 1] ?? '', (string)end($result)),
                             $lines,
                             $i,
-                            $listCols,
+                            $listCols->all(),
                             (string)end($result),
                         ),
                         !$this->nextLineContinuesThisParagraph($line, $lines[$i + 1] ?? '', $isList),
@@ -1332,29 +963,22 @@ class MarkdownToCarve
             // A setext heading: its paragraph lines, all in this container, and
             // the underline under them, folded into the one ATX line Carve
             // spells it with at the container's column.
-            $setext = !$isHeading && !$isBlockquote && !$isList
-                // A line that is ITSELF a Markdown thematic break (`***`,
-                // `---`, `- - -`) is a rule, not setext heading text.
-                // CommonMark reads `***\n---` as two thematic breaks, not an
-                // h2 titled `***`.
-                && !preg_match('/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/', $line)
-                ? $this->setextParagraphEnd($lines, $i, min($contentCol, $holderCol))
-                : null;
-            if ($setext !== null) {
-                if (CarveRenderer::needsBlankBeforeImportedHeading($prevLineType) && !isset($emptyMarkerLines[$i - 1])) {
-                    $result[] = '';
-                }
-
-                $texts = [];
-                for ($at = $i; $at < $setext; $at++) {
-                    $texts[] = $this->setextLineText($lines[$at], $at + 1 === $setext);
-                }
-                $marker = ltrim($lines[$setext], " \t")[0] === '=' ? '#' : '##';
-                $result[] = str_repeat(' ', min($contentCol, $holderCol)) . $this->inlineStage->convertInlineFormatting($this->foldedHeading($marker, $texts, $i));
-                $i = $setext;
-                if ($i + 1 < $lineCount && trim($lines[$i + 1]) !== '' && !$listMarkers->hasListAt($this->indentWidth($lines[$i + 1]))) {
-                    $result[] = '';
-                }
+            $setextEnd = $this->collectImportedSetextHeading(
+                $line,
+                $lines,
+                $i,
+                $isHeading,
+                $isBlockquote,
+                $isList,
+                $contentCol,
+                $holderCol,
+                $prevLineType,
+                $emptyMarkerLines,
+                $listMarkers,
+                $result,
+            );
+            if ($setextEnd !== null) {
+                $i = $setextEnd;
                 $prevLineType = 'heading';
 
                 continue;
@@ -1374,7 +998,7 @@ class MarkdownToCarve
             // column, and the block goes back to it rather than to column 0.
             $relIndent = $this->indentWidth($line) - $contentCol;
             $dedent = $relIndent >= 1 && $relIndent <= 3
-                && ($isHeading || $isBlockquote || (!$isList && $listCols === [] && !$afterClosedItem));
+                && ($isHeading || $isBlockquote || (!$isList && $listCols->isEmpty() && !$afterClosedItem));
             $body = $dedent ? str_repeat(' ', $contentCol) . ltrim($line, " \t") : $line;
             if ($dedent && !$isHeading && !$isBlockquote) {
                 $body = str_repeat(' ', $contentCol) . $this->escapeBlockOpener(ltrim($line, " \t"));
@@ -1397,181 +1021,22 @@ class MarkdownToCarve
                     continue;
                 }
             }
-            if ($isBlockquote) {
-                // The markers and the indentation behind them count real
-                // columns, so a tab among them puts no item's content column
-                // off (CommonMark 2.2).
-                $body = $this->normalizeBlockquoteMarkers($this->expandLeadingTabs($body), $quoteMarkers);
-                $quoteFence = $this->collectQuotedFence($lines, $i, $body);
-                if ($quoteFence !== null) {
-                    $fencePrefix = $this->referenceStage->quotePrefixOf($body);
-                    $fenceKey = str_repeat('> ', substr_count($fencePrefix, '>'));
-                    if (isset($quoteMarkers[$fenceKey])) {
-                        $quoteMarkers[$fenceKey]->end($this->indentWidth(substr($body, strlen($fencePrefix))));
-                    }
-                    $quotePrefix = rtrim($quoteFence['prefix']);
-                    if ($prevLineType === 'blockquote') {
-                        $result[] = $quotePrefix;
-                    }
-                    array_push($result, ...$quoteFence['lines']);
-                    $i = $quoteFence['end'];
-                    $leavesQuote = $quoteFence['leavesQuote'];
-                    $separated = false;
-                    if ($i + 1 < $lineCount && str_starts_with(ltrim($lines[$i + 1]), '>') && trim(ltrim(ltrim($lines[$i + 1]), '> ')) !== '') {
-                        $result[] = $quotePrefix;
-                    } elseif ($leavesQuote && $i + 1 < $lineCount && trim($lines[$i + 1]) !== '' && preg_match('/^[ \t]*(?:[-*+]|\d+[.)])(?=[ \t]|$)/', $lines[$i + 1]) !== 1) {
-                        $result[] = '';
-                        $separated = true;
-                    }
-                    $prevLineType = $separated ? 'blank' : 'blockquote';
-                    $quotePrev = null;
-                    $quoteLazy = null;
-
-                    continue;
-                }
-                // An open paragraph holds the line unless a deeper quote opens
-                // here. Lazy lines keep one open, which `$quoteLazy` records.
-                $depth = substr_count($this->referenceStage->quotePrefixOf($body), '>');
-                $paragraphOpen = $prevLineType === 'blockquote' && (
-                    $quotePrev !== null
-                        ? $this->quoteParagraphIsOpen($quotePrev['text']) && $depth <= substr_count($quotePrev['prefix'], '>')
-                        : $quoteLazy !== null && ($quoteLazy === '' || $depth <= substr_count($quoteLazy, '>'))
-                );
-                // A quote inside a list item is left as it is.
-                $quoteCode = $paragraphOpen || $listCols !== [] ? null : $this->collectQuotedIndentedCode($lines, $i, $quoteMarkers);
-                if ($quoteCode !== null) {
-                    $quotePrefix = rtrim($quoteCode['prefix']);
-                    if ($prevLineType === 'blockquote' && rtrim((string)end($result)) !== $quotePrefix) {
-                        $result[] = $quotePrefix;
-                    }
-                    array_push($result, ...$quoteCode['lines']);
-                    $i = $quoteCode['end'];
-                    $prevLineType = 'blockquote';
-                    // A line after the code that leaves the quote starts a block of its own.
-                    if ($i + 1 < $lineCount && trim($lines[$i + 1]) !== '' && !str_starts_with(ltrim($lines[$i + 1]), '>')) {
-                        $result[] = '';
-                        $prevLineType = 'blank';
-                    }
-                    $quotePrev = null;
-                    $quoteLazy = null;
-
-                    continue;
-                }
-                if (str_starts_with($body, '>') && preg_match('/^((?:> )+)(.*)$/s', $body, $quoted) === 1) {
-                    $quotedText = $quoted[2];
-                    if (trim($quotedText) === '') {
-                        if ($i >= $quoteBlankEnd || $quoteBlankPrefix !== $quoted[1]) {
-                            $quoteBlankPrefix = $quoted[1];
-                            $quoteBlankEnd = $i + 1;
-                            while ($quoteBlankEnd < $lineCount) {
-                                $candidate = $this->normalizeBlockquoteMarkers(ltrim($lines[$quoteBlankEnd], ' '));
-                                if (!str_starts_with($candidate, $quoted[1]) || trim(substr($candidate, strlen($quoted[1]))) !== '') {
-                                    break;
-                                }
-                                $quoteBlankEnd++;
-                            }
-                            $candidate = $quoteBlankEnd < $lineCount ? $this->normalizeBlockquoteMarkers(ltrim($lines[$quoteBlankEnd], ' ')) : '';
-                            $quoteBlankFutureContent = str_starts_with($candidate, '>');
-                        }
-                        if (!$quoteBlankFutureContent) {
-                            if ($i + 1 === $quoteBlankEnd && isset($quoteRunContentAt[$quoted[1]]) && isset($lines[$quoteBlankEnd]) && trim($lines[$quoteBlankEnd]) !== '') {
-                                $result[] = '';
-                                $prevLineType = 'blank';
-                            } elseif (!isset($quoteRunContentAt[$quoted[1]]) && rtrim((string)end($result)) !== rtrim($quoted[1])) {
-                                $result[] = rtrim($quoted[1]);
-                            }
-                            $quotePrev = null;
-                            $quoteLazy = null;
-
-                            continue;
-                        }
-                    } else {
-                        $quoteRunContentAt[$quoted[1]] = true;
-                    }
-                    if ($quotePrev !== null && strlen($quoted[1]) < strlen($quotePrev['prefix']) && $this->quoteParagraphIsOpen($quotePrev['text']) && preg_match('/^(?:[-*+]|0*1[.)])(?:[ \t]|$)/', ltrim($quotedText)) === 1) {
-                        $result[] = rtrim($quoted[1]);
-                    }
-                    if ($quotePrev !== null && strlen($quoted[1]) < strlen($quotePrev['prefix']) && $this->quoteParagraphIsOpen($quotePrev['text']) && $this->continuesParagraph($quotedText) && str_contains($quotedText, '|')) {
-                        $result[] = $quotePrev['prefix'] . $this->inlineStage->convertInlineFormatting($this->escapeBlockOpener($quotedText));
-                        $prevLineType = 'blockquote';
-
-                        continue;
-                    }
-                    $quoteKey = str_repeat('> ', substr_count($quoted[1], '>'));
-                    $quotedItemCol = ($quoteMarkers[$quoteKey] ?? null)?->openItemContentColumn();
-                    if (
-                        $quotedItemCol !== null && $quotePrev !== null && $quotePrev['prefix'] === $quoted[1]
-                        && $this->quoteParagraphIsOpen($quotePrev['text']) && $this->indentWidth($quotedText) < $quotedItemCol
-                        && preg_match('/^\|.*\|$/', trim($quotedText)) === 1
-                    ) {
-                        $escapedRow = $this->escapeBlockOpener(ltrim($quotedText));
-                        $result[] = $quoted[1] . str_repeat(' ', $quotedItemCol) . $this->inlineStage->convertInlineFormatting($escapedRow);
-                        $quotePrev = ['prefix' => $quoted[1], 'text' => $escapedRow];
-                        $prevLineType = 'blockquote';
-
-                        continue;
-                    }
-                    $atQuoteTop = $quotedItemCol === null
-                        || ($this->indentWidth($quotedText) < $quotedItemCol
-                            && ($quotePrev === null || !$this->quoteParagraphIsOpen($quotePrev['text'])));
-                    if ($listCols === []) {
-                        $quotedTableCol = $atQuoteTop ? 0 : $quotedItemCol;
-                        $quotedTable = $this->tableStage->collectQuotedTable(
-                            $lines,
-                            $i,
-                            $quoted[1],
-                            $this->stripColumns($quotedText, $quotedTableCol),
-                            quoteContentCol: $quotedTableCol,
-                        );
-                        if ($quotedTable !== null) {
-                            if ($quotedTableCol === 0 && isset($quoteMarkers[$quoteKey])) {
-                                $quoteMarkers[$quoteKey]->end($this->indentWidth($quotedText));
-                            }
-                            if ($quotedTableCol === 0 && $prevLineType === 'blockquote' && rtrim((string)end($result)) !== rtrim($quoted[1])) {
-                                $result[] = rtrim($quoted[1]);
-                            }
-                            foreach ($quotedTable['lines'] as $row) {
-                                $result[] = str_repeat(' ', $contentCol) . $quoted[1]
-                                    . str_repeat(' ', $quotedTableCol) . substr($row, strlen($quoted[1]));
-                            }
-                            $i = $quotedTable['end'];
-                            $prevLineType = 'blockquote';
-                            $quotePrev = null;
-                            $quoteLazy = null;
-
-                            continue;
-                        }
-                    }
-                    // A tab after a quoted item's marker pads to the tab stop of
-                    // the column it stands in, which the quote markers set.
-                    if (str_contains($quotedText, "\t") && str_starts_with($line, $quoted[1]) && preg_match('/^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/', $quotedText) === 1) {
-                        $quotedText = substr($this->spaceMarkerPadding(str_repeat(' ', strlen($quoted[1])) . $quotedText), strlen($quoted[1]));
-                    }
-                    $itemTable = $this->tableStage->collectQuotedItemBlock($lines, $i, $quoted[1], $quotedText, $contentCol, $prevLineType === 'blockquote', $quoteMarkers, $quotePrev, $quoteLazy, $result);
-                    if ($itemTable !== null) {
-                        array_push($result, ...$itemTable['lines']);
-                        $i = $itemTable['end'];
-                        $prevLineType = 'blockquote';
-                        if ($contentCol === 0 && isset($lines[$i + 1]) && trim($lines[$i + 1]) !== '' && !str_starts_with(ltrim($lines[$i + 1]), '>')) {
-                            $result[] = '';
-                            $prevLineType = 'blank';
-                        }
-
-                        continue;
-                    }
-                    if (preg_match('/^([ \t]*(?:[-*+]|\d{1,9}[.)]) {1,4})(\|.*)$/s', $quotedText, $itemRow) === 1) {
-                        $quotedText = $itemRow[1] . $this->escapeBlockOpener($itemRow[2]);
-                    }
-                    if (trim($quotedText) === '') {
-                        $sourceBlanks[count($result)] = true;
-                    } elseif (!($quotePrev !== null && $prevLineType === 'blockquote' && $quotePrev['prefix'] === $quoted[1] && $this->quoteParagraphIsOpen($quotePrev['text']))) {
-                        $setext = $this->foldQuotedSetext($lines, $i, $quoted[1], $quotedText);
-                        if ($setext !== null) {
-                            [$quotedText, $i] = $setext;
-                        }
-                    }
-                    $body = $this->respellQuotedLine($lines, $i, $quoted[1], $quotedText, $prevLineType === 'blockquote', $quoteMarkers, $quotePrev, $quoteLazy, $result);
-                }
+            [$i, $prevLineType, $body, $quoteHandled] = $this->convertImportedQuoteBlock(
+                $isBlockquote,
+                $body,
+                $line,
+                $lines,
+                $i,
+                $contentCol,
+                $listCols,
+                $quoteState,
+                $quoteBlankRun,
+                $prevLineType,
+                $result,
+                $sourceBlanks,
+            );
+            if ($quoteHandled) {
+                continue;
             }
             // Carve has only `-`/`*` bullets (no `+`, which is the
             // continuation marker), and two adjacent lists must differ in
@@ -1592,8 +1057,7 @@ class MarkdownToCarve
                     $shiftCol = $contentCol;
                     $shiftBy = $listMarkers->shiftAt($contentCol);
                     if ($item['table'] > 0) {
-                        $tableWidth = $item['table'];
-                        $tableCol = $contentCol;
+                        $tableWork->begin($item['table'], $contentCol);
                     }
                     $prevLineType = 'list';
 
@@ -1608,152 +1072,840 @@ class MarkdownToCarve
             // its code, read by the fenced-code branch above.
             $itemFence = $this->opensItemFence($body, $isList);
             if ($itemFence !== null) {
-                $fenceOut = count($result);
-                $fenceRun = strlen($itemFence[2]);
-                $fenceInfo = $this->fenceLanguage($itemFence[3], $this->sourceLine($i));
-                $result[] = $itemFence[1] . $itemFence[2] . $fenceInfo;
-                $inCodeBlock = true;
-                $fenceChar = $itemFence[2][0];
-                $fenceLength = strlen($itemFence[2]);
-                $fenceStrip = 0;
-                $fenceItemCol = $listCols === [] ? 0 : (int)end($listCols);
-                $fenceShift = $listMarkers->shiftAt($fenceItemCol);
+                $info = $this->fenceLanguage($itemFence[3], $this->sourceLine($i));
+                $result[] = $itemFence[1] . $itemFence[2] . $info;
+                $itemColumn = $listCols->innermost();
+                $fence->begin($itemFence[2], 0, $itemColumn, $listMarkers->shiftAt($itemColumn), count($result) - 1, $info);
                 $prevLineType = 'code_fence';
 
                 continue;
             }
 
-            if (!$isHeading && !$isList && in_array($prevLineType, ['text', 'list', 'blockquote'], true)) {
-                $body = $this->escapeDefinitionContinuation($body, $lines[$i - 1] ?? '', (string)end($result));
-            }
-            // NOT under that gate. A definition only misreads a line that
-            // CONTINUES a paragraph, but a lone pipe row is prose wherever it
-            // stands - under a heading, under a break, after a blank and at the
-            // start of the document, all of which leave no paragraph open and
-            // all of which diverged (carve-php#2365).
-            if (!$isHeading && !$isList) {
-                $body = $this->escapeRowContinuation($body, $lines, $i, $listCols, (string)end($result));
-            }
-            // An item's own line holding a quote reaches here whole, past the
-            // branches that would have folded or fenced it, so its markers are
-            // still as the source spelled them (carve-php#2341, #2343).
-            $body = $this->spellTaskMarkerSeparator($this->escapeUnreadTaskMarker($body));
-            if ($isList) {
-                $body = $this->normalizeHeldQuoteMarkers($this->escapeTaskItemOpener($body));
-            }
-            $inlineRun = !$isHeading && !isset($emptyMarkerLines[$i]) ? $this->collectInlineParagraph($lines, $i, $body, $listCols === [] ? 0 : $contentCol) : null;
-            if ($inlineRun !== null) {
-                $body = $inlineRun['body'];
-                $i = $inlineRun['end'];
-                $previousBreakable = $this->inlineContext->breakableCodeSlot;
-                $previousPointyStrip = $this->inlineContext->pointyContinuationStrip;
-                $this->inlineContext->pointyContinuationStrip = $inlineRun['stripPointyIndent'];
-                $this->inlineContext->breakableCodeSlot = $listCols === [] && preg_match('/^[ \t]*>/', $line) !== 1;
-                try {
-                    $parts = explode("\n", $this->inlineStage->convertInlineFormatting($body));
-                } finally {
-                    $this->inlineContext->breakableCodeSlot = $previousBreakable;
-                    $this->inlineContext->pointyContinuationStrip = $previousPointyStrip;
-                }
-                foreach ($parts as $at => &$part) {
-                    $part = ($at === 0 ? $inlineRun['first'] : $inlineRun['next']) . $part;
-                }
-                unset($part);
-                $converted = implode("\n", $parts);
-            } else {
-                $previousCodeSlot = $this->inlineContext->nativeCodeSlot;
-                $previousBreakable = $this->inlineContext->breakableCodeSlot;
-                $this->inlineContext->nativeCodeSlot = !$isHeading && !$isList && $listCols === [] && preg_match('/^[ \t]*>/', $body) !== 1;
-                $this->inlineContext->breakableCodeSlot = $this->inlineContext->nativeCodeSlot;
-                try {
-                    $converted = $this->inlineStage->convertInlineFormatting($body, $isHeading || !$this->nextLineContinuesThisParagraph($body, $lines[$i + 1] ?? '', $isList));
-                } finally {
-                    $this->inlineContext->nativeCodeSlot = $previousCodeSlot;
-                    $this->inlineContext->breakableCodeSlot = $previousBreakable;
-                }
-                // A title wrapped from a dropped definition keeps the quote's marker.
-                $bodyQuote = $this->referenceStage->quotePrefixOf($body);
-                if ($bodyQuote !== '' && !$isList && !str_contains($body, "\n") && str_contains($converted, "\n")) {
-                    $converted = str_replace("\n", "\n" . rtrim(ltrim($bodyQuote, ' ')) . ' ', $converted);
-                }
-            }
+            [$converted, $i] = $this->convertImportedInlineLine(
+                $body,
+                $line,
+                $lines,
+                $i,
+                $isHeading,
+                $isList,
+                $prevLineType,
+                $result,
+                $listCols,
+                $contentCol,
+                $emptyMarkerLines,
+            );
 
-            // A Markdown HARD BREAK is two or more spaces at the end of a line;
-            // Carve spells it with a trailing backslash. Trailing spaces mean
-            // NOTHING in Carve, so carrying them across DROPPED the break -
-            // `a  ` then `b` migrated to a paragraph with no `<br>` in it.
+            $prevLineType = $this->appendConvertedImportedLine(
+                $converted,
+                $lines,
+                $i,
+                $emptyMarkerLines,
+                $syntheticEmptyItems,
+                $result,
+                $isBlockquote,
+                $isHeading,
+                $isList,
+                $contentCol,
+                $prevLineType,
+                $listCols,
+                $listMarkers,
+            );
+        }
+
+        return $this->finalizeMarkdownImport(
+            $result,
+            $lines,
+            $fence,
+            $shiftFrom,
+            $shiftCol,
+            $shiftBy,
+            $hardListBlanks,
+            $sourceBlanks,
+            $syntheticEmptyItems,
+            $breakLines,
+            $markdown,
+            $frontmatter,
+            $inlineCarriers,
+            $carrierOriginal,
+        );
+    }
+
+    private function prepareCarrierInput(string $markdown, InlineCarrierReader $inlineCarriers): string
+    {
+        $markdown = $this->carrierStage->prepareCarrierMarkers($markdown, $this->markdownHtmlBlockLines($markdown));
+        if (!$this->carrierContext->carrierFallbackMode && !$this->carrierContext->carrierDamaged) {
+            $markdown = $inlineCarriers->prepare($markdown);
+        }
+
+        return $markdown;
+    }
+
+    private function canPreservePlainParagraph(string $body): bool
+    {
+        return !ImportWork::$on && !$this->carrierContext->carrierFallbackMode && !$this->carrierContext->carrierDamaged
+            && $this->carrierContext->carrierSlots === []
+            && $body !== '' && $body[0] !== ' ' && !str_contains($body, '  ')
+            && !str_contains($body, 'CARVEINLINE')
+            && preg_match('/\A[\p{L}\p{N} ]+\z/u', $body) === 1;
+    }
+
+    /**
+     * Write a break and its container-aware separators.
+     *
+     * @param string $rule
+     * @param string $line
+     * @param array<string> $lines
+     * @param \MarkupCarve\Carve\Converter\Markdown\QuoteRunState $quoteState
+     * @param int $contentCol
+     * @param int $i
+     * @param array<int, string|null> $result
+     * @param array<int, int> $breakLines
+     */
+    private function appendImportedThematicBreak(
+        string $rule,
+        string $line,
+        array $lines,
+        int $i,
+        int $contentCol,
+        QuoteRunState $quoteState,
+        array &$result,
+        array &$breakLines,
+    ): void {
+            $rulePrefix = $this->referenceStage->quotePrefixOf(ltrim($line));
+        $ruleKey = str_repeat('> ', substr_count($rulePrefix, '>'));
+        if (isset($quoteState->markers[$ruleKey])) {
+            $quoteState->markers[$ruleKey]->end($this->indentWidth(substr(ltrim($line), strlen($rulePrefix))));
+        }
+            // `fmt` writes a blank line ABOVE a break as well as below
+            // it, because a break is a block and the writer separates two
+            // sibling blocks with CarveRenderer::BLOCK_SEPARATOR. The
+            // import echoed the source instead, so a break written tight
+            // under its predecessor was not a writer fixed point
+            // (carve-php#2989).
             //
-            // CommonMark has no hard break at a paragraph's end, so the next
-            // line has to be part of the same paragraph: non-blank, and not the
-            // start of another block. Heading and list lines are excluded for
-            // the same reason - a break has nothing to break there.
-            // A quote line holding only spaces is a blank line of the quote.
-            if (trim(ltrim($body, '> ')) === '') {
-                $converted = rtrim($this->referenceStage->quotePrefixOf($body));
-            } elseif (
-                !$isHeading
-                && preg_match('/ {2,}$/', $body)
-                && $i + 1 < $lineCount
-                && $this->nextLineContinuesThisParagraph($body, $lines[$i + 1], $isList)
-            ) {
-                $converted = rtrim($converted) . '\\';
+            // The separator is measured on the EMITTED lines, not the
+            // source: `>>` is written `> >`, and a separator carrying the
+            // source's own markers was read back as paragraph text. It
+            // sits at the shallower of the two containers, by the same
+            // reading as the one below.
+        $above = $result === [] ? null : (string)end($result);
+        if ($above !== null && trim($above, " \t>") !== '') {
+            $separator = $this->containerSeparator(
+                $this->quoteDepth($above) < $this->quoteDepth($rule) ? $above : $rule,
+                $contentCol,
+            );
+            // An EMPTY separator inside a list item would make the list
+            // loose, which `fmt` does not do: it keeps `- a` over
+            // `  ---` tight. Inside a quote the separator carries the
+            // quote's markers, so the item's own content is unbroken
+            // and `fmt` writes it (`  > >`).
+            if ($separator !== '' || $contentCol === 0) {
+                $result[] = $separator;
             }
+        }
+        $breakLines[] = count($result);
+        $result[] = $rule;
+        $next = $lines[$i + 1] ?? null;
+        if ($next !== null && trim($next) !== '') {
+            // The separator goes above ANY block, not only a paragraph.
+            // `fmt` writes a blank line under every thematic break, and
+            // the blank cannot change a reading, because nothing
+            // continues a break. Gating it on the next line's kind left
+            // a heading, a list, a fence, a quote, a table row and a
+            // second break importing unformatted (carve-php#2385).
+            //
+            // It sits at the SHALLOWER of the two containers, the only
+            // prefix both lines are inside: `> ---` over `foo` takes a
+            // bare blank, `> > ---` over `> foo` takes `>`.
+            $result[] = $this->containerSeparator(
+                $this->quoteDepth($next) < $this->quoteDepth($line) ? $next : $line,
+                $contentCol,
+            );
+        }
+    }
 
-            if (isset($emptyMarkerLines[$i])) {
-                $syntheticEmptyItems[count($result)] = true;
-            }
-            if (
-                !($isBlockquote && $converted === '>' && CarveRenderer::discardsInitialEmptyImportedQuoteLine(
-                    $prevLineType !== 'blockquote',
-                    isset($lines[$i + 1]) && $this->quoteMarkerDepth($lines[$i + 1]) > 0
-                        && trim($this->stripContainerMarkers($lines[$i + 1])) !== '',
-                ))
-            ) {
-                array_push($result, ...explode("\n", $converted));
-            }
-            if (
-                isset($emptyMarkerLines[$i])
-                && isset($lines[$i + 1])
-                && trim($lines[$i + 1]) !== ''
-                && $this->indentWidth($lines[$i + 1]) < $contentCol
-                && !preg_match('/^[ \t]*(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)/', $lines[$i + 1])
-            ) {
-                $result[] = '';
-                $nextColumn = $this->indentWidth($lines[$i + 1]);
-                while ($listCols !== [] && end($listCols) > $nextColumn) {
-                    array_pop($listCols);
+    /**
+     * Collect a raw HTML block and return the new line position and block kind.
+     *
+     * @param string $line
+     * @param array<string> $lines
+     * @param \MarkupCarve\Carve\Converter\Markdown\QuoteRunState $quoteState
+     * @param string $prevLineType
+     * @param int $contentCol
+     * @param int $i
+     * @param array<int, string|null> $result
+     *
+     * @return array{int, string}|null
+     */
+    private function collectImportedHtmlBlock(
+        string $line,
+        array $lines,
+        int $i,
+        int $contentCol,
+        string $prevLineType,
+        QuoteRunState $quoteState,
+        array &$result,
+    ): ?array {
+        if (!$this->inlineContext->convertRawHtml) {
+            $htmlBlock = $this->collectVerbatimHtmlBlock(
+                $lines,
+                $i,
+                $contentCol,
+                in_array($prevLineType, ['text', 'list', 'blockquote'], true),
+                $quoteState->markers,
+            );
+            if ($htmlBlock !== null) {
+                $container = $this->containerKey($line, $contentCol);
+                $previousWasContainerBlank = $i > 0
+                    && $this->containerKey($lines[$i - 1], $contentCol) === $container
+                    && $this->stripContainerPrefix($lines[$i - 1], $contentCol) === '';
+                $lastResultKey = array_key_last($result);
+                if ($previousWasContainerBlank && $lastResultKey !== null) {
+                    $result[$lastResultKey] = rtrim((string)$result[$lastResultKey]);
                 }
-                $listMarkers->end($nextColumn);
-            }
-
-            if ($isHeading && $i + 1 < $lineCount) {
-                $nextTrimmed = trim($lines[$i + 1]);
-                if ($nextTrimmed !== '' && !preg_match('/^#{1,6}[ \t]/', $nextTrimmed) && !$listMarkers->hasListAt($this->indentWidth($lines[$i + 1]))) {
+                if ($container === '0|0' && !$previousWasContainerBlank && $prevLineType !== 'blank' && $result !== []) {
                     $result[] = '';
                 }
-            }
+                foreach ($htmlBlock['lines'] as $htmlLine) {
+                    $result[] = $htmlLine;
+                }
+                $i = $htmlBlock['end'];
+                if ($container === '0|0' && $i + 1 < count($lines) && trim($lines[$i + 1]) !== '') {
+                    $result[] = '';
+                }
+                $prevLineType = $container === '0|0'
+                    ? 'code_fence'
+                    : (str_ends_with($container, '|0') ? 'list' : 'blockquote');
 
-            if ($isHeading) {
-                $prevLineType = 'heading';
-            } elseif ($isList) {
-                $prevLineType = 'list';
-            } elseif ($isBlockquote) {
-                $prevLineType = 'blockquote';
-            } else {
-                $prevLineType = 'text';
+                return [$i, $prevLineType];
             }
         }
 
+        if ($this->inlineContext->convertRawHtml) {
+            $htmlBlock = $this->collectPairedHtmlBlock($lines, $i, $contentCol);
+            if ($htmlBlock !== null) {
+                if ($prevLineType !== 'blank' && $result !== []) {
+                    $result[] = $this->containerSeparator($line, $contentCol);
+                }
+                foreach ($htmlBlock['lines'] as $htmlLine) {
+                    $result[] = $htmlLine;
+                }
+                $i = $htmlBlock['end'];
+                if ($i + 1 < count($lines) && trim($lines[$i + 1]) !== '') {
+                    $result[] = $this->containerSeparator($line, $contentCol);
+                }
+                $prevLineType = 'text';
+
+                return [$i, $prevLineType];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Collect a quote block held by a list item, when it has a whole block to emit.
+     *
+     * @param string $line
+     * @param array<string> $lines
+     * @param int $contentCol
+     * @param bool $isBlockquote
+     * @param int $i
+     * @param array{prefix: string, col: int}|null $lazyQuote
+     * @param \MarkupCarve\Carve\Converter\Markdown\QuoteRunState $quoteState
+     * @param string $prevLineType
+     * @param array<int, string|null> $result
+     */
+    private function collectImportedItemQuote(
+        string $line,
+        array $lines,
+        int $i,
+        bool $isBlockquote,
+        int $contentCol,
+        ?array $lazyQuote,
+        string $prevLineType,
+        QuoteRunState $quoteState,
+        array &$result,
+    ): ?int {
+        $itemQuoteLine = $isBlockquote && $contentCol > 0
+            ? $this->normalizeBlockquoteMarkers($this->stripColumns($line, $contentCol)) : null;
+        if ($itemQuoteLine !== null && trim($itemQuoteLine, '> ') === '') {
+            if (
+                $lazyQuote !== null && isset($lines[$i + 1]) && $this->indentWidth($lines[$i + 1]) < $contentCol
+                && preg_match('/^[ \t]*(?:[-*+]|\d+[.)])(?=[ \t]|$)/', $lines[$i + 1]) === 1
+            ) {
+                return $i;
+            }
+            $result[] = str_repeat(' ', $contentCol) . rtrim($itemQuoteLine);
+
+            return $i;
+        }
+
+        if ($isBlockquote && $contentCol > 0) {
+            // A quoted setext heading on a line that is NOT the item's
+            // first. writeItemContent sees only that one, so without this
+            // the four indented columns reach collectItemQuotedCode below
+            // and become a code block the source never wrote.
+            //
+            // Only where the line OPENS the quoted paragraph. The item's own
+            // line leaves one open without being indented into the item, so
+            // this reads `$lazyQuote` rather than looking at the line above:
+            // a continuation line's four columns are its paragraph's, and
+            // folding from there invents a heading out of the line's own
+            // indentation.
+            $atContent = $this->stripColumns($line, $contentCol);
+            $quoted = $this->normalizeBlockquoteMarkers($atContent);
+            if (preg_match('/^((?:> )+)(.*)$/s', $quoted, $quote) === 1) {
+                $quotedParagraph = $lazyQuote !== null && $lazyQuote['col'] === $contentCol;
+                $heldOrdered = $quotedParagraph && preg_match('/^[ \t]*(?!0*1[.)])\d{1,9}[.)][ \t]+/', $quote[2]) === 1;
+                $itemTable = $heldOrdered ? null : $this->tableStage->collectQuotedItemBlock($lines, $i, $quote[1], $quote[2], $contentCol, $prevLineType === 'blockquote', $quoteState, $result);
+                if ($itemTable !== null) {
+                    array_push($result, ...$itemTable['lines']);
+                    $i = $itemTable['end'];
+
+                    return $i;
+                }
+                $table = $this->tableStage->collectQuotedTable($lines, $i, $quote[1], $quote[2], $contentCol);
+                if ($table !== null) {
+                    foreach ($table['lines'] as $row) {
+                        $result[] = str_repeat(' ', $contentCol) . $row;
+                    }
+                    $i = $table['end'];
+
+                    return $i;
+                }
+            }
+            $quoteIsOpen = $lazyQuote !== null && $lazyQuote['col'] === $contentCol;
+            $quotedSetext = $quoteIsOpen ? null : $this->foldItemQuotedSetext(
+                $lines,
+                $i,
+                // One to three columns of slack read as none, as they do at
+                // the top level; four are the paragraph's own.
+                $this->indentWidth($atContent) <= 3 ? ltrim($atContent, " \t") : $atContent,
+                $contentCol,
+            );
+            if ($quotedSetext !== null) {
+                $result[] = str_repeat(' ', $contentCol) . $quotedSetext[0];
+                $i = $quotedSetext[1];
+
+                return $i;
+            }
+            $quotedCode = $this->collectItemQuotedCode($lines, $i, $contentCol, $lazyQuote);
+            if ($quotedCode !== null) {
+                array_push($result, ...$quotedCode['lines']);
+                $i = $quotedCode['end'];
+
+                return $i;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Convert a quoted source line, including quote fences, code and tables.
+     *
+     * @param bool $isBlockquote
+     * @param string $body
+     * @param string $line
+     * @param array<string> $lines
+     * @param string $prevLineType
+     * @param \MarkupCarve\Carve\Converter\Markdown\QuoteBlankRun $quoteBlankRun
+     * @param \MarkupCarve\Carve\Converter\Markdown\QuoteRunState $quoteState
+     * @param \MarkupCarve\Carve\Converter\Markdown\ListColumns $listCols
+     * @param int $contentCol
+     * @param int $i
+     * @param array<int, string|null> $result
+     * @param array<int, true> $sourceBlanks
+     *
+     * @return array{int, string, string, bool}
+     */
+    private function convertImportedQuoteBlock(
+        bool $isBlockquote,
+        string $body,
+        string $line,
+        array $lines,
+        int $i,
+        int $contentCol,
+        ListColumns $listCols,
+        QuoteRunState $quoteState,
+        QuoteBlankRun $quoteBlankRun,
+        string $prevLineType,
+        array &$result,
+        array &$sourceBlanks,
+    ): array {
+        if ($isBlockquote) {
+            // The markers and the indentation behind them count real
+            // columns, so a tab among them puts no item's content column
+            // off (CommonMark 2.2).
+            $body = $this->normalizeBlockquoteMarkers($this->expandLeadingTabs($body), $quoteState->markers);
+            $quoteFence = $this->collectQuotedFence($lines, $i, $body);
+            if ($quoteFence !== null) {
+                $fencePrefix = $this->referenceStage->quotePrefixOf($body);
+                $fenceKey = str_repeat('> ', substr_count($fencePrefix, '>'));
+                if (isset($quoteState->markers[$fenceKey])) {
+                    $quoteState->markers[$fenceKey]->end($this->indentWidth(substr($body, strlen($fencePrefix))));
+                }
+                $quotePrefix = rtrim($quoteFence['prefix']);
+                if ($prevLineType === 'blockquote') {
+                    $result[] = $quotePrefix;
+                }
+                array_push($result, ...$quoteFence['lines']);
+                $i = $quoteFence['end'];
+                $leavesQuote = $quoteFence['leavesQuote'];
+                $separated = false;
+                if ($i + 1 < count($lines) && str_starts_with(ltrim($lines[$i + 1]), '>') && trim(ltrim(ltrim($lines[$i + 1]), '> ')) !== '') {
+                    $result[] = $quotePrefix;
+                } elseif ($leavesQuote && $i + 1 < count($lines) && trim($lines[$i + 1]) !== '' && preg_match('/^[ \t]*(?:[-*+]|\d+[.)])(?=[ \t]|$)/', $lines[$i + 1]) !== 1) {
+                    $result[] = '';
+                    $separated = true;
+                }
+                $prevLineType = $separated ? 'blank' : 'blockquote';
+                $quoteState->clearPrevious();
+
+                return [$i, $prevLineType, $body, true];
+            }
+            // An open paragraph holds the line unless a deeper quote opens
+            // here. Lazy lines keep one open, which `$quoteState->lazyPrefix` records.
+            $depth = substr_count($this->referenceStage->quotePrefixOf($body), '>');
+            $paragraphOpen = $prevLineType === 'blockquote' && (
+                $quoteState->previous !== null
+                    ? $this->quoteParagraphIsOpen($quoteState->previous['text']) && $depth <= substr_count($quoteState->previous['prefix'], '>')
+                    : $quoteState->lazyPrefix !== null && ($quoteState->lazyPrefix === '' || $depth <= substr_count($quoteState->lazyPrefix, '>'))
+            );
+            // A quote inside a list item is left as it is.
+            $quoteCode = $paragraphOpen || !$listCols->isEmpty() ? null : $this->collectQuotedIndentedCode($lines, $i, $quoteState->markers);
+            if ($quoteCode !== null) {
+                $quotePrefix = rtrim($quoteCode['prefix']);
+                if ($prevLineType === 'blockquote' && rtrim((string)end($result)) !== $quotePrefix) {
+                    $result[] = $quotePrefix;
+                }
+                array_push($result, ...$quoteCode['lines']);
+                $i = $quoteCode['end'];
+                $prevLineType = 'blockquote';
+                // A line after the code that leaves the quote starts a block of its own.
+                if ($i + 1 < count($lines) && trim($lines[$i + 1]) !== '' && !str_starts_with(ltrim($lines[$i + 1]), '>')) {
+                    $result[] = '';
+                    $prevLineType = 'blank';
+                }
+                $quoteState->clearPrevious();
+
+                return [$i, $prevLineType, $body, true];
+            }
+            if (str_starts_with($body, '>') && preg_match('/^((?:> )+)(.*)$/s', $body, $quoted) === 1) {
+                $quotedText = $quoted[2];
+                if (trim($quotedText) === '') {
+                    if (!$quoteBlankRun->hasFutureQuote($lines, $i, count($lines), $quoted[1])) {
+                        if ($quoteBlankRun->endsAfter($i) && $quoteBlankRun->hasContentAt($quoted[1]) && isset($lines[$i + 1]) && trim($lines[$i + 1]) !== '') {
+                            $result[] = '';
+                            $prevLineType = 'blank';
+                        } elseif (!$quoteBlankRun->hasContentAt($quoted[1]) && rtrim((string)end($result)) !== rtrim($quoted[1])) {
+                            $result[] = rtrim($quoted[1]);
+                        }
+                        $quoteState->clearPrevious();
+
+                        return [$i, $prevLineType, $body, true];
+                    }
+                } else {
+                    $quoteBlankRun->markContentAt($quoted[1]);
+                }
+                if ($quoteState->previous !== null && strlen($quoted[1]) < strlen($quoteState->previous['prefix']) && $this->quoteParagraphIsOpen($quoteState->previous['text']) && preg_match('/^(?:[-*+]|0*1[.)])(?:[ \t]|$)/', ltrim($quotedText)) === 1) {
+                    $result[] = rtrim($quoted[1]);
+                }
+                if ($quoteState->previous !== null && strlen($quoted[1]) < strlen($quoteState->previous['prefix']) && $this->quoteParagraphIsOpen($quoteState->previous['text']) && $this->continuesParagraph($quotedText) && str_contains($quotedText, '|')) {
+                    $result[] = $quoteState->previous['prefix'] . $this->inlineStage->convertInlineFormatting($this->escapeBlockOpener($quotedText));
+                    $prevLineType = 'blockquote';
+
+                    return [$i, $prevLineType, $body, true];
+                }
+                $quoteKey = str_repeat('> ', substr_count($quoted[1], '>'));
+                $quotedItemCol = ($quoteState->markers[$quoteKey] ?? null)?->openItemContentColumn();
+                if (
+                    $quotedItemCol !== null && $quoteState->previous !== null && $quoteState->previous['prefix'] === $quoted[1]
+                    && $this->quoteParagraphIsOpen($quoteState->previous['text']) && $this->indentWidth($quotedText) < $quotedItemCol
+                    && preg_match('/^\|.*\|$/', trim($quotedText)) === 1
+                ) {
+                    $escapedRow = $this->escapeBlockOpener(ltrim($quotedText));
+                    $result[] = $quoted[1] . str_repeat(' ', $quotedItemCol) . $this->inlineStage->convertInlineFormatting($escapedRow);
+                    $quoteState->previous = ['prefix' => $quoted[1], 'text' => $escapedRow];
+                    $prevLineType = 'blockquote';
+
+                    return [$i, $prevLineType, $body, true];
+                }
+                $atQuoteTop = $quotedItemCol === null
+                    || ($this->indentWidth($quotedText) < $quotedItemCol
+                        && ($quoteState->previous === null || !$this->quoteParagraphIsOpen($quoteState->previous['text'])));
+                if ($listCols->isEmpty()) {
+                    $quotedTableCol = $atQuoteTop ? 0 : $quotedItemCol;
+                    $quotedTable = $this->tableStage->collectQuotedTable(
+                        $lines,
+                        $i,
+                        $quoted[1],
+                        $this->stripColumns($quotedText, $quotedTableCol),
+                        quoteContentCol: $quotedTableCol,
+                    );
+                    if ($quotedTable !== null) {
+                        if ($quotedTableCol === 0 && isset($quoteState->markers[$quoteKey])) {
+                            $quoteState->markers[$quoteKey]->end($this->indentWidth($quotedText));
+                        }
+                        if ($quotedTableCol === 0 && $prevLineType === 'blockquote' && rtrim((string)end($result)) !== rtrim($quoted[1])) {
+                            $result[] = rtrim($quoted[1]);
+                        }
+                        foreach ($quotedTable['lines'] as $row) {
+                            $result[] = str_repeat(' ', $contentCol) . $quoted[1]
+                                . str_repeat(' ', $quotedTableCol) . substr($row, strlen($quoted[1]));
+                        }
+                        $i = $quotedTable['end'];
+                        $prevLineType = 'blockquote';
+                        $quoteState->clearPrevious();
+
+                        return [$i, $prevLineType, $body, true];
+                    }
+                }
+                // A tab after a quoted item's marker pads to the tab stop of
+                // the column it stands in, which the quote markers set.
+                if (str_contains($quotedText, "\t") && str_starts_with($line, $quoted[1]) && preg_match('/^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/', $quotedText) === 1) {
+                    $quotedText = substr($this->spaceMarkerPadding(str_repeat(' ', strlen($quoted[1])) . $quotedText), strlen($quoted[1]));
+                }
+                $itemTable = $this->tableStage->collectQuotedItemBlock($lines, $i, $quoted[1], $quotedText, $contentCol, $prevLineType === 'blockquote', $quoteState, $result);
+                if ($itemTable !== null) {
+                    array_push($result, ...$itemTable['lines']);
+                    $i = $itemTable['end'];
+                    $prevLineType = 'blockquote';
+                    if ($contentCol === 0 && isset($lines[$i + 1]) && trim($lines[$i + 1]) !== '' && !str_starts_with(ltrim($lines[$i + 1]), '>')) {
+                        $result[] = '';
+                        $prevLineType = 'blank';
+                    }
+
+                    return [$i, $prevLineType, $body, true];
+                }
+                if (preg_match('/^([ \t]*(?:[-*+]|\d{1,9}[.)]) {1,4})(\|.*)$/s', $quotedText, $itemRow) === 1) {
+                    $quotedText = $itemRow[1] . $this->escapeBlockOpener($itemRow[2]);
+                }
+                if (trim($quotedText) === '') {
+                    $sourceBlanks[count($result)] = true;
+                } elseif (!($quoteState->previous !== null && $prevLineType === 'blockquote' && $quoteState->previous['prefix'] === $quoted[1] && $this->quoteParagraphIsOpen($quoteState->previous['text']))) {
+                    $setext = $this->foldQuotedSetext($lines, $i, $quoted[1], $quotedText);
+                    if ($setext !== null) {
+                        [$quotedText, $i] = $setext;
+                    }
+                }
+                $body = $this->respellQuotedLine($lines, $i, $quoted[1], $quotedText, $prevLineType === 'blockquote', $quoteState, $result);
+            }
+        }
+
+        return [$i, $prevLineType, $body, false];
+    }
+
+    /**
+     * Emit a GFM table header or record why a candidate was rejected.
+     *
+     * @param array<string> $lines
+     * @param \MarkupCarve\Carve\Converter\Markdown\TableWork $tableWork
+     * @param string $trimmed
+     * @param string $prevLineType
+     * @param bool $inHtmlBlock
+     * @param bool $isHeading
+     * @param bool $isBlockquote
+     * @param bool $isList
+     * @param int $contentCol
+     * @param int $i
+     * @param array<int, string|null> $result
+     */
+    private function collectImportedTableHeader(
+        array $lines,
+        int $i,
+        int $contentCol,
+        bool $isList,
+        bool $isBlockquote,
+        bool $isHeading,
+        bool $inHtmlBlock,
+        string $prevLineType,
+        string $trimmed,
+        TableWork $tableWork,
+        array &$result,
+    ): bool {
+        $delimiterOver = $this->indentWidth($lines[$i + 1] ?? '') - $contentCol;
+        if (
+            !$isList
+            && !$isBlockquote
+            && !$isHeading
+            && $delimiterOver >= 0
+            && $delimiterOver < 4
+            && $this->tableStage->startsTableHeader($lines, $i)
+        ) {
+            // A table interrupts the paragraph of the item holding it.
+            if ($prevLineType !== 'blank' && !($prevLineType === 'list' && $contentCol > 0) && $result !== []) {
+                $result[] = '';
+            }
+            $this->tableStage->recordTableRowDiagnostics($trimmed, $i);
+            $header = $this->tableStage->gfmHeaderToCarve($trimmed, trim($lines[$i + 1]));
+            if ($this->tableStage->keepHeaderRow($header, $i)) {
+                $result[] = str_repeat(' ', $contentCol) . $header;
+            } else {
+                // Keep the block boundary until the writer separates adjacent lists.
+                $result[] = str_repeat(' ', $contentCol) . '%% ' . $this->tableContext->omittedTableComment;
+            }
+            $tableWork->begin(count($this->tableStage->splitPipeCells($trimmed)), $contentCol);
+
+            return true;
+        }
+
+        if (!$inHtmlBlock && !$isList && !$isBlockquote && !$isHeading && $delimiterOver >= 0 && $delimiterOver < 4) {
+            $this->tableStage->recordRejectedTableHeader($trimmed, trim($lines[$i + 1] ?? ''), $i);
+        }
+
+        return false;
+    }
+
+    /**
+     * Normalize a bare list marker and track the empty item it may open.
+     *
+     * @param array<string> $lines
+     * @param int|null $emptyMarkerColumn
+     * @param string $prevLineType
+     * @param bool $itemParagraph
+     * @param bool $prevBlank
+     * @param \MarkupCarve\Carve\Converter\Markdown\ListMarkers $listMarkers
+     * @param \MarkupCarve\Carve\Converter\Markdown\ListColumns $listCols
+     * @param \MarkupCarve\Carve\Converter\Markdown\FenceWork $fence
+     * @param int $i
+     * @param array<int, true> $emptyMarkerLines
+     */
+    private function prepareImportedBareMarker(
+        array &$lines,
+        int $i,
+        FenceWork $fence,
+        ListColumns $listCols,
+        ListMarkers $listMarkers,
+        bool $prevBlank,
+        bool $itemParagraph,
+        string $prevLineType,
+        ?int &$emptyMarkerColumn,
+        array &$emptyMarkerLines,
+    ): bool {
+        if (!$fence->active && $emptyMarkerColumn !== null && trim($lines[$i]) !== '') {
+            if ($prevBlank && $this->indentWidth($lines[$i]) > $emptyMarkerColumn) {
+                $listCols->popAbove($emptyMarkerColumn);
+                $listMarkers->end($emptyMarkerColumn);
+            }
+            $emptyMarkerColumn = null;
+        }
+        if (!$fence->active) {
+            $lines[$i] = $this->normalizeListMarkerPadding($lines[$i], $listCols->all());
+        }
+        $bareMarker = !$fence->active && preg_match('/^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]*$/', $lines[$i]) === 1;
+        $bareParagraphMarker = $bareMarker
+            && !$listCols->isEmpty()
+            && $this->indentWidth($lines[$i]) >= $listCols->innermost()
+            && ($itemParagraph || $prevLineType === 'text');
+        if ($bareMarker) {
+            $column = $this->indentWidth($lines[$i]);
+            $holder = 0;
+            foreach ($listCols->all() as $col) {
+                if ($col <= $column) {
+                    $holder = $col;
+                }
+            }
+            $marker = rtrim($lines[$i], " \t");
+            $next = $lines[$i + 1] ?? '';
+            if (
+                $column - $holder < 4
+                && !$bareParagraphMarker
+                && ($prevLineType !== 'text' || $listMarkers->hasListAt($column))
+            ) {
+                $lines[$i] = $marker . ' +';
+                $emptyMarkerLines[$i] = true;
+                if (trim($next) === '') {
+                    $emptyMarkerColumn = $column;
+                }
+            }
+        }
+
+        return $bareParagraphMarker;
+    }
+
+    /**
+     * Emit the converted line and any required block separators.
+     *
+     * @param string $converted
+     * @param array<string> $lines
+     * @param int $i
+     * @param array<int, true> $emptyMarkerLines
+     * @param array<int, true> $syntheticEmptyItems
+     * @param array<int, string|null> $result
+     * @param \MarkupCarve\Carve\Converter\Markdown\ListMarkers $listMarkers
+     * @param \MarkupCarve\Carve\Converter\Markdown\ListColumns $listCols
+     * @param string $prevLineType
+     * @param int $contentCol
+     * @param bool $isList
+     * @param bool $isHeading
+     * @param bool $isBlockquote
+     */
+    private function appendConvertedImportedLine(
+        string $converted,
+        array $lines,
+        int $i,
+        array $emptyMarkerLines,
+        array &$syntheticEmptyItems,
+        array &$result,
+        bool $isBlockquote,
+        bool $isHeading,
+        bool $isList,
+        int $contentCol,
+        string $prevLineType,
+        ListColumns $listCols,
+        ListMarkers $listMarkers,
+    ): string {
+        if (isset($emptyMarkerLines[$i])) {
+            $syntheticEmptyItems[count($result)] = true;
+        }
+        if (
+            !($isBlockquote && $converted === '>' && CarveRenderer::discardsInitialEmptyImportedQuoteLine(
+                $prevLineType !== 'blockquote',
+                isset($lines[$i + 1]) && $this->quoteMarkerDepth($lines[$i + 1]) > 0
+                    && trim($this->stripContainerMarkers($lines[$i + 1])) !== '',
+            ))
+        ) {
+            array_push($result, ...explode("\n", $converted));
+        }
+        if (
+            isset($emptyMarkerLines[$i])
+            && isset($lines[$i + 1])
+            && trim($lines[$i + 1]) !== ''
+            && $this->indentWidth($lines[$i + 1]) < $contentCol
+            && !preg_match('/^[ \t]*(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)/', $lines[$i + 1])
+        ) {
+            $result[] = '';
+            $nextColumn = $this->indentWidth($lines[$i + 1]);
+            $listCols->popAbove($nextColumn);
+            $listMarkers->end($nextColumn);
+        }
+
+        if ($isHeading && isset($lines[$i + 1])) {
+            $nextTrimmed = trim($lines[$i + 1]);
+            if ($nextTrimmed !== '' && !preg_match('/^#{1,6}[ \t]/', $nextTrimmed) && !$listMarkers->hasListAt($this->indentWidth($lines[$i + 1]))) {
+                $result[] = '';
+            }
+        }
+
+        if ($isHeading) {
+            $prevLineType = 'heading';
+        } elseif ($isList) {
+            $prevLineType = 'list';
+        } elseif ($isBlockquote) {
+            $prevLineType = 'blockquote';
+        } else {
+            $prevLineType = 'text';
+        }
+
+        return $prevLineType;
+    }
+
+    /**
+     * Fold an imported setext paragraph into a heading, if present.
+     *
+     * @param string $line
+     * @param array<string> $lines
+     * @param string $prevLineType
+     * @param int $holderCol
+     * @param int $contentCol
+     * @param bool $isList
+     * @param bool $isBlockquote
+     * @param bool $isHeading
+     * @param int $i
+     * @param array<int, true> $emptyMarkerLines
+     * @param \MarkupCarve\Carve\Converter\Markdown\ListMarkers $listMarkers
+     * @param array<int, string|null> $result
+     */
+    private function collectImportedSetextHeading(
+        string $line,
+        array $lines,
+        int $i,
+        bool $isHeading,
+        bool $isBlockquote,
+        bool $isList,
+        int $contentCol,
+        int $holderCol,
+        string $prevLineType,
+        array $emptyMarkerLines,
+        ListMarkers $listMarkers,
+        array &$result,
+    ): ?int {
+        $setext = !$isHeading && !$isBlockquote && !$isList
+            // A line that is ITSELF a Markdown thematic break (`***`,
+            // `---`, `- - -`) is a rule, not setext heading text.
+            // CommonMark reads `***\n---` as two thematic breaks, not an
+            // h2 titled `***`.
+            && !preg_match('/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/', $line)
+            ? $this->setextParagraphEnd($lines, $i, min($contentCol, $holderCol))
+            : null;
+        if ($setext !== null) {
+            if (CarveRenderer::needsBlankBeforeImportedHeading($prevLineType) && !isset($emptyMarkerLines[$i - 1])) {
+                $result[] = '';
+            }
+
+            $texts = [];
+            for ($at = $i; $at < $setext; $at++) {
+                $texts[] = $this->setextLineText($lines[$at], $at + 1 === $setext);
+            }
+            $marker = ltrim($lines[$setext], " \t")[0] === '=' ? '#' : '##';
+            $result[] = str_repeat(' ', min($contentCol, $holderCol)) . $this->inlineStage->convertInlineFormatting($this->foldedHeading($marker, $texts, $i));
+            $i = $setext;
+            if (isset($lines[$i + 1]) && trim($lines[$i + 1]) !== '' && !$listMarkers->hasListAt($this->indentWidth($lines[$i + 1]))) {
+                $result[] = '';
+            }
+
+            return $i;
+        }
+
+        return null;
+    }
+
+    /**
+     * Close open blocks, restore carriers and lay out the converted document.
+     *
+     * @param array<int, string|null> $result
+     * @param array<string> $lines
+     * @param int $shiftBy
+     * @param int $shiftCol
+     * @param int $shiftFrom
+     * @param \MarkupCarve\Carve\Converter\Markdown\FenceWork $fence
+     * @param array<int, true> $hardListBlanks
+     * @param array<int, true> $sourceBlanks
+     * @param array<int, true> $syntheticEmptyItems
+     * @param array<int, int> $breakLines
+     * @param string $markdown
+     * @param array<string> $frontmatter
+     * @param string $carrierOriginal
+     * @param \MarkupCarve\Carve\Converter\InlineCarrierReader $inlineCarriers
+     */
+    private function finalizeMarkdownImport(
+        array $result,
+        array $lines,
+        FenceWork $fence,
+        int $shiftFrom,
+        int $shiftCol,
+        int $shiftBy,
+        array $hardListBlanks,
+        array $sourceBlanks,
+        array $syntheticEmptyItems,
+        array $breakLines,
+        string $markdown,
+        array $frontmatter,
+        InlineCarrierReader $inlineCarriers,
+        string $carrierOriginal,
+    ): string {
         $this->applyShift($result, $shiftFrom, $shiftCol, $shiftBy);
         // A fence the document never closed runs to its end and is closed
         // there; the line the final newline leaves stays last.
-        if ($inCodeBlock) {
+        if ($fence->active) {
             $finalNewline = end($lines) === '' && end($result) === '';
             if ($finalNewline) {
                 array_pop($result);
             }
-            $closer = $this->closeFence($result, $fenceOut, $fenceRun, $fenceInfo, $fenceItemCol);
-            $result[] = $this->moveIndent($closer, $fenceItemCol, $fenceItemCol + $fenceShift);
+            $closer = $this->closeFence($result, $fence->outputIndex, $fence->length, $fence->info, $fence->itemColumn);
+            $result[] = $this->moveIndent($closer, $fence->itemColumn, $fence->itemColumn + $fence->shift);
             if ($finalNewline) {
                 $result[] = '';
             }
@@ -1761,29 +1913,7 @@ class MarkdownToCarve
 
         $this->appendMovedFootnotesAndDefinitions($result, $hardListBlanks, $markdown);
 
-        $folded = [];
-        $foldedSourceBlanks = [];
-        $foldedHardBlanks = [];
-        for ($at = 0, $count = count($result); $at < $count; $at++) {
-            $line = $result[$at];
-            $child = $result[$at + 1] ?? null;
-            $joined = isset($syntheticEmptyItems[$at]) && is_string($line) && is_string($child)
-                ? CarveRenderer::foldImportedEmptyItem($line, $child) : null;
-            $newAt = count($folded);
-            $folded[] = $joined ?? $line;
-            if (isset($sourceBlanks[$at]) || ($joined !== null && isset($sourceBlanks[$at + 1]))) {
-                $foldedSourceBlanks[$newAt] = true;
-            }
-            if (isset($hardListBlanks[$at]) || ($joined !== null && isset($hardListBlanks[$at + 1]))) {
-                $foldedHardBlanks[$newAt] = true;
-            }
-            if ($joined !== null) {
-                $at++;
-            }
-        }
-        $result = $folded;
-        $sourceBlanks = $foldedSourceBlanks;
-        $hardListBlanks = $foldedHardBlanks;
+        [$result, $sourceBlanks, $hardListBlanks] = $this->foldImportedEmptyItems($result, $syntheticEmptyItems, $sourceBlanks, $hardListBlanks);
 
         $fromSource = [];
         $hardSeparators = [];
@@ -1793,22 +1923,7 @@ class MarkdownToCarve
             }
             $fromSource[] = isset($sourceBlanks[$at]);
         }
-        $assemble = function () use (&$result, $fromSource, $hardSeparators, $markdown): string {
-            [$carve, $writtenBlanks] = $this->joinOutput($result, $fromSource, $hardSeparators);
-            $carve = str_replace(self::EMPTY_DEFINITION_ITEM_SENTINEL, '%%', $carve);
-            $carve = $this->separateLooseItems($carve, $writtenBlanks);
-            $carve = $this->applyHeadingIdPreservation($carve, $markdown);
-            if (!$this->referenceContext->importingFootnoteBody) {
-                $carve = CarveRenderer::trimImportedDocumentEdges($carve, CarveRenderer::importedSourceEndsWithNewline($markdown));
-            }
-
-            // An empty quote line is written as its markers alone, which is what
-            // `carve fmt` writes. The separator space carries no content, so the
-            // markers of a quoted blank code line lose it too.
-            return preg_replace('/^((?:> )*>) $/m', '$1', $carve) ?? $carve;
-        };
-
-        $carve = $assemble();
+        $carve = $this->assembleImportedLines($result, $fromSource, $hardSeparators, $markdown);
         // Frontmatter-collision guard: Carve reads a line-0 `---` as a
         // frontmatter OPEN fence and, with a later closer, swallows everything
         // between as opaque metadata, so a body that opens with a rule and
@@ -1818,18 +1933,15 @@ class MarkdownToCarve
         // - so the import takes the same answer, through the writer's own
         // parser test, marker and formatter, rather than a leading blank that
         // moved line 0 off `---` and lost the round trip (carve-php#2977).
-        if (!$this->referenceContext->importingFootnoteBody && $frontmatter === [] && CarveRenderer::textOpensFrontmatter($carve)) {
-            foreach ($breakLines as $at) {
-                $line = (string)($result[$at] ?? '');
-                if (str_ends_with($line, '---')) {
-                    $result[$at] = substr($line, 0, -3) . CarveRenderer::FRONTMATTER_SAFE_BREAK_MARKER;
-                }
-            }
-            $respelled = $assemble();
-            if (!CarveRenderer::textOpensFrontmatter($respelled)) {
-                $carve = CarveConverter::toCarve($respelled);
-            }
-        }
+        $carve = $this->avoidImportedFrontmatterCollision(
+            $carve,
+            $result,
+            $breakLines,
+            $fromSource,
+            $hardSeparators,
+            $markdown,
+            $frontmatter === [],
+        );
 
         if ($this->tableContext->droppedTableRows) {
             $carve = $this->tableStage->writeWithoutOmittedTableComments($carve);
@@ -1857,6 +1969,250 @@ class MarkdownToCarve
         if (!$this->referenceContext->importingFootnoteBody && $this->inlineContext->convertAbbreviations && str_contains($carve, '{abbr=')) {
             $carve = $this->foldDefinedAbbreviations($carve);
         }
+        $carve = $this->repairImportedEmailLinks($carve, $frontmatter);
+
+        if ($frontmatter === []) {
+            return $this->canonicalImportLayout($this->rewriteSameFileHeadingLinks($carve), $carrierOriginal);
+        }
+
+        $prefix = implode("\n", $frontmatter);
+        // The boundary under a frontmatter closer is the writer's own block
+        // separator. Any blank the body already carries is the same boundary
+        // spelled twice.
+        $body = ltrim($carve, "\n");
+
+        return $this->canonicalImportLayout($this->rewriteSameFileHeadingLinks($body === ''
+            ? $prefix . "\n"
+            : $prefix . CarveRenderer::BLOCK_SEPARATOR . $body), $carrierOriginal);
+    }
+
+    /**
+     * Convert the inline content of one imported block line.
+     *
+     * @param string $body
+     * @param string $line
+     * @param array<string> $lines
+     * @param string $prevLineType
+     * @param bool $isList
+     * @param bool $isHeading
+     * @param int $i
+     * @param array<int, string|null> $result
+     * @param int $contentCol
+     * @param \MarkupCarve\Carve\Converter\Markdown\ListColumns $listCols
+     * @param array<int, true> $emptyMarkerLines
+     *
+     * @return array{string, int}
+     */
+    private function convertImportedInlineLine(
+        string $body,
+        string $line,
+        array $lines,
+        int $i,
+        bool $isHeading,
+        bool $isList,
+        string $prevLineType,
+        array $result,
+        ListColumns $listCols,
+        int $contentCol,
+        array $emptyMarkerLines,
+    ): array {
+        if (!$isHeading && !$isList && in_array($prevLineType, ['text', 'list', 'blockquote'], true)) {
+            $body = $this->escapeDefinitionContinuation($body, $lines[$i - 1] ?? '', (string)end($result));
+        }
+        // NOT under that gate. A definition only misreads a line that
+        // CONTINUES a paragraph, but a lone pipe row is prose wherever it
+        // stands - under a heading, under a break, after a blank and at the
+        // start of the document, all of which leave no paragraph open and
+        // all of which diverged (carve-php#2365).
+        if (!$isHeading && !$isList) {
+            $body = $this->escapeRowContinuation($body, $lines, $i, $listCols->all(), (string)end($result));
+        }
+        // An item's own line holding a quote reaches here whole, past the
+        // branches that would have folded or fenced it, so its markers are
+        // still as the source spelled them (carve-php#2341, #2343).
+        $body = $this->spellTaskMarkerSeparator($this->escapeUnreadTaskMarker($body));
+        if ($isList) {
+            $body = $this->normalizeHeldQuoteMarkers($this->escapeTaskItemOpener($body));
+        }
+        $inlineRun = !$isHeading && !isset($emptyMarkerLines[$i]) ? $this->collectInlineParagraph($lines, $i, $body, $listCols->isEmpty() ? 0 : $contentCol) : null;
+        if ($inlineRun !== null) {
+            $body = $inlineRun['body'];
+            $i = $inlineRun['end'];
+            $previousBreakable = $this->inlineContext->breakableCodeSlot;
+            $previousPointyStrip = $this->inlineContext->pointyContinuationStrip;
+            $this->inlineContext->pointyContinuationStrip = $inlineRun['stripPointyIndent'];
+            $this->inlineContext->breakableCodeSlot = $listCols->isEmpty() && preg_match('/^[ \t]*>/', $line) !== 1;
+            try {
+                $parts = explode("\n", $this->inlineStage->convertInlineFormatting($body));
+            } finally {
+                $this->inlineContext->breakableCodeSlot = $previousBreakable;
+                $this->inlineContext->pointyContinuationStrip = $previousPointyStrip;
+            }
+            foreach ($parts as $at => &$part) {
+                $part = ($at === 0 ? $inlineRun['first'] : $inlineRun['next']) . $part;
+            }
+            unset($part);
+            $converted = implode("\n", $parts);
+        } else {
+            $previousCodeSlot = $this->inlineContext->nativeCodeSlot;
+            $previousBreakable = $this->inlineContext->breakableCodeSlot;
+            $this->inlineContext->nativeCodeSlot = !$isHeading && !$isList && $listCols->isEmpty() && preg_match('/^[ \t]*>/', $body) !== 1;
+            $this->inlineContext->breakableCodeSlot = $this->inlineContext->nativeCodeSlot;
+            try {
+                $converted = $this->inlineStage->convertInlineFormatting($body, $isHeading || !$this->nextLineContinuesThisParagraph($body, $lines[$i + 1] ?? '', $isList));
+            } finally {
+                $this->inlineContext->nativeCodeSlot = $previousCodeSlot;
+                $this->inlineContext->breakableCodeSlot = $previousBreakable;
+            }
+            // A title wrapped from a dropped definition keeps the quote's marker.
+            $bodyQuote = $this->referenceStage->quotePrefixOf($body);
+            if ($bodyQuote !== '' && !$isList && !str_contains($body, "\n") && str_contains($converted, "\n")) {
+                $converted = str_replace("\n", "\n" . rtrim(ltrim($bodyQuote, ' ')) . ' ', $converted);
+            }
+        }
+
+        // A Markdown HARD BREAK is two or more spaces at the end of a line;
+        // Carve spells it with a trailing backslash. Trailing spaces mean
+        // NOTHING in Carve, so carrying them across DROPPED the break -
+        // `a  ` then `b` migrated to a paragraph with no `<br>` in it.
+        //
+        // CommonMark has no hard break at a paragraph's end, so the next
+        // line has to be part of the same paragraph: non-blank, and not the
+        // start of another block. Heading and list lines are excluded for
+        // the same reason - a break has nothing to break there.
+        // A quote line holding only spaces is a blank line of the quote.
+        if (trim(ltrim($body, '> ')) === '') {
+            $converted = rtrim($this->referenceStage->quotePrefixOf($body));
+        } elseif (
+            !$isHeading
+            && preg_match('/ {2,}$/', $body)
+            && isset($lines[$i + 1])
+            && $this->nextLineContinuesThisParagraph($body, $lines[$i + 1], $isList)
+        ) {
+            $converted = rtrim($converted) . '\\';
+        }
+
+        return [$converted, $i];
+    }
+
+    /**
+     * @param string $line
+     * @param string $trimmed
+     * @param \MarkupCarve\Carve\Converter\Markdown\ListColumns $listCols
+     * @param \MarkupCarve\Carve\Converter\Markdown\ListMarkers $listMarkers
+     * @param \MarkupCarve\Carve\Converter\Markdown\FenceWork $fence
+     * @param bool $lazyAllowed
+     * @param array{prefix: string, col: int}|null $lazyQuote
+     * @param string $prevLineType
+     * @param bool $wasPrevBlank
+     *
+     * @return array{bool, bool, int}
+     */
+    private function trackImportedListColumns(
+        string $line,
+        string $trimmed,
+        ListColumns $listCols,
+        ListMarkers $listMarkers,
+        FenceWork $fence,
+        bool $lazyAllowed,
+        ?array $lazyQuote,
+        string $prevLineType,
+        bool $wasPrevBlank,
+    ): array {
+        $overMarker = false;
+        $paragraphMarker = false;
+        $holderCol = 0;
+        if (!$fence->active) {
+            // Columns, not bytes: a tab advances to the next four-column
+            // stop, so measuring it as one byte put `\tcode` to the LEFT of
+            // a two-column item and popped the item that holds it.
+            $indent = $this->indentWidth($line);
+            // A dedented line leaves a list item when a blank precedes it OR
+            // the line itself starts a block (heading, block quote, fence,
+            // thematic break) -- those interrupt lazy continuation (§10).
+            // A raw-HTML block opener interrupts lazy continuation the same
+            // way a heading or a fence does, so a dedented one leaves the
+            // item rather than being read as more of its paragraph.
+            // Four columns past the item holding it, an opener starts nothing.
+            $holderCol = 0;
+            foreach ($listCols->all() as $col) {
+                if ($col <= $indent) {
+                    $holderCol = $col;
+                }
+            }
+            $startsBlock = $indent - $holderCol < 4 && (
+                preg_match('/^(#{1,6}([ \t]|$)|>|`{3,}|~{3,}|-{3,}$|\*{3,}$|_{3,}$)/', $trimmed) === 1
+                || preg_match(self::THEMATIC_BREAK, $trimmed) === 1
+                || $this->htmlBlockInterrupts($trimmed)
+            );
+            // Four columns past the item holding it, a marker under an open
+            // paragraph is text of that paragraph (indented code cannot
+            // interrupt one).
+            if (($lazyAllowed || $lazyQuote !== null) && preg_match('/^([ \t]*)(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)/', $line, $any) === 1) {
+                $markerIndent = $this->columnWidth($any[1]);
+                $parentContent = 0;
+                foreach ($listCols->all() as $col) {
+                    if ($col <= $markerIndent) {
+                        $parentContent = $col;
+                    }
+                }
+                $overMarker = $markerIndent >= $parentContent + 4;
+            }
+            // Only an ordered marker numbered 1 interrupts a paragraph, here one the item holding it has open.
+            $paragraphMarker = !$overMarker
+                && $lazyAllowed
+                && !$listCols->isEmpty()
+                && $listCols->innermost() <= $indent
+                && $indent - $holderCol < 4
+                && $this->isHeldOrderedMarker($line, $listMarkers);
+            $lm = [];
+            if (
+                !$overMarker
+                && $indent - $holderCol < 4
+                && !($prevLineType === 'text' && preg_match('/^[ \t]*0*(?:[2-9]|1\d)\d*[.)]/', $line) === 1 && !$listMarkers->hasListAt($indent))
+                && !$paragraphMarker
+                && preg_match('/^([ \t]*)(?:[-*+]|[0-9]+[.)]) +/', $line, $lm) === 1
+                && preg_match('/\S/', substr($line, strlen($lm[0]))) === 1
+                // A thematic break outranks a list marker in CommonMark, so
+                // `- - -` opens no item and closes the ones it dedents past.
+                && preg_match(self::THEMATIC_BREAK, $trimmed) !== 1
+            ) {
+                $markerIndent = $this->columnWidth($lm[1]);
+                $listCols->popAbove($markerIndent);
+                $listCols->push($this->itemContentColumn($lm[0]));
+                // And the items the line nests (`- - a`), the innermost perhaps
+                // holding indented code, one column past its marker.
+                $nestedEnd = strlen($lm[0]);
+                foreach (ListMarkers::nestedItemsOnLine($line, strlen($lm[0])) as $inner) {
+                    $listCols->push($inner['content']);
+                    $nestedEnd = $inner['end'];
+                }
+                if (preg_match('/^(?:[-*+]|\d{1,9}[.)])(?= {5,}\S)/', substr($line, $nestedEnd), $codeItem) === 1) {
+                    $listCols->push($this->columnWidth(substr($line, 0, $nestedEnd + strlen($codeItem[0]))) + 1);
+                }
+            } else {
+                // A fence takes no lazy line, so a line left of the item after
+                // one leaves the item too.
+                if ($trimmed !== '' && ($wasPrevBlank || $startsBlock || in_array($prevLineType, ['code', 'code_fence'], true))) {
+                    $listCols->popAbove($indent);
+                }
+                if ($trimmed !== '') {
+                    $listMarkers->end($listCols->innermost());
+                }
+            }
+        }
+
+        return [$overMarker, $paragraphMarker, $holderCol];
+    }
+
+    /**
+     * @param string $carve
+     * @param array<string> $frontmatter
+     *
+     * @throws \LogicException
+     */
+    private function repairImportedEmailLinks(string $carve, array $frontmatter): string
+    {
         if (!$this->referenceContext->importingFootnoteBody && str_contains($carve, '@')) {
             $converter = CarveConverter::carve();
             $document = $converter->parse($frontmatter === [] ? $carve : "\n" . $carve);
@@ -1876,19 +2232,124 @@ class MarkdownToCarve
             }
         }
 
-        if ($frontmatter === []) {
-            return $this->canonicalImportLayout($this->rewriteSameFileHeadingLinks($carve), $carrierOriginal);
+        return $carve;
+    }
+
+    /**
+     * @param string $carve
+     * @param array<int, string|null> $result
+     * @param array<int, int> $breakLines
+     * @param array<bool> $fromSource
+     * @param array<int, true> $hardSeparators
+     * @param string $markdown
+     * @param bool $frontmatterAbsent
+     */
+    private function avoidImportedFrontmatterCollision(
+        string $carve,
+        array $result,
+        array $breakLines,
+        array $fromSource,
+        array $hardSeparators,
+        string $markdown,
+        bool $frontmatterAbsent,
+    ): string {
+        if (!$this->referenceContext->importingFootnoteBody && $frontmatterAbsent && CarveRenderer::textOpensFrontmatter($carve)) {
+            foreach ($breakLines as $at) {
+                $line = (string)($result[$at] ?? '');
+                if (str_ends_with($line, '---')) {
+                    $result[$at] = substr($line, 0, -3) . CarveRenderer::FRONTMATTER_SAFE_BREAK_MARKER;
+                }
+            }
+            $respelled = $this->assembleImportedLines($result, $fromSource, $hardSeparators, $markdown);
+            if (!CarveRenderer::textOpensFrontmatter($respelled)) {
+                $carve = CarveConverter::toCarve($respelled);
+            }
         }
 
-        $prefix = implode("\n", $frontmatter);
-        // The boundary under a frontmatter closer is the writer's own block
-        // separator. Any blank the body already carries is the same boundary
-        // spelled twice.
-        $body = ltrim($carve, "\n");
+        return $carve;
+    }
 
-        return $this->canonicalImportLayout($this->rewriteSameFileHeadingLinks($body === ''
-            ? $prefix . "\n"
-            : $prefix . CarveRenderer::BLOCK_SEPARATOR . $body), $carrierOriginal);
+    /**
+     * @param array<int, string|null> $result
+     * @param array<int, true> $syntheticEmptyItems
+     * @param array<int, true> $sourceBlanks
+     * @param array<int, true> $hardListBlanks
+     *
+     * @return array{array<int, string|null>, array<int, true>, array<int, true>}
+     */
+    private function foldImportedEmptyItems(array $result, array $syntheticEmptyItems, array $sourceBlanks, array $hardListBlanks): array
+    {
+        $folded = [];
+        $foldedSourceBlanks = [];
+        $foldedHardBlanks = [];
+        for ($at = 0, $count = count($result); $at < $count; $at++) {
+            $line = $result[$at];
+            $child = $result[$at + 1] ?? null;
+            $joined = isset($syntheticEmptyItems[$at]) && is_string($line) && is_string($child)
+                ? CarveRenderer::foldImportedEmptyItem($line, $child) : null;
+            $newAt = count($folded);
+            $folded[] = $joined ?? $line;
+            if (isset($sourceBlanks[$at]) || ($joined !== null && isset($sourceBlanks[$at + 1]))) {
+                $foldedSourceBlanks[$newAt] = true;
+            }
+            if (isset($hardListBlanks[$at]) || ($joined !== null && isset($hardListBlanks[$at + 1]))) {
+                $foldedHardBlanks[$newAt] = true;
+            }
+            if ($joined !== null) {
+                $at++;
+            }
+        }
+
+        return [$folded, $foldedSourceBlanks, $foldedHardBlanks];
+    }
+
+    /**
+     * @param array<int, string|null> $result
+     * @param array<int, bool> $fromSource
+     * @param array<int, true> $hardSeparators
+     * @param string $markdown
+     */
+    private function assembleImportedLines(array $result, array $fromSource, array $hardSeparators, string $markdown): string
+    {
+        [$carve, $writtenBlanks] = $this->joinOutput($result, $fromSource, $hardSeparators);
+        $carve = str_replace(self::EMPTY_DEFINITION_ITEM_SENTINEL, '%%', $carve);
+        $carve = $this->separateLooseItems($carve, $writtenBlanks);
+        $carve = $this->applyHeadingIdPreservation($carve, $markdown);
+        if (!$this->referenceContext->importingFootnoteBody) {
+            $carve = CarveRenderer::trimImportedDocumentEdges($carve, CarveRenderer::importedSourceEndsWithNewline($markdown));
+        }
+
+        // An empty quote line is written as its markers alone, which is what
+        // `carve fmt` writes. The separator space carries no content, so the
+        // markers of a quoted blank code line lose it too.
+        return preg_replace('/^((?:> )*>) $/m', '$1', $carve) ?? $carve;
+    }
+
+    private function prepareImportedFootnoteLabels(string $markdown): void
+    {
+        if (!$this->referenceContext->importingFootnoteBody) {
+            $this->inlineContext->importedFootnoteLabels = [];
+        }
+        $reservedFootnotes = [];
+        preg_match_all('/\[\^([^[\]\n]++)\]/', $markdown, $candidates);
+        foreach ($candidates[1] as $label) {
+            if (preg_match('/^carve-import-footnote-(\d+)$/i', LabelKey::normalize($this->inlineStage->decodeLinkTitle($label)), $reserved) === 1) {
+                $reservedFootnotes[(int)$reserved[1]] = true;
+            }
+        }
+        $serial = 1;
+        foreach ($this->inlineContext->markdownFootnoteLabels as $label) {
+            if (!str_contains($label, '|') && $this->inlineStage->decodeLinkTitle($label) === $label) {
+                continue;
+            }
+            $key = $label;
+            if (!isset($this->inlineContext->importedFootnoteLabels[$key])) {
+                while (isset($reservedFootnotes[$serial])) {
+                    $serial++;
+                }
+                $this->inlineContext->importedFootnoteLabels[$key] = 'carve-import-footnote-' . $serial++;
+            }
+        }
     }
 
     /**
@@ -1946,6 +2407,7 @@ class MarkdownToCarve
         $this->inlineContext->foldedHeadingSources = [];
         $this->inlineContext->leadingWhitespaceDiagnostics = [];
         $this->inlineContext->codeFallbackDiagnostics = [];
+        $this->inlineContext->flattenedAnchorDiagnostics = [];
         $this->inlineContext->inlineRunSourceLine = null;
         $this->inlineContext->inlineRunContinuesPrevious = false;
         $this->referenceContext->markdownSourceLines = [];
@@ -2277,6 +2739,7 @@ class MarkdownToCarve
         $this->mergeShiftedDiagnostics($this->referenceContext->boundaryDiagnostics, $importer->referenceContext->boundaryDiagnostics, $offset);
         $this->mergeShiftedDiagnostics($this->inlineContext->leadingWhitespaceDiagnostics, $importer->inlineContext->leadingWhitespaceDiagnostics, $offset);
         $this->mergeShiftedDiagnostics($this->inlineContext->codeFallbackDiagnostics, $importer->inlineContext->codeFallbackDiagnostics, $offset);
+        $this->mergeShiftedDiagnostics($this->inlineContext->flattenedAnchorDiagnostics, $importer->inlineContext->flattenedAnchorDiagnostics, $offset);
         foreach ($importer->unspellableOrderedTasks as $line) {
             $this->referenceContext->boundaryDiagnostics[] = new MigrationDiagnostic('structure-unspellable', self::ORDERED_TASK_ITEM_UNSPELLABLE, 'warning', 'dropped', 'exact', 'line:' . ($importer->sourceLine($line) + $offset));
         }
@@ -2368,17 +2831,17 @@ class MarkdownToCarve
             $assessedLosses = count(array_filter($assessment['diagnostics'], static fn (MigrationDiagnostic $diagnostic): bool => $diagnostic->fidelity === 'dropped'));
             // `frontmatter-synthesized` is a report the assessment knows nothing
             // about, so the fast path must not replace a report that carries it.
-            if ($assessment['complete'] && !$this->inlineContext->flattenedEmphasis && !$this->frontmatterSynthesized && $this->tableContext->tableDiagnostics === [] && $this->inlineContext->rawSpanWhitespaceDiagnostics === [] && $this->referenceContext->boundaryDiagnostics === [] && $this->inlineContext->leadingWhitespaceDiagnostics === [] && $this->inlineContext->codeFallbackDiagnostics === [] && $losses <= $assessedLosses) {
+            if ($assessment['complete'] && !$this->inlineContext->flattenedEmphasis && !$this->frontmatterSynthesized && $this->tableContext->tableDiagnostics === [] && $this->inlineContext->rawSpanWhitespaceDiagnostics === [] && $this->referenceContext->boundaryDiagnostics === [] && $this->inlineContext->leadingWhitespaceDiagnostics === [] && $this->inlineContext->codeFallbackDiagnostics === [] && $this->inlineContext->flattenedAnchorDiagnostics === [] && $losses <= $assessedLosses) {
                 return new MigrationResult($value, 'markdown', $assessment['diagnostics']);
             }
         }
-        if ($this->unspellableOrderedTasks === [] && !$this->inlineContext->flattenedEmphasis && $this->tableContext->tableDiagnostics === [] && $this->inlineContext->rawSpanWhitespaceDiagnostics === [] && $this->referenceContext->boundaryDiagnostics === [] && $this->inlineContext->leadingWhitespaceDiagnostics === [] && $this->inlineContext->codeFallbackDiagnostics === [] && !$this->frontmatterSynthesized) {
+        if ($this->unspellableOrderedTasks === [] && !$this->inlineContext->flattenedEmphasis && $this->tableContext->tableDiagnostics === [] && $this->inlineContext->rawSpanWhitespaceDiagnostics === [] && $this->referenceContext->boundaryDiagnostics === [] && $this->inlineContext->leadingWhitespaceDiagnostics === [] && $this->inlineContext->codeFallbackDiagnostics === [] && $this->inlineContext->flattenedAnchorDiagnostics === [] && !$this->frontmatterSynthesized) {
             return $result;
         }
         // `structure-unspellable` is the code the import side already uses for a
         // shape Carve has no spelling for, and its fidelity and confidence are
         // properties of that code rather than of this producer.
-        $diagnostics = array_merge($result->diagnostics, $this->tableContext->tableDiagnostics, $this->inlineContext->rawSpanWhitespaceDiagnostics, $this->referenceContext->boundaryDiagnostics, $this->inlineContext->leadingWhitespaceDiagnostics, $this->inlineContext->codeFallbackDiagnostics);
+        $diagnostics = array_merge($result->diagnostics, $this->tableContext->tableDiagnostics, $this->inlineContext->rawSpanWhitespaceDiagnostics, $this->referenceContext->boundaryDiagnostics, $this->inlineContext->leadingWhitespaceDiagnostics, $this->inlineContext->codeFallbackDiagnostics, $this->inlineContext->flattenedAnchorDiagnostics);
         if ($this->inlineContext->flattenedEmphasis) {
             $diagnostics[] = new MigrationDiagnostic(
                 'structure-unspellable',
@@ -2450,28 +2913,20 @@ class MarkdownToCarve
      * @param int $contentCol Content column of the innermost enclosing list item.
      * @param bool $paragraphOpen Whether the previous line left a paragraph open.
      * @param bool $isBlank Whether this line is blank.
-     * @param string|null $htmlCloser Terminator pattern of the open condition 1-5 block.
-     * @param bool $htmlBreakOwed Whether such a block ended on the previous line.
-     * @param bool $htmlBlockOpen Whether a condition 6 or 7 block is open.
-     * @param bool $prevHadContent Whether the previous line carried content inside its container.
-     * @param string|null $htmlContainer Container the tracked block opened in.
+     * @param \MarkupCarve\Carve\Converter\Markdown\RawHtmlBlockState $state State of the current raw HTML block.
      */
     protected function rawHtmlBlockSeparator(
         string $line,
         int $contentCol,
         bool $paragraphOpen,
         bool $isBlank,
-        ?string &$htmlCloser,
-        bool &$htmlBreakOwed,
-        bool &$htmlBlockOpen,
-        bool &$prevHadContent,
-        ?string &$htmlContainer,
+        RawHtmlBlockState $state,
     ): ?string {
         $rest = $isBlank ? '' : $this->stripContainerPrefix($line, $contentCol);
         // A line that is nothing but its container's markers - `>` on its own -
         // is that container's blank line, so no paragraph survives it.
-        $wasOpen = $paragraphOpen && $prevHadContent;
-        $prevHadContent = !$isBlank && $rest !== '';
+        $wasOpen = $paragraphOpen && $state->prevHadContent;
+        $state->prevHadContent = !$isBlank && $rest !== '';
 
         if ($isBlank || $rest === '') {
             // A condition 6 or 7 block ends at a blank line, and a blank already
@@ -2479,8 +2934,7 @@ class MarkdownToCarve
             // there. Conditions 1 to 5 run to their OWN terminator with blank
             // lines inside them, so their closer survives one - dropping it put
             // a break in the middle of a `<script>` and changed its contents.
-            $htmlBreakOwed = false;
-            $htmlBlockOpen = false;
+            $state->endAtBlank();
 
             return null;
         }
@@ -2490,32 +2944,28 @@ class MarkdownToCarve
         // run on - without this, `> <div>` / `> x` / `<footer>y</footer>` kept
         // the dedented element attached to the quote it had already left.
         $key = $this->containerKey($line, $contentCol);
-        if ($key !== $htmlContainer) {
-            $htmlCloser = null;
-            $htmlBlockOpen = false;
-        }
-        $htmlContainer = $key;
+        $state->enterContainer($key);
 
-        if ($htmlCloser !== null) {
-            if (preg_match($htmlCloser, $line) === 1) {
-                $htmlCloser = null;
-                $htmlBreakOwed = true;
+        if ($state->closer !== null) {
+            if (preg_match($state->closer, $line) === 1) {
+                $state->closer = null;
+                $state->breakOwed = true;
             }
 
             return null;
         }
 
-        if ($htmlBlockOpen) {
+        if ($state->blockOpen) {
             return null;
         }
 
         $separator = null;
-        if ($htmlBreakOwed) {
+        if ($state->breakOwed) {
             $separator = $this->containerSeparator($line, $contentCol);
         } elseif ($wasOpen && $rest !== null && $this->htmlBlockInterrupts($rest)) {
             $separator = $this->containerSeparator($line, $contentCol);
         }
-        $htmlBreakOwed = false;
+        $state->breakOwed = false;
 
         if ($rest === null) {
             return $separator;
@@ -2526,9 +2976,9 @@ class MarkdownToCarve
             // An opener that carries its own terminator - `<!-- x -->` - is a
             // one-line block, so the break is owed straight away.
             if (preg_match($closer, $line) === 1) {
-                $htmlBreakOwed = true;
+                $state->breakOwed = true;
             } else {
-                $htmlCloser = $closer;
+                $state->closer = $closer;
             }
 
             return $separator;
@@ -2538,7 +2988,7 @@ class MarkdownToCarve
         // complete tag alone on its line - only opens one where no paragraph is
         // already running.
         if ($this->htmlBlockInterrupts($rest) || (!$wasOpen && $this->isCompleteTagLine($rest))) {
-            $htmlBlockOpen = true;
+            $state->blockOpen = true;
         }
 
         return $separator;
@@ -3050,9 +3500,7 @@ class MarkdownToCarve
      * @param string $prefix
      * @param string $text
      * @param bool $inRun
-     * @param array<string, \MarkupCarve\Carve\Converter\Markdown\ListMarkers> $markers
-     * @param array{prefix: string, text: string, itemQuote?: string}|null $prev
-     * @param string|null $lazy
+     * @param \MarkupCarve\Carve\Converter\Markdown\QuoteRunState $state
      * @param array<int, string|null> $result
      */
     protected function respellQuotedLine(
@@ -3061,49 +3509,47 @@ class MarkdownToCarve
         string $prefix,
         string $text,
         bool $inRun,
-        array &$markers,
-        ?array &$prev,
-        ?string &$lazy,
+        QuoteRunState $state,
         array &$result,
     ): string {
         if (!$inRun) {
-            $prev = null;
+            $state->previous = null;
         }
         if (
-            $prev !== null && strlen($prev['prefix']) > strlen($prefix)
-            && str_starts_with($prev['prefix'], $prefix)
-            && $this->indentWidth($prev['text']) < 4
-            && $this->isParagraphLine([$prev['text']], 0)
+            $state->previous !== null && strlen($state->previous['prefix']) > strlen($prefix)
+            && str_starts_with($state->previous['prefix'], $prefix)
+            && $this->indentWidth($state->previous['text']) < 4
+            && $this->isParagraphLine([$state->previous['text']], 0)
             && trim($text) !== ''
             && ($this->indentWidth($text) >= 4 || $this->isParagraphLine([ltrim($text, " \t")], 0))
         ) {
-            $prefix = $prev['prefix'];
+            $prefix = $state->previous['prefix'];
         }
         $blank = trim($text) === '';
         if (
-            !$blank && $prev !== null && $prev['prefix'] === $prefix
-            && ($markers[$prefix] ?? null)?->openItemContentColumn() === null
-            && preg_match('/^#{1,6}(?:[ \t]|$)/', ltrim($prev['text'], " \t")) === 1
+            !$blank && $state->previous !== null && $state->previous['prefix'] === $prefix
+            && ($state->markers[$prefix] ?? null)?->openItemContentColumn() === null
+            && preg_match('/^#{1,6}(?:[ \t]|$)/', ltrim($state->previous['text'], " \t")) === 1
             && ($this->isParagraphLine([$text], 0)
                 || preg_match('/^#{1,6}(?:[ \t]|$)/', ltrim($text, " \t")) === 1)
         ) {
             $result[] = rtrim($prefix);
         }
         if (
-            $prev !== null
-            && strlen($prefix) > strlen($prev['prefix'])
-            && str_starts_with($prefix, $prev['prefix'])
-            && trim($prev['text']) !== ''
+            $state->previous !== null
+            && strlen($prefix) > strlen($state->previous['prefix'])
+            && str_starts_with($prefix, $state->previous['prefix'])
+            && trim($state->previous['text']) !== ''
         ) {
-            $result[] = rtrim($prev['prefix']);
+            $result[] = rtrim($state->previous['prefix']);
         }
         // A quote opened inside an outer one ends the lists the outer one holds.
-        foreach ($markers as $outer => $list) {
+        foreach ($state->markers as $outer => $list) {
             if (strlen($prefix) > strlen($outer) && str_starts_with($prefix, $outer)) {
                 $list->end(0);
             }
         }
-        $list = $markers[$prefix] ??= new ListMarkers();
+        $list = $state->markers[$prefix] ??= new ListMarkers();
         if ($blank && isset($this->referenceContext->hardReferenceSeparators[$index])) {
             $list->end(0);
         }
@@ -3114,12 +3560,12 @@ class MarkdownToCarve
         // read a heading, a break or a bullet there as a block of its own
         // (carve-php#2348, #2350).
         $openBefore = $list->openItemContentColumn();
-        $itemQuote = $prev['itemQuote'] ?? null;
+        $itemQuote = $state->previous['itemQuote'] ?? null;
         $opensItem = preg_match('/^[ \t]*(?:[-*+]|\d+[.)])[ \t]/', $text) === 1;
         if ($opensItem) {
             $itemQuote = null;
         }
-        if ($itemQuote === null && !$opensItem && $prev !== null && $prev['prefix'] === $prefix && preg_match('/^[ \t]*(?:[-*+]|\d+[.)]) +((?:> ?)+)(.*)$/', $prev['text'], $heldQuote) === 1 && $this->quoteParagraphIsOpen($heldQuote[2])) {
+        if ($itemQuote === null && !$opensItem && $state->previous !== null && $state->previous['prefix'] === $prefix && preg_match('/^[ \t]*(?:[-*+]|\d+[.)]) +((?:> ?)+)(.*)$/', $state->previous['text'], $heldQuote) === 1 && $this->quoteParagraphIsOpen($heldQuote[2])) {
             $itemQuote = $this->normalizeBlockquoteMarkers($heldQuote[1] . 'x');
             $itemQuote = substr($itemQuote, 0, -1);
         }
@@ -3127,19 +3573,19 @@ class MarkdownToCarve
             $itemQuote = $this->normalizeBlockquoteMarkers($heldQuote[1] . 'x');
             $itemQuote = substr($itemQuote, 0, -1);
         }
-        $continuedByLazy = $prev === null && $lazy !== null && $openBefore !== null
-            && str_starts_with($lazy, $prefix . str_repeat(' ', $openBefore) . '>')
+        $continuedByLazy = $state->previous === null && $state->lazyPrefix !== null && $openBefore !== null
+            && str_starts_with($state->lazyPrefix, $prefix . str_repeat(' ', $openBefore) . '>')
             && $this->isParagraphLine([$text], 0);
         if ($continuedByLazy) {
-            $itemQuote = substr($lazy, strlen($prefix) + $openBefore);
+            $itemQuote = substr($state->lazyPrefix, strlen($prefix) + $openBefore);
         }
         $paragraphCol = $openBefore ?? 0;
         $farPastContent = $this->indentWidth($text) - $paragraphCol >= 4;
-        $continues = $continuedByLazy || ($prev !== null && $prev['prefix'] === $prefix
-            && ($this->quoteParagraphIsOpen($prev['text']) || ($openBefore !== null && $farPastContent))
+        $continues = $continuedByLazy || ($state->previous !== null && $state->previous['prefix'] === $prefix
+            && ($this->quoteParagraphIsOpen($state->previous['text']) || ($openBefore !== null && $farPastContent))
             && ($this->continuesParagraph($text) || $farPastContent));
-        $heldMarker = $prev !== null && $prev['prefix'] === $prefix
-            && $this->quoteParagraphIsOpen($prev['text']) && $this->isHeldOrderedMarker($text, $list);
+        $heldMarker = $state->previous !== null && $state->previous['prefix'] === $prefix
+            && $this->quoteParagraphIsOpen($state->previous['text']) && $this->isHeldOrderedMarker($text, $list);
         // A marker that interrupts the paragraph above it has to go on
         // interrupting it. Carve opens a block only AT its container's content
         // column and never opens a list from under a paragraph at all, so a
@@ -3147,8 +3593,8 @@ class MarkdownToCarve
         // paragraph it ended (carve-php#2340). A heading or a quote reaches its
         // column by being dedented; a list needs the paragraph closed for it.
         $interrupts = !$blank && !$continues && !$heldMarker
-            && $prev !== null && $prev['prefix'] === $prefix
-            && $this->quoteParagraphIsOpen($prev['text'])
+            && $state->previous !== null && $state->previous['prefix'] === $prefix
+            && $this->quoteParagraphIsOpen($state->previous['text'])
             && $this->indentWidth($text) > $paragraphCol
             && $this->indentWidth($text) - $paragraphCol <= 3;
         if ($interrupts && preg_match('/^[ \t]*(?:#{1,6}(?=[ \t]|$)|>)/', $text) === 1) {
@@ -3171,12 +3617,12 @@ class MarkdownToCarve
             // Only a bullet or an ordered marker starting at 1 interrupts a
             // paragraph (CommonMark 5.2), so any other ordered marker is text
             // of it and closing the paragraph for it would invent a list.
-            $opensUnderParagraph = $prev !== null && $prev['prefix'] === $prefix
+            $opensUnderParagraph = $state->previous !== null && $state->previous['prefix'] === $prefix
                 && $openBefore === null
-                && $this->quoteParagraphIsOpen($prev['text'])
+                && $this->quoteParagraphIsOpen($state->previous['text'])
                 && preg_match('/^[ \t]*(?:[-*+]|0*1[.)])(?=[ \t])/', $text) === 1
                 && $this->indentWidth($text) - $paragraphCol <= 3;
-            if (($step['separate'] || $opensUnderParagraph) && $prev !== null && $prev['prefix'] === $prefix) {
+            if (($step['separate'] || $opensUnderParagraph) && $state->previous !== null && $state->previous['prefix'] === $prefix) {
                 $result[] = rtrim($prefix);
             }
         } elseif (!$blank && !$continues) {
@@ -3206,23 +3652,23 @@ class MarkdownToCarve
         }
 
         $sourceContent = $list->openItemSourceContentColumn();
-        if (!$blank && !$continues && $prev === null && $sourceContent !== null && !$opensItem && $this->indentWidth($text) >= $sourceContent) {
+        if (!$blank && !$continues && $state->previous === null && $sourceContent !== null && !$opensItem && $this->indentWidth($text) >= $sourceContent) {
             $written = $this->moveIndent($written, $sourceContent, $sourceContent + $list->shiftAt($sourceContent));
         }
 
         if ($blank) {
-            $prev = null;
-            $lazy = null;
+            $state->previous = null;
+            $state->lazyPrefix = null;
         } else {
             $open = $this->quoteParagraphIsOpen($text);
-            $mixed = $prev !== null && $prev['prefix'] !== $prefix && $this->quoteParagraphIsOpen($prev['text']);
-            $lazy = !$open ? null : ($mixed || ($continues && $lazy === '') ? '' : $prefix);
+            $mixed = $state->previous !== null && $state->previous['prefix'] !== $prefix && $this->quoteParagraphIsOpen($state->previous['text']);
+            $state->lazyPrefix = !$open ? null : ($mixed || ($continues && $state->lazyPrefix === '') ? '' : $prefix);
             if ($itemQuote !== null && $list->openItemContentColumn() !== null) {
-                $lazy = $prefix . str_repeat(' ', $list->openItemContentColumn()) . $itemQuote;
+                $state->lazyPrefix = $prefix . str_repeat(' ', $list->openItemContentColumn()) . $itemQuote;
             }
-            $prev = ['prefix' => $prefix, 'text' => $text];
+            $state->previous = ['prefix' => $prefix, 'text' => $text];
             if ($itemQuote !== null) {
-                $prev['itemQuote'] = $itemQuote;
+                $state->previous['itemQuote'] = $itemQuote;
             }
         }
 
@@ -3701,11 +4147,9 @@ class MarkdownToCarve
 
                 return ['lines' => $code['lines'], 'end' => $code['end'], 'table' => 0, 'closes' => true];
             }
-            $markers = [];
-            $prev = null;
-            $lazy = null;
+            $quoteState = new QuoteRunState();
             $separator = [];
-            $itemTable = $this->tableStage->collectQuotedItemBlock($lines, $index, $quote[1], $quote[2], $contentCol, false, $markers, $prev, $lazy, $separator);
+            $itemTable = $this->tableStage->collectQuotedItemBlock($lines, $index, $quote[1], $quote[2], $contentCol, false, $quoteState, $separator);
             if ($itemTable !== null) {
                 foreach ($itemTable['lines'] as $at => $row) {
                     if ($at === 0) {
@@ -4482,7 +4926,7 @@ class MarkdownToCarve
     protected function escapeUnreadTaskMarker(string $line): string
     {
         $marker = '(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+)';
-        if (preg_match('/^((?:[ \t]*' . $marker . ')+)\[(?<state>[ xX_>?-])\][ \t]+\S/', $line, $at) !== 1) {
+        if (preg_match('/^((?:[ \t]*' . $marker . ')+)\[(?<state>[ xX_>?\/!-])\][ \t]+\S/', $line, $at) !== 1) {
             return $line;
         }
         // Carve reads a checkbox off a BULLET item only. Behind an ordered

@@ -1141,9 +1141,8 @@ class InlineParser
                 $nl = strpos($text, "\n", $pos);
                 $end = $nl === false ? $length : $nl;
                 $content = substr($text, $pos + 2, $end - ($pos + 2));
-                // Strip exactly one leading space/tab (the separator between
-                // `%%` and the comment text); any further spacing is kept.
-                if ($content !== '' && ($content[0] === ' ' || $content[0] === "\t")) {
+                // One ASCII space separates `%%` from its content.
+                if ($content !== '' && $content[0] === ' ') {
                     $content = substr($content, 1);
                 }
                 $content = rtrim($content, " \t");
@@ -1349,39 +1348,20 @@ class InlineParser
                 }
             }
 
-            // Italic: /text/
-            if ($char === '/') {
+            // Delimited emphasis, underline, strong, strike, and highlight.
+            // Bold-italic above keeps precedence over the single slash.
+            $delimitedNodeClass = match ($char) {
+                '/' => Emphasis::class,
+                '_' => Underline::class,
+                '*' => Strong::class,
+                '~' => Strike::class,
+                '=' => Highlight::class,
+                default => null,
+            };
+            if ($delimitedNodeClass !== null) {
                 $this->flushText($parent, $textBuffer);
                 $textBuffer = '';
-                $result = $this->parseDelimited($text, $pos, '/', Emphasis::class);
-                if ($result !== null) {
-                    $this->placeAt($result['node'], $pos, $result['pos']);
-                    $parent->appendChild($result['node']);
-                    $pos = $result['pos'];
-
-                    continue;
-                }
-            }
-
-            // Underline: _text_
-            if ($char === '_') {
-                $this->flushText($parent, $textBuffer);
-                $textBuffer = '';
-                $result = $this->parseDelimited($text, $pos, '_', Underline::class);
-                if ($result !== null) {
-                    $this->placeAt($result['node'], $pos, $result['pos']);
-                    $parent->appendChild($result['node']);
-                    $pos = $result['pos'];
-
-                    continue;
-                }
-            }
-
-            // Strong: *text*
-            if ($char === '*') {
-                $this->flushText($parent, $textBuffer);
-                $textBuffer = '';
-                $result = $this->parseDelimited($text, $pos, '*', Strong::class);
+                $result = $this->parseDelimited($text, $pos, $char, $delimitedNodeClass);
                 if ($result !== null) {
                     $this->placeAt($result['node'], $pos, $result['pos']);
                     $parent->appendChild($result['node']);
@@ -1408,34 +1388,6 @@ class InlineParser
 
             // NO bare superscript/subscript: `^` and `,` are literal outside the
             // braced forms `{^x^}` / `{,x,}` (grammar PART 9 §9 rationale note).
-
-            // Strikethrough: ~text~
-            if ($char === '~') {
-                $this->flushText($parent, $textBuffer);
-                $textBuffer = '';
-                $result = $this->parseDelimited($text, $pos, '~', Strike::class);
-                if ($result !== null) {
-                    $this->placeAt($result['node'], $pos, $result['pos']);
-                    $parent->appendChild($result['node']);
-                    $pos = $result['pos'];
-
-                    continue;
-                }
-            }
-
-            // Highlight: =text=
-            if ($char === '=') {
-                $this->flushText($parent, $textBuffer);
-                $textBuffer = '';
-                $result = $this->parseDelimited($text, $pos, '=', Highlight::class);
-                if ($result !== null) {
-                    $this->placeAt($result['node'], $pos, $result['pos']);
-                    $parent->appendChild($result['node']);
-                    $pos = $result['pos'];
-
-                    continue;
-                }
-            }
 
             // Special braced syntax: {+insert+} or {-delete-}. Attribute blocks
             // only attach through explicit inline hosts such as [text]{.class},
@@ -4178,7 +4130,7 @@ class InlineParser
         $nextChar = $this->quoteCharacterAt($text, $pos + 1);
         $openContext = $this->isQuoteOpenContext($prevConverted);
         if (
-            in_array($prevConverted, ['-', '–', '—'], true)
+            in_array($prevConverted, ['-', '–', '—', '/'], true)
             && ($nextChar === '' || $this->isQuoteSpace($nextChar) || str_contains('"\'.,;:!?)]', $nextChar))
         ) {
             $openContext = false;
@@ -5391,12 +5343,12 @@ class InlineParser
         $notADestination = ['end' => $urlEnd, 'url' => null, 'title' => null];
 
         $emptyRaw = substr($text, $urlStart, $urlEnd - $urlStart);
-        if (preg_match('/^[ \t]*\z/', $emptyRaw) === 1) {
+        if (preg_match('/^ *\z/', $emptyRaw) === 1) {
             return $this->destinationScans[$urlStart] = ['end' => $urlEnd, 'url' => '', 'title' => null];
         }
         if (
-            preg_match('/^ "((?:\\\\.|[^"\\\\])*)"[ \t]*\z/', $emptyRaw, $emptyTitle) === 1
-            || preg_match("/^ '((?:\\\\.|[^'\\\\])*)'[ \\t]*\\z/", $emptyRaw, $emptyTitle) === 1
+            preg_match('/^ "((?:\\\\.|[^"\\\\])*)" *\z/', $emptyRaw, $emptyTitle) === 1
+            || preg_match("/^ '((?:\\\\.|[^'\\\\])*)' *\\z/", $emptyRaw, $emptyTitle) === 1
         ) {
             return $this->destinationScans[$urlStart] = [
                 'end' => $urlEnd,

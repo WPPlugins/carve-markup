@@ -1671,8 +1671,11 @@ final class HtmlAstBuilder
         $kids = array_merge(iterator_to_array($paragraph->childNodes));
         if (self::every($kids, static fn (DOMNode $part): bool => $part instanceof DOMText)) {
             $text = $paragraph->textContent;
+            if (str_contains($text, "\n") || str_contains($text, "\t") || str_contains($text, "\r")) {
+                $text = preg_replace('/\s+/u', ' ', $text) ?? $text;
+            }
 
-            return str_contains($text, ']') || str_contains($text, "\n") ? null : $text;
+            return str_contains($text, ']') ? null : $text;
         }
 
         $document = (new AstCodec())->decodeImporterTree([
@@ -1777,9 +1780,15 @@ final class HtmlAstBuilder
                 }
             }
         }
+        $plain = array_values(array_filter($this->codeLanguageClasses($pre), static fn (string $token): bool => $token !== ''));
+        $fallback = count($plain) === 1 && strlen($plain[0]) > 1 && $this->validCodeLanguage($plain[0])
+            && preg_match('/^(?:language|lang)-/i', $plain[0]) !== 1
+            && !in_array($plain[0], ['mermaid', 'highlight', 'prettyprint', 'sourceCode', 'notranslate'], true)
+                ? $plain[0]
+                : null;
         $parent = $pre->parentNode;
         if (!$parent instanceof DOMElement || !$this->codeLanguageWrapper($parent, $pre)) {
-            return null;
+            return $fallback;
         }
         $tokens = $this->codeLanguageClasses($parent);
         $direct = (in_array('highlight', $tokens, true) ? $this->prefixedCodeLanguage($tokens, 'highlight-source-') : null)
@@ -1789,9 +1798,9 @@ final class HtmlAstBuilder
         }
         $outer = $parent->parentNode;
 
-        return in_array('highlight', $tokens, true) && $outer instanceof DOMElement && $this->codeLanguageWrapper($outer, $parent)
+        return (in_array('highlight', $tokens, true) && $outer instanceof DOMElement && $this->codeLanguageWrapper($outer, $parent)
             ? $this->prefixedCodeLanguage($this->codeLanguageClasses($outer), 'highlight-')
-            : null;
+            : null) ?? $fallback;
     }
 
     private function validCodeLanguage(string $value): bool
@@ -2343,7 +2352,7 @@ final class HtmlAstBuilder
                 || strtolower($child->getAttribute('data-checked')) === 'true'
             );
             $consumesTaskState = $task !== null
-                && in_array($taskState, ['', ' ', '-', '_', '>', '?', 'x', 'X'], true)
+                && in_array($taskState, ['', ' ', '-', '_', '/', '!', '>', '?', 'x', 'X'], true)
                 && ($taskState === '' || ($checkboxChecked === in_array($taskState, ['x', 'X'], true)));
             // An ORDERED task item has no Carve spelling: `task_marker` hangs off
             // `unordered_item` alone (PART 3). The writer keeps the characters
@@ -2742,6 +2751,7 @@ final class HtmlAstBuilder
         /** @var array<int, int> $rowspans */
         $rowspans = [];
         $sourceRows = TableStructure::directTableRows($node);
+        $spanPlan = TableStructure::spanPlan($node);
         foreach ($sourceRows as $rowElement) {
             $sectionTag = $rowElement->parentNode instanceof DOMElement ? strtolower(DomLoader::elementName($rowElement->parentNode)) : '';
             $cells = [];
@@ -2770,7 +2780,8 @@ final class HtmlAstBuilder
                     }
                     ++$column;
                 }
-                $colspan = max(1, (int)$cellElement->getAttribute('colspan'));
+                $spans = $spanPlan->get($cellElement);
+                $colspan = $spans['colspan'];
                 $lastColumn = $column + $colspan - 1;
                 $allowsEmptyCode = $listForm
                     || (!$this->hasFollowingTableCell($cellElement) && $colspan === 1);
@@ -2820,7 +2831,7 @@ final class HtmlAstBuilder
                     $skipAttrs[] = 'valign';
                 }
                 $this->attachAttrs($cell, $cellElement, $skipAttrs);
-                $rowspan = max(1, (int)$cellElement->getAttribute('rowspan'));
+                $rowspan = $spans['rowspan'];
                 $cells[] = $cell;
                 $cellBlocks[] = $blocks;
                 $ownAlignment[] = ['align' => $cell['align'] ?? null, 'valign' => $cell['valign'] ?? null];

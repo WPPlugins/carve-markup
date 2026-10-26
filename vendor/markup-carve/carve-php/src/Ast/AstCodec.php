@@ -459,13 +459,18 @@ class AstCodec
      *
      * @return array<mixed>
      */
-    private static function jsonSectionObjects(array $value): array
+    private static function jsonObjectFields(array $value): array
     {
         foreach ($value as $key => $item) {
             if ($key === 'payload' || !is_array($item)) {
                 continue;
             }
-            $item = self::jsonSectionObjects($item);
+            $item = self::jsonObjectFields($item);
+            if ($key === 'columns' && ($value['type'] ?? null) === 'table') {
+                $value[$key] = array_map(static fn (mixed $column): mixed => $column === [] ? (object)[] : $column, $item);
+
+                continue;
+            }
             if (($key === 'headAttrs' || $key === 'footAttrs' || $key === 'attrs' || $key === 'keyValues') && $item === []) {
                 $value[$key] = (object)[];
             } else {
@@ -537,7 +542,7 @@ class AstCodec
         }
 
         return (string)json_encode(
-            self::jsonSectionObjects($tree),
+            self::jsonObjectFields($tree),
             $flags | JSON_THROW_ON_ERROR,
             self::MAX_JSON_DEPTH,
         );
@@ -1708,9 +1713,8 @@ class AstCodec
      * What is left for it is a tree the parser did not build: an extension or
      * the ProseMirror bridge can hand the encoder adjacent `Text` nodes, and
      * §1a is a property of the WIRE, so the run is joined on the way out
-     * whatever produced it. Until §3a there was a second case - `RawText`
-     * published as `text` and so formed a published run the tree pass had to
-     * leave alone - and it is gone: nothing produces that node any more.
+     * whatever produced it. The ProseMirror bridge or an application may still
+     * supply `RawText`, which publishes as `text` and joins the same run.
      *
      * `escaped_text` is NOT merged: PART 12 §5 keeps it distinct from `text`
      * because an escape is authored form.
@@ -1825,11 +1829,10 @@ class AstCodec
             $type = 'admonition';
         }
         if ($node instanceof RawText) {
-            // Nothing PRODUCES this node since §3a - an unresolved reference is
-            // a link now - but the class is public, so an application or an
-            // extension can still build one, and publishing it would put an
-            // internal type on the wire: `raw_text` is not in the vocabulary,
-            // so the document would be schema-invalid the moment it was saved.
+            // Carve parsing no longer creates this node since §3a, but the
+            // ProseMirror bridge, an application, or an extension can still
+            // build one. Publishing the internal `raw_text` type would make
+            // the document schema-invalid the moment it was saved.
             // PART 12 §5 excludes the node, §1 licenses the mapping ("an
             // implementation whose internals differ MAPS on the way out").
             //
@@ -2452,55 +2455,42 @@ class AstCodec
                 self::writeProperty($rows[$index], 'isHeader', $allHeaders);
             }
 
-            // Each header-row marker updates its column. Later header cells
-            // without a marker and body cells inherit the last value.
-            $columns = [];
-            $verticalColumns = [];
-            foreach ($node->getChildren() as $row) {
-                if (!$row instanceof TableRow || !$row->isHeader()) {
-                    break;
+            $groups = $node->getRowGroups();
+            $headRows = $groups['headRows'] ?? 0;
+            if ($groups === null) {
+                foreach ($rows as $row) {
+                    if (!$row->isHeader()) {
+                        break;
+                    }
+                    $headRows++;
                 }
-                $index = 0;
-                foreach ($row->getChildren() as $cell) {
-                    if ($cell instanceof TableCell) {
-                        if ($cell->getAlignment() === TableCell::ALIGN_DEFAULT && isset($columns[$index])) {
-                            self::writeProperty($cell, 'alignment', $columns[$index]);
-                        }
-                        if ($cell->getVerticalAlignment() === TableCell::VALIGN_DEFAULT && isset($verticalColumns[$index])) {
-                            $cell->setVerticalAlignment($verticalColumns[$index], false);
-                        }
-                        if ($cell->getAlignment() !== TableCell::ALIGN_DEFAULT) {
-                            $columns[$index] = $cell->getAlignment();
-                        }
-                        if ($cell->getVerticalAlignment() !== TableCell::VALIGN_DEFAULT) {
-                            $verticalColumns[$index] = $cell->getVerticalAlignment();
-                        }
-                        $index++;
+            }
+
+            $horizontal = [];
+            $vertical = [];
+            foreach (array_slice($rows, 0, $headRows) as $row) {
+                foreach ($row->getChildren() as $column => $cell) {
+                    if (!$cell instanceof TableCell || !$cell->isHeader()) {
+                        continue;
+                    }
+                    if ($cell->hasExplicitAlignment()) {
+                        $horizontal[$column] = $cell->getAlignment();
+                    }
+                    if ($cell->hasExplicitVerticalAlignment()) {
+                        $vertical[$column] = $cell->getVerticalAlignment();
                     }
                 }
             }
-            if ($columns !== [] || $verticalColumns !== []) {
-                $inHeadRows = true;
-                foreach ($node->getChildren() as $row) {
-                    if (!$row instanceof TableRow) {
+            foreach ($rows as $row) {
+                foreach ($row->getChildren() as $column => $cell) {
+                    if (!$cell instanceof TableCell) {
                         continue;
                     }
-                    if ($inHeadRows && $row->isHeader()) {
-                        continue;
+                    if (!$cell->hasExplicitAlignment()) {
+                        $cell->setAlignment($horizontal[$column] ?? TableCell::ALIGN_DEFAULT, false);
                     }
-                    $inHeadRows = false;
-                    $index = 0;
-                    foreach ($row->getChildren() as $cell) {
-                        if (!$cell instanceof TableCell) {
-                            continue;
-                        }
-                        if ($cell->getAlignment() === TableCell::ALIGN_DEFAULT && isset($columns[$index])) {
-                            self::writeProperty($cell, 'alignment', $columns[$index]);
-                        }
-                        if ($cell->getVerticalAlignment() === TableCell::VALIGN_DEFAULT && isset($verticalColumns[$index])) {
-                            $cell->setVerticalAlignment($verticalColumns[$index], false);
-                        }
-                        $index++;
+                    if (!$cell->hasExplicitVerticalAlignment()) {
+                        $cell->setVerticalAlignment($vertical[$column] ?? TableCell::VALIGN_DEFAULT, false);
                     }
                 }
             }
@@ -2508,7 +2498,7 @@ class AstCodec
     }
 
     /**
-     * Whether a cell's alignment came from a preceding head-row marker.
+     * Whether a cell's alignment comes from the table head's final default.
      */
     private function inheritsColumnAlignment(TableCell $cell): bool
     {
@@ -2529,24 +2519,28 @@ class AstCodec
         if (!isset($this->tableHeaderAlignments[$tableId])) {
             $alignments = [];
             $columns = [];
-            $inHeadRows = true;
-            foreach ($table->getChildren() as $candidate) {
-                if (!$candidate instanceof TableRow) {
-                    continue;
+            $rows = array_values(array_filter($table->getChildren(), static fn ($candidate): bool => $candidate instanceof TableRow));
+            $groups = $table->getRowGroups();
+            $headRows = $groups['headRows'] ?? 0;
+            if ($groups === null) {
+                foreach ($rows as $candidate) {
+                    if (!$candidate->isHeader()) {
+                        break;
+                    }
+                    $headRows++;
                 }
-                if (!$candidate->isHeader()) {
-                    $inHeadRows = false;
+            }
+            foreach (array_slice($rows, 0, $headRows) as $candidate) {
+                foreach ($candidate->getChildren() as $column => $headerCell) {
+                    if ($headerCell instanceof TableCell && $headerCell->isHeader() && $headerCell->hasExplicitAlignment()) {
+                        $columns[$column] = $headerCell->getAlignment();
+                    }
                 }
-                $column = 0;
-                foreach ($candidate->getChildren() as $headerCell) {
-                    if ($headerCell instanceof TableCell) {
-                        if (isset($columns[$column]) && !$headerCell->hasExplicitAlignment()) {
-                            $alignments[spl_object_id($headerCell)] = $columns[$column];
-                        }
-                        if ($inHeadRows && $headerCell->hasExplicitAlignment()) {
-                            $columns[$column] = $headerCell->getAlignment();
-                        }
-                        $column++;
+            }
+            foreach ($rows as $candidate) {
+                foreach ($candidate->getChildren() as $column => $candidateCell) {
+                    if ($candidateCell instanceof TableCell && !$candidateCell->hasExplicitAlignment() && isset($columns[$column])) {
+                        $alignments[spl_object_id($candidateCell)] = $columns[$column];
                     }
                 }
             }

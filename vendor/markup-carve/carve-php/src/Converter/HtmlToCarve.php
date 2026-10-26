@@ -18,6 +18,7 @@ use MarkupCarve\Carve\Converter\Html\DomLoader;
 use MarkupCarve\Carve\Converter\Html\ImportSession;
 use MarkupCarve\Carve\Converter\Html\MathTex;
 use MarkupCarve\Carve\Converter\Html\PrecedingLabels;
+use MarkupCarve\Carve\Converter\Html\TableStructure;
 use MarkupCarve\Carve\Node\Block\TableCell;
 use MarkupCarve\Carve\Parser\Block\TableParser;
 use MarkupCarve\Carve\Renderer\CarveRenderer;
@@ -96,11 +97,6 @@ class HtmlToCarve
      * @var string
      */
     protected const DEFINITION_BODY_INDENT = '  ';
-
-    /**
-     * @var list<string>
-     */
-    protected const ADMONITION_TYPES = ['note', 'tip', 'warning', 'danger', 'info', 'success', 'example', 'quote'];
 
     /**
      * The seven HTML elements the compact semantic span spells exactly.
@@ -1799,7 +1795,7 @@ class HtmlToCarve
             return false;
         }
         $state = $item->getAttribute('data-task-state');
-        if (!in_array($state, ['-', '_', '>', '?', 'x', 'X', ' '], true)) {
+        if (!in_array($state, ['-', '_', '/', '!', '>', '?', 'x', 'X', ' '], true)) {
             return false;
         }
         foreach ($item->getElementsByTagName('input') as $input) {
@@ -3094,6 +3090,21 @@ class HtmlToCarve
      */
     protected function inspectTableStructure(DOMElement $node, string $path, array &$diagnostics): void
     {
+        $sourceRows = TableStructure::directTableRows($node);
+        $spanPlan = TableStructure::spanPlan($node);
+        foreach ($sourceRows as $row) {
+            foreach ($row->childNodes as $cell) {
+                if (!$cell instanceof DOMElement || !in_array(strtolower(DomLoader::elementName($cell)), ['td', 'th'], true)) {
+                    continue;
+                }
+                $spans = $spanPlan->get($cell);
+                foreach ($spans as $name => $bound) {
+                    if (max(1, (int)$cell->getAttribute($name)) > $bound) {
+                        $this->addImportDiagnostic($diagnostics, 'table-degraded', 'Clamped ' . $name . ' to the table size', 'warning', $path);
+                    }
+                }
+            }
+        }
         $captions = 0;
         $footRows = 0;
         $bodyGroups = 0;
@@ -3868,7 +3879,7 @@ class HtmlToCarve
 
     private function normalizeHtmlForDirectAst(string $html): string
     {
-        if (!in_array($this->importAdapter, self::FOOTNOTE_SHAPED_ADAPTERS, true)) {
+        if (!in_array($this->importAdapter, self::FOOTNOTE_SHAPED_ADAPTERS, true) && stripos($html, 'data-footnotes') === false) {
             return $html;
         }
         $document = DomLoader::fragment($html);
@@ -4652,6 +4663,7 @@ class HtmlToCarve
 
         /** @var array<int, int> $rowspanMap */
         $rowspanMap = [];
+        $spanPlan = TableStructure::spanPlan($table);
         foreach ($this->getDirectTableRows($table) as $tr) {
             $isCellRow = $tr === $cell->parentNode;
             $passedCell = false;
@@ -4667,8 +4679,9 @@ class HtmlToCarve
                     $rowspanMap[$logicalCol]--;
                     $logicalCol++;
                 }
-                $colspan = max(1, (int)$candidate->getAttribute('colspan'));
-                $rowspan = max(1, (int)$candidate->getAttribute('rowspan'));
+                $spans = $spanPlan->get($candidate);
+                $colspan = $spans['colspan'];
+                $rowspan = $spans['rowspan'];
                 if ($rowspan > 1) {
                     $rowspanMap[$logicalCol] = ($rowspanMap[$logicalCol] ?? 0) + ($rowspan - 1);
                 }
@@ -5422,6 +5435,10 @@ class HtmlToCarve
      */
     protected function mappedStyleSlot(DOMElement $node, string $property, string $value): ?string
     {
+        if (strtolower(DomLoader::elementName($node)) === 'img' && in_array($property, ['width', 'height'], true)) {
+            return AttributePolicy::imagePixelDimension($value) !== null ? $property : null;
+        }
+
         if ($this->importMode === 'safe' && !($this->isTableCell($node) && $property === 'text-align')) {
             return null;
         }
@@ -5517,8 +5534,28 @@ class HtmlToCarve
      */
     protected function normalizeAdapterFootnotes(DOMDocument $doc): void
     {
+        foreach ($doc->getElementsByTagName('section') as $section) {
+            if (!$section->hasAttribute('data-footnotes')) {
+                continue;
+            }
+            foreach ($section->childNodes as $child) {
+                if ($child instanceof DOMElement && preg_match('/^h[1-6]$/', strtolower(DomLoader::elementName($child))) === 1 && $this->hasClass($child, 'sr-only')) {
+                    $section->removeChild($child);
+                }
+            }
+        }
         if (!in_array($this->importAdapter, self::FOOTNOTE_SHAPED_ADAPTERS, true)) {
-            return;
+            $marked = false;
+            foreach ($doc->getElementsByTagName('section') as $section) {
+                if ($section->hasAttribute('data-footnotes')) {
+                    $marked = true;
+
+                    break;
+                }
+            }
+            if (!$marked) {
+                return;
+            }
         }
 
         $elements = $this->documentElements($doc);
@@ -6110,8 +6147,8 @@ class HtmlToCarve
         $role = $anchor->getAttribute('role');
 
         return $this->footnoteMarkerIndex[$key] = [
-            'ref' => $role === 'doc-noteref' || in_array('footnote-ref', $classes, true) || in_array('footnoteRef', $classes, true),
-            'back' => $role === 'doc-backlink' || in_array('footnote-back', $classes, true),
+            'ref' => $role === 'doc-noteref' || $anchor->hasAttribute('data-footnote-ref') || in_array('footnote-ref', $classes, true) || in_array('footnoteRef', $classes, true),
+            'back' => $role === 'doc-backlink' || $anchor->hasAttribute('data-footnote-backref') || in_array('footnote-back', $classes, true),
         ];
     }
 
@@ -6121,7 +6158,7 @@ class HtmlToCarve
      */
     protected function isFootnoteReferenceMarked(DOMElement $anchor): bool
     {
-        if ($anchor->getAttribute('role') === 'doc-noteref') {
+        if ($anchor->getAttribute('role') === 'doc-noteref' || $anchor->hasAttribute('data-footnote-ref')) {
             return true;
         }
         $markers = $this->indexedFootnoteMarkers($anchor);
@@ -6135,7 +6172,7 @@ class HtmlToCarve
 
     protected function isFootnoteBacklinkMarked(DOMElement $anchor): bool
     {
-        if ($anchor->getAttribute('role') === 'doc-backlink') {
+        if ($anchor->getAttribute('role') === 'doc-backlink' || $anchor->hasAttribute('data-footnote-backref')) {
             return true;
         }
         $markers = $this->indexedFootnoteMarkers($anchor);

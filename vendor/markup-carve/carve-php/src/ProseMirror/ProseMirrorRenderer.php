@@ -342,6 +342,12 @@ class ProseMirrorRenderer
                     $entry['rowspan'],
                     $entry['colspan'],
                 );
+                if ($index === 0 && $node->getSeparatorWidths() !== null) {
+                    $widths = $node->getSeparatorWidths();
+                    $attrs = is_array($rendered['attrs'] ?? null) ? $rendered['attrs'] : [];
+                    $attrs['carveSeparatorWidths'] = array_slice($widths, $column, $entry['colspan']);
+                    $rendered['attrs'] = $attrs;
+                }
                 if ($entry['rowspan'] > 1 && $entry['colspan'] > 1) {
                     $coveredRows = [];
                     for ($offset = 1; $offset < $entry['rowspan']; $offset++) {
@@ -780,6 +786,14 @@ class ProseMirrorRenderer
             // and, worse, so is the PRESENCE, so the writer comes back with the
             // `|=` header form (markup-carve/carve#2894).
             $attrs['carveSeparatorWidths'] = $node->getSeparatorWidths();
+            $head = $node->getChildren()[0] ?? null;
+            if ($head instanceof TableRow) {
+                $attrs['carveSeparatorColumnCount'] = count($head->getChildren());
+                $attrs['carveSeparatorAligns'] = array_map(
+                    static fn (TableCell $cell): string => $cell->getAlignment(),
+                    array_values(array_filter($head->getChildren(), static fn ($cell): bool => $cell instanceof TableCell)),
+                );
+            }
         } elseif ($node instanceof CodeBlock) {
             $this->appendCodeBlockAttributes($node, $attrs);
         } elseif ($node instanceof ListBlock) {
@@ -802,7 +816,7 @@ class ProseMirrorRenderer
         } elseif ($node instanceof ListItem) {
             if ($node->isTask()) {
                 $attrs['checked'] = $node->isCompleted();
-                // tiptap's taskItem has only a box, so the four extended
+                // tiptap's taskItem has only a box, so the extended
                 // states need the prefixed attribute, like `carveLoose` above.
                 $state = $node->getAuthoredTaskState();
                 if ($state !== null) {

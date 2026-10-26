@@ -1650,6 +1650,18 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
         $this->renderDepth++;
         try {
+            if (!$this->roundTripMode && $node instanceof BlockNode && !$node instanceof Section) {
+                $attributes = $node->getAttributeEntries();
+                if ($node instanceof Heading && !in_array('id', $node->getAttributeOrder(), true)) {
+                    unset($attributes['id']);
+                }
+                if ($node instanceof CodeBlock) {
+                    unset($attributes['title']);
+                }
+                if ($attributes !== []) {
+                    $this->recordMarkdownLoss($node, 'markdown-attributes-dropped');
+                }
+            }
             if ($node instanceof ListBlock) {
                 return $this->renderTrackedList($node);
             }
@@ -2730,13 +2742,13 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
             $content = preg_replace('/[ \t]+((?:<!-- carve: (?:(?! -->)[^\n])* -->)*)$/D', '$1', $content) ?? $content;
         }
 
-        return $this->protectParagraphListMarkers($content) . "\n\n";
+        return $this->protectParagraphListMarkers($content, $this->definitionListDepth($node) > 0) . "\n\n";
     }
 
     /**
      * Keep paragraph continuation lines from becoming lists in Markdown readers.
      */
-    protected function protectParagraphListMarkers(string $text): string
+    protected function protectParagraphListMarkers(string $text, bool $inDefinition = false): string
     {
         $codeFence = 0;
         $lines = explode("\n", $text);
@@ -2757,7 +2769,7 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
                 // PART 11 §10m: a reader strips edge whitespace anyway, except
                 // where four columns of it open indented code.
                 $line = ltrim($line, " \t");
-                $line = $this->protectLineShape($line, $atFirst, $bare);
+                $line = $this->protectLineShape($line, $atFirst, $bare, $inDefinition);
             }
 
             $length = strlen($line);
@@ -2805,8 +2817,9 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      * @param string $line
      * @param bool $first Whether this is the paragraph's first line.
      * @param array<string, string> $bare Sentinel to the character it stands for.
+     * @param bool $inDefinition Whether the paragraph is inside a definition list.
      */
-    protected function protectLineShape(string $line, bool $first, array $bare): string
+    protected function protectLineShape(string $line, bool $first, array $bare, bool $inDefinition = false): string
     {
         $line = preg_replace_callback(
             '/^([-+])(?=[ \t])/',
@@ -2824,6 +2837,12 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         $line = (string)preg_replace('/^>/', '\\\\>', $line);
 
         $view = strtr($line, $bare);
+        if (
+            preg_match('/^::(?=[ \t])/', $view) === 1
+            || ($inDefinition && preg_match('/^:(?=[ \t])/', $view) === 1)
+        ) {
+            return $this->escapeFirstCharacter($line);
+        }
         if (preg_match('/^([-_*])[ \t]*(?:\1[ \t]*){2,}$/', $view) === 1) {
             return $this->escapeFirstCharacter($line);
         }
@@ -3037,8 +3056,11 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         // present, since a leading quote with no language is not a valid fence
         // header (it would fall back to an inline code span).
         $info = $language;
+        $title = $node->getAttribute('title') ?? $node->getHeader();
+        if ($language === '' && is_string($title) && $title !== '' && !$this->roundTripMode) {
+            $this->recordMarkdownLoss($node, 'fence-title-dropped');
+        }
         if ($language !== '') {
-            $title = $node->getAttribute('title');
             if (is_string($title) && $title !== '') {
                 $info .= ' "' . str_replace('"', '', $this->stripControls($title)) . '"';
             }
@@ -3456,6 +3478,9 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
 
     protected function renderDiv(Div $node): string
     {
+        if (!$this->roundTripMode) {
+            $this->recordMarkdownLoss($node, 'markdown-container-flattened');
+        }
         $listTable = $this->listTableAsTable($node);
         if ($listTable !== null) {
             $label = $node->getLabel();
@@ -3778,8 +3803,12 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         $alignments = [];
         $bodyAlignments = [];
         $widest = 0;
+        $physicalRows = array_values(array_filter(
+            $node->getChildren(),
+            static fn (Node $child): bool => $child instanceof TableRow,
+        ));
 
-        foreach ($layout['rows'] as $row) {
+        foreach ($layout['rows'] as $rowIndex => $row) {
             $cells = [];
             foreach ($row['cells'] as $index => $cell) {
                 // A ROW KEEPS ITS OWN CELL COUNT. TableLayout::expand pads every
@@ -3802,14 +3831,13 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
                 // Multiple header rows collapse to Markdown's one header row.
                 // The later header's effective column alignment wins in Carve,
                 // so update the delimiter source on every header.
-                foreach ($row['cells'] as $index => $cell) {
+                foreach ($physicalRows[$rowIndex]->getChildren() as $index => $cell) {
                     if (
                         $index < $row['authoredWidth']
-                        && is_array($cell)
-                        && is_string($cell['alignment'] ?? null)
-                        && $cell['alignment'] !== TableCell::ALIGN_DEFAULT
+                        && $cell instanceof TableCell
+                        && $cell->getAlignment() !== TableCell::ALIGN_DEFAULT
                     ) {
-                        $alignments[$index] = $cell['alignment'];
+                        $alignments[$index] = $cell->getAlignment();
                     }
                 }
                 if ($headerCells === null) {
@@ -3874,6 +3902,9 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         if ($caption !== null) {
             $text = trim($this->renderChildren($caption), StringUtil::TRIMMABLE_WHITESPACE);
             if ($text !== '') {
+                if (!$this->roundTripMode) {
+                    $this->recordMarkdownLoss($node, 'markdown-caption-flattened');
+                }
                 $marker = $this->roundTripMode && $this->tableCellDepth === 0
                     ? $this->literalCarrierLine((new CarrierOpenerWriter())->inlinePayload($caption, '^ ')) . "\n" : '';
                 $output .= "\n" . $marker . $text . "\n";
@@ -4542,6 +4573,8 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
     protected function renderRawBlock(RawBlock $node): string
     {
         if ($node->getFormat() === 'html') {
+            $this->recordMarkdownLoss($node, 'raw-html-escaped');
+
             // Escape, not emit: raw HTML in Markdown output would be live again
             // when the Markdown is rendered to HTML downstream.
             return $this->escapeHtml($this->stripControls($node->getPassthroughContent())) . "\n\n";
@@ -4555,6 +4588,8 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
     protected function renderRawInline(RawInline $node): string
     {
         if ($node->getFormat() === 'html') {
+            $this->recordMarkdownLoss($node, 'raw-html-escaped');
+
             return $this->escapeHtml($this->stripControls($node->getContent()));
         }
 
@@ -4571,6 +4606,9 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
      */
     protected function renderFigure(Figure $node): string
     {
+        if (!$this->roundTripMode) {
+            $this->recordMarkdownLoss($node, 'markdown-caption-flattened');
+        }
         $targets = $node->getTargets();
         $target = $targets === [] ? null : $targets[count($targets) - 1];
         // The caption sits on its own line directly under the figure (`\n`),
@@ -4618,6 +4656,9 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
                 $host = implode('', array_map(\Closure::fromCallable([$this, 'renderNode']), $child->getTargets()));
                 $output .= rtrim($host, StringUtil::TRIMMABLE_WHITESPACE) . "\n\n";
                 foreach ($child->getCaptions() as $panelCaption) {
+                    if (!$this->roundTripMode) {
+                        $this->recordMarkdownLoss($child, 'markdown-caption-flattened');
+                    }
                     if ($this->roundTripMode && $this->tableCellDepth === 0) {
                         $output .= $this->literalCarrierLine((new CarrierOpenerWriter())->inlinePayload($panelCaption, '^ ')) . "\n";
                     }
@@ -4644,6 +4685,9 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         // slot hangs on the closing fence), so its fallback follows the closer.
         $caption = $node->getCaption();
         if ($caption !== null) {
+            if (!$this->roundTripMode) {
+                $this->recordMarkdownLoss($node, 'markdown-caption-flattened');
+            }
             $output .= $this->renderWrappedChildren(
                 $caption,
                 '**',
@@ -4872,15 +4916,19 @@ class MarkdownRenderer implements RendererInterface, RenderLossAwareRendererInte
         string $sink = self::DESTINATION_SINK_LINK,
     ): string {
         $url = $this->sanitizeUrl($this->stripControls($url), $sink, $node);
-        $url = strtr($url, [
-            '\\' => str_contains($url, '|') ? '%5C' : '\\',
-            '|' => '%7C',
-            ' ' => '%20',
-            '(' => '%28',
-            ')' => '%29',
-            '<' => '%3C',
-            '>' => '%3E',
-        ]);
+        $pipeDestination = str_contains($url, '|');
+        $url = preg_replace_callback('/[ ()<>\\\\|]/', static function (array $match) use ($pipeDestination): string {
+            return match ($match[0]) {
+                '\\' => $pipeDestination ? '%5C' : '\\',
+                '(' => '\\(',
+                ')' => '\\)',
+                '|' => '%7C',
+                ' ' => '%20',
+                '<' => '%3C',
+                '>' => '%3E',
+                default => $match[0],
+            };
+        }, $url) ?? $url;
 
         return $this->neutralizeCharacterReferences($url);
     }
