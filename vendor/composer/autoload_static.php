@@ -1178,6 +1178,7 @@ class ComposerStaticInit54a833b0154bce0ab830b44e1991706c
         'WpCarve\\Admin\\MediaPicker' => __DIR__ . '/../..' . '/src/Admin/MediaPicker.php',
         'WpCarve\\Admin\\PostEditor' => __DIR__ . '/../..' . '/src/Admin/PostEditor.php',
         'WpCarve\\Admin\\PostMode' => __DIR__ . '/../..' . '/src/Admin/PostMode.php',
+        'WpCarve\\Admin\\RevisionDiff' => __DIR__ . '/../..' . '/src/Admin/RevisionDiff.php',
         'WpCarve\\Admin\\SettingsPage' => __DIR__ . '/../..' . '/src/Admin/SettingsPage.php',
         'WpCarve\\Blocks\\CarveBlock' => __DIR__ . '/../..' . '/src/Blocks/CarveBlock.php',
         'WpCarve\\Blocks\\SlidesBlock' => __DIR__ . '/../..' . '/src/Blocks/SlidesBlock.php',

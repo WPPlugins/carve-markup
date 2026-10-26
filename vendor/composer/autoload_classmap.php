@@ -1065,6 +1065,7 @@ return array(
     'WpCarve\\Admin\\MediaPicker' => $baseDir . '/src/Admin/MediaPicker.php',
     'WpCarve\\Admin\\PostEditor' => $baseDir . '/src/Admin/PostEditor.php',
     'WpCarve\\Admin\\PostMode' => $baseDir . '/src/Admin/PostMode.php',
+    'WpCarve\\Admin\\RevisionDiff' => $baseDir . '/src/Admin/RevisionDiff.php',
     'WpCarve\\Admin\\SettingsPage' => $baseDir . '/src/Admin/SettingsPage.php',
     'WpCarve\\Blocks\\CarveBlock' => $baseDir . '/src/Blocks/CarveBlock.php',
     'WpCarve\\Blocks\\SlidesBlock' => $baseDir . '/src/Blocks/SlidesBlock.php',

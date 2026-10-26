@@ -1,9 +1,9 @@
 <?php return array(
     'root' => array(
         'name' => 'markup-carve/wp-carve',
-        'pretty_version' => '0.1.11',
-        'version' => '0.1.11.0',
-        'reference' => 'b9a3fd1017265903076b28e7c0817de0c67813e6',
+        'pretty_version' => '0.1.12',
+        'version' => '0.1.12.0',
+        'reference' => 'f0b916ad31bc2a7a0a16c5f6b120c559ac5c1987',
         'type' => 'wordpress-plugin',
         'install_path' => __DIR__ . '/../../',
         'aliases' => array(),
@@ -74,9 +74,9 @@
             'dev_requirement' => false,
         ),
         'markup-carve/wp-carve' => array(
-            'pretty_version' => '0.1.11',
-            'version' => '0.1.11.0',
-            'reference' => 'b9a3fd1017265903076b28e7c0817de0c67813e6',
+            'pretty_version' => '0.1.12',
+            'version' => '0.1.12.0',
+            'reference' => 'f0b916ad31bc2a7a0a16c5f6b120c559ac5c1987',
             'type' => 'wordpress-plugin',
             'install_path' => __DIR__ . '/../../',
             'aliases' => array(),
