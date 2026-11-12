@@ -642,7 +642,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
             // source is emptied of them here rather than in the stored value -
             // `rawRef` stays the authored source verbatim for the canonical
             // writer (PART 12 §3a, carve-php#1417).
-            $rawReference = UnresolvedReference::renderedSourceOf($node);
+            $rawReference = UnresolvedReference::displaySourceOf($node, $this->softBreakMode === SoftBreakMode::Space ? ' ' : "\n");
 
             return match (true) {
                 $node instanceof Document => $this->renderChildren($node),
@@ -716,7 +716,7 @@ class AnsiRenderer implements RendererInterface, RenderLossAwareRendererInterfac
                 $node instanceof Symbol => $this->renderSymbol($node),
                 $node instanceof InlineFootnote => '(' . $this->renderChildren($node) . ')',
                 $node instanceof FootnoteRef && $node->isUnresolved()
-                => $this->stripControls('[^' . $node->getLabel() . ']'),
+                => $this->stripControls('[^' . $node->getLabel() . ']' . $node->getAttributeSource()),
                 $node instanceof FootnoteRef => $this->renderFootnoteRef($node),
                 $node instanceof HeadingRef => $this->renderHeadingRef($node),
                 $node instanceof CaptionNumber => $node->getNumber() === null ? '#' : (string)$node->getNumber(),

@@ -18,7 +18,7 @@ final class IndentedListContinuation
      * @param bool $brokeForParentContent
      * @param bool $lastItemHadBlankAfter
      * @param int|null $unclosedFenceBase
-     * @param bool $blankBeforeNestedContinuation
+     * @param bool $blankBeforeDirectChildContinuation
      */
     public function __construct(
         /**
@@ -56,7 +56,7 @@ final class IndentedListContinuation
         /**
          * @readonly
          */
-        public bool $blankBeforeNestedContinuation,
+        public bool $blankBeforeDirectChildContinuation,
     ) {
     }
 }

@@ -146,6 +146,7 @@ final class LineBlockBuilder
             return null;
         }
 
+        $lines = $this->restorePayloadColumns($lines, $start);
         $body = ($this->collectColonFenceBodyCallback)($lines, $start, $divInfo['length'], false);
         $contentLines = $body['lines'];
 
@@ -155,24 +156,239 @@ final class LineBlockBuilder
             AttributeParser::applyToNode($lineBlock, substr($divInfo['attrs'], 1, -1));
         }
 
+        $lazy = [];
+        foreach ($contentLines as $index => $line) {
+            $lazy[$index] = str_starts_with($line, BlockGrammar::LAZY_FRAME)
+                || isset($this->state->session->blockQuoteLazySourceLines[$this->sourceLineFor($start + 1 + $index)]);
+        }
+        $contentLines = array_map(\Closure::fromCallable([BlockGrammar::class, 'stripLazyFrame']), $contentLines);
+        // A `%%%` span leaves no verse line and splits no stanza (CARVE-P9-047); it needs no closer.
+        // Only an opener whose first character is `%` qualifies; the closer may be indented.
+
         $stanza = [];
-        $lineNumber = $start + 1;
-        foreach ($contentLines as $contentLine) {
-            $contentLine = BlockGrammar::stripLazyFrame($contentLine);
+        /** @var list<\MarkupCarve\Carve\Node\Block\Comment> $leading */
+        $leading = [];
+        /** @var list<\MarkupCarve\Carve\Node\Block\Comment> $before */
+        $before = [];
+        /** @var array<int, list<\MarkupCarve\Carve\Node\Block\Comment>> $after */
+        $after = [];
+        $count = count($contentLines);
+        for ($index = 0; $index < $count; $index++) {
+            $contentLine = $contentLines[$index];
+            $lineNumber = $start + 1 + $index;
+            if (preg_match('/^ {0,3}(%{3,})(.*)$/', $contentLine, $opener) === 1) {
+                $run = strlen($opener[1]);
+                $closer = $index + 1;
+                // A lazy line missed the span's owner, so S1 ends the span before it (carve#4956).
+                while ($closer < $count && self::commentRun($contentLines[$closer]) !== $run && !$lazy[$closer]) {
+                    $closer++;
+                }
+                $endedLazy = $closer < $count && $lazy[$closer] && self::commentRun($contentLines[$closer]) !== $run;
+                $tail = trim($opener[2], " \t");
+                $commentLines = array_slice($contentLines, $index + 1, $closer - $index - 1);
+                foreach ($commentLines as $bodyIndex => &$bodyLine) {
+                    $physical = $this->sourceLineFor($lineNumber + $bodyIndex + 1);
+                    $hostColumn = $this->state->source->commentPayloadHostColumns[$physical] ?? null;
+                    $authored = $this->state->source->authoredLines[$physical] ?? null;
+                    if (
+                        $hostColumn !== null && $hostColumn > 0 && $authored !== null
+                        && preg_match('/^[ \t]*>/', $authored) !== 1 && strspn($authored, " \t") >= $hostColumn
+                    ) {
+                        $bodyLine = IndentationHelper::stripLeadingColumns($authored, $hostColumn);
+                    }
+                }
+                unset($bodyLine);
+                $comment = new Comment(implode("\n", $tail === '' ? $commentLines : array_merge([$tail], $commentLines)), $run);
+                $this->stampBlockSpan($comment, $this->sourceLineFor($lineNumber), $this->sourceLineFor($start + 1 + min($endedLazy ? $closer - 1 : $closer, $count - 1)));
+                if ($stanza !== []) {
+                    $after[count($stanza) - 1][] = $comment;
+                } else {
+                    $leading[] = $comment;
+                }
+                $index = $endedLazy ? $closer - 1 : $closer;
+
+                continue;
+            }
+            // A `%%` line that missed the line block's owner ends the verse and leaves no line (CARVE-P0-005).
+            if ($lazy[$index] && str_starts_with($contentLine, '%%')) {
+                $comment = $this->verseCommentLines([[$contentLine, $lineNumber]])[0];
+                if ($stanza !== []) {
+                    $after[count($stanza) - 1][] = $comment;
+                } else {
+                    $leading[] = $comment;
+                }
+
+                continue;
+            }
             if (IndentationHelper::isBlankLine($contentLine)) {
-                $this->callAppendLineBlockStanza($lineBlock, $stanza);
+                $this->appendStanzaWithBlockComments($lineBlock, $stanza, $before, $after);
                 $stanza = [];
+                $before = [];
+                $after = [];
             } else {
+                if ($stanza === []) {
+                    $before = $leading;
+                    $leading = [];
+                }
                 $stanza[] = [$contentLine, $lineNumber];
             }
-
-            $lineNumber++;
         }
-        $this->callAppendLineBlockStanza($lineBlock, $stanza);
+        if ($stanza !== [] && $leading !== []) {
+            array_push($after[count($stanza) - 1], ...$leading);
+            $leading = [];
+        }
+        $this->appendStanzaWithBlockComments($lineBlock, $stanza, $before, $after);
+        if ($leading !== []) {
+            $host = $lineBlock->getChildren() === [] ? $lineBlock : $lineBlock->getChildren()[count($lineBlock->getChildren()) - 1];
+            foreach ($leading as $comment) {
+                $host->appendChild($comment);
+            }
+        }
 
         $parent->appendChild($lineBlock);
 
         return $body['consumed'];
+    }
+
+    /**
+     * A container reader can strip a payload's leading spaces before closer pairing.
+     * Restore the source column relative to the line block opener.
+     *
+     * @param array<string> $lines
+     * @param int $start
+     *
+     * @return array<string>
+     */
+    private function restorePayloadColumns(array $lines, int $start): array
+    {
+        $opener = ltrim($lines[$start], " \t");
+        $authored = $this->state->source->authoredLines[$this->sourceLineFor($start)] ?? '';
+        $openerColumn = strrpos($authored, $opener);
+        // A byte offset is a column only when no tab precedes the opener.
+        if ($openerColumn === false || $openerColumn === 0 || str_contains(substr($authored, 0, $openerColumn), "\t")) {
+            return $lines;
+        }
+        $codeRun = 0;
+        for ($i = $start + 1, $count = count($lines); $i < $count; $i++) {
+            $line = $lines[$i];
+            if ($line === '' || str_starts_with($line, BlockGrammar::LAZY_FRAME)) {
+                continue;
+            }
+            $subject = ltrim($line, " \t");
+            if ($subject === '') {
+                continue;
+            }
+            if (preg_match('/^(`{3,})[ \t]*$/', $subject, $codeMatch) === 1) {
+                $run = strlen($codeMatch[1]);
+                if ($codeRun === 0 || $codeRun === $run) {
+                    $codeRun = $codeRun === 0 ? $run : 0;
+                }
+
+                continue;
+            }
+            if ($codeRun !== 0) {
+                continue;
+            }
+            $source = $this->state->source->authoredLines[$this->sourceLineFor($i)] ?? '';
+            $sourceColumn = strrpos($source, $subject);
+            if ($sourceColumn === false || str_contains(substr($source, 0, $sourceColumn), "\t")) {
+                continue;
+            }
+            $structural = $this->state->source->attachedLineBlockDedents[$this->sourceLineFor($i)] ?? 0;
+            $quoteShift = 0;
+            if (
+                preg_match('/^( *)> /', $authored, $openingQuote) === 1
+                && preg_match('/^( *)> /', $source, $bodyQuote) === 1
+            ) {
+                $quoteShift = max(0, strlen($bodyQuote[1]) - strlen($openingQuote[1]));
+            }
+            $column = max(strlen($line) - strlen($subject), $sourceColumn - $openerColumn - $structural - $quoteShift);
+            $lines[$i] = str_repeat(' ', $column) . $subject;
+        }
+
+        return $lines;
+    }
+
+    /**
+     * The length of the `%` run a line opens with after its indentation, if it is a fence run.
+     */
+    private static function commentRun(string $line): ?int
+    {
+        return preg_match('/^[ \t]*(%{3,})/', $line, $run) === 1 ? strlen($run[1]) : null;
+    }
+
+    /**
+     * Append a stanza, then put its `%%%` pairs back: `$before` opens it, and
+     * each `$after[k]` follows line k, before the break that ends that line.
+     *
+     * @param \MarkupCarve\Carve\Node\Block\LineBlock $lineBlock
+     * @param list<array{0: string, 1: int}> $lines
+     * @param list<\MarkupCarve\Carve\Node\Block\Comment> $before
+     * @param array<int, list<\MarkupCarve\Carve\Node\Block\Comment>> $after
+     */
+    private function appendStanzaWithBlockComments(LineBlock $lineBlock, array $lines, array $before, array $after): void
+    {
+        $this->callAppendLineBlockStanza($lineBlock, $lines);
+        if ($lines === [] || ($before === [] && $after === [])) {
+            return;
+        }
+        $children = $lineBlock->getChildren();
+        $paragraph = $children[count($children) - 1];
+        $breaks = 0;
+        $walk = function (Node $node) use (&$walk, &$breaks, &$after, $lines): void {
+            $placed = [];
+            $changed = false;
+            foreach ($node->getChildren() as $child) {
+                // A stanza's last line has no boundary break; an authored one there stays last.
+                if ($child instanceof HardBreak && $breaks < count($lines) - 1) {
+                    $hostedComments = $after[$breaks] ?? [];
+                    foreach ($hostedComments as $comment) {
+                        $placed[] = $comment;
+                        $changed = true;
+                    }
+                    // The break runs from the last pair its line hosts to the next verse line.
+                    $hosted = $hostedComments === [] ? null : $hostedComments[count($hostedComments) - 1]->getPos();
+                    $nextLine = $lines[$breaks + 1][1] ?? null;
+                    if ($hosted !== null && $nextLine !== null) {
+                        $next = new Paragraph();
+                        $this->stampBlockSpan($next, $this->sourceLineFor($nextLine), $this->sourceLineFor($nextLine));
+                        $nextPos = $next->getPos();
+                        $child->setPos($nextPos === null ? null : new SourceSpan(
+                            startLine: $hosted->endLine,
+                            endLine: $nextPos->startLine,
+                            startColumn: $hosted->endColumn,
+                            endColumn: $nextPos->startColumn,
+                            startOffset: $hosted->endOffset,
+                            endOffset: $nextPos->startOffset,
+                        ));
+                    }
+                    unset($after[$breaks]);
+                    $breaks++;
+                } elseif ($child->hasChildren()) {
+                    $walk($child);
+                } elseif ($child instanceof ContentNodeInterface) {
+                    // A verbatim run that swallowed a boundary leaves no place for that line's pairs.
+                    for ($k = substr_count($child->getContent(), "\n"); $k > 0; $k--) {
+                        unset($after[$breaks]);
+                        $breaks++;
+                    }
+                }
+                $placed[] = $child;
+            }
+            if ($changed) {
+                $node->setChildren($placed);
+            }
+        };
+        $walk($paragraph);
+        foreach (array_reverse($before) as $comment) {
+            $paragraph->prependChild($comment);
+        }
+        ksort($after);
+        foreach ($after as $comments) {
+            foreach ($comments as $comment) {
+                $paragraph->appendChild($comment);
+            }
+        }
     }
 
     /**
@@ -207,9 +423,41 @@ final class LineBlockBuilder
         $segments = [];
         $endingSegments = [];
         $lineEndings = [];
+        $sourcePrefixes = [];
         $offsetInStanza = 0;
+        $unplacedFirstLine = null;
+        $respelledEnd = null;
         foreach ($lines as $index => [$line, $lineNumber]) {
+            $authored = $this->state->source->authoredLines[$this->sourceLineFor($lineNumber)] ?? '';
+            $content = ltrim($line, " \t");
+            $found = $content === '' ? false : strrpos($authored, $content);
+            $lead = strlen($line) - strlen($content);
+            $unplacedLead = 0;
+            if ($found !== false && !str_contains(substr($authored, 0, $found), "\t")) {
+                $sourcePrefixes[$lineNumber] = $found - $lead;
+            } elseif ($found !== false && !str_contains(substr($line, 0, $lead), "\t")) {
+                // A tabbed lead now spelled as spaces: each lead column takes one authored byte
+                // back from the content. A lead the walk respelled with too few bytes is placed
+                // nowhere (PART 12 §4); a container's partial tab strip keeps its own trim below.
+                $leadBytes = strlen(ContainerPrefix::stripQuoteMarkers(substr($authored, 0, $found)));
+                $respelled = isset($this->state->source->respelledVerseLines[$this->sourceLineFor($lineNumber)]);
+                if ($lead <= $leadBytes || $respelled) {
+                    $sourcePrefixes[$lineNumber] = $found - $lead;
+                    if ($index === $lastIndex) {
+                        $respelledEnd = [$lineNumber, $found + strlen(rtrim($content, " \t"))];
+                    }
+                }
+                if ($lead > $leadBytes && $respelled) {
+                    $unplacedLead = $lead;
+                    if ($index === 0) {
+                        $unplacedFirstLine = $lineNumber;
+                    }
+                }
+            }
             [$expanded, $runs, $kept] = $this->callExpandLineBlockLine($line, $lineNumber);
+            if ($unplacedLead > 0) {
+                $runs = array_values(array_filter($runs, static fn (array $run): bool => $run[1] >= $unplacedLead));
+            }
             if (isset($verseComments[$index])) {
                 $expanded = '';
                 $runs = [];
@@ -257,13 +505,50 @@ final class LineBlockBuilder
             $paragraph,
             implode("\n", $texts),
             $lines[0][1],
-            sourceMap: $this->lineBlockMap(array_merge($segments, $endingSegments)),
+            sourceMap: $this->lineBlockMap(array_merge($segments, $endingSegments), $sourcePrefixes),
             lineBlock: true,
         );
         $this->callConvertParagraphSoftBreaksToHardBreaks($paragraph, $lineEndings);
         $this->placeVerseComments($paragraph, $verseComments, $verseCommentSources);
+        $pos = $paragraph->getPos();
+        if ($pos !== null && ($unplacedFirstLine !== null || $respelledEnd !== null)) {
+            // A respelled verse line ends with its authored content; an unplaced lead starts where its containers end.
+            $start = $unplacedFirstLine === null ? null : $this->viewStartByte($this->sourceLineFor($unplacedFirstLine));
+            $endLine = $respelledEnd === null ? null : $this->sourceLineFor($respelledEnd[0]);
+            $paragraph->setPos(new SourceSpan(
+                $pos->startLine,
+                $pos->endLine,
+                $start === null ? $pos->startColumn : $start + 1,
+                $endLine === null ? $pos->endColumn
+                    : mb_strlen(substr($this->state->source->authoredLines[$endLine] ?? '', 0, $respelledEnd[1]), 'UTF-8') + 1,
+                $start === null ? $pos->startOffset : ($this->state->source->lineStartOffsets[$this->sourceLineFor($unplacedFirstLine)] ?? 0) + $start,
+                $endLine === null ? $pos->endOffset : ($this->state->source->lineStartOffsets[$endLine] ?? 0) + $respelledEnd[1],
+            ));
+        }
 
         $lineBlock->appendChild($paragraph);
+    }
+
+    /**
+     * The byte where a line's containers end, measured at the content column of the nearest earlier line that has one.
+     */
+    private function viewStartByte(int $sourceLine): int
+    {
+        $columns = $this->state->frame->currentContentColumns;
+        for ($k = $sourceLine; $k >= 0 && !isset($columns[$k]); $k--) {
+        }
+        $target = $columns[$k] ?? 0;
+        $line = $this->state->source->authoredLines[$sourceLine] ?? '';
+        $column = 0;
+        for ($i = 0, $n = strlen($line); $i < $n && $column < $target; $i++) {
+            $next = $line[$i] === "\t" ? $column + 4 - $column % 4 : $column + 1;
+            if ($next > $target) {
+                break;
+            }
+            $column = $next;
+        }
+
+        return $i;
     }
 
     /**
@@ -531,10 +816,11 @@ final class LineBlockBuilder
      *   number, whether the segment answers only where no other one does, and
      *   byte length in the source - which differs from the built length exactly
      *   for a rewritten run.
+     * @param array<int, int> $sourcePrefixes The difference between the stanza's and authored line's columns.
      *
      * @return \MarkupCarve\Carve\Parser\SourceMap|null
      */
-    public function lineBlockMap(array $segments): ?SourceMap
+    public function lineBlockMap(array $segments, array $sourcePrefixes = []): ?SourceMap
     {
         if (!$this->state->source->trackPositions || $segments === []) {
             return null;
@@ -554,7 +840,7 @@ final class LineBlockBuilder
             // quoted or listed line block short by the prefix width, the check
             // that a span selects the node's own text then failed, and the
             // nodes lost their positions - visibly, and only when nested.
-            $prefix = $this->state->frame->currentContentColumns[$sourceLine] ?? 0;
+            $prefix = $sourcePrefixes[$lineNumber] ?? ($this->state->frame->currentContentColumns[$sourceLine] ?? 0);
             if ($fallback) {
                 $map->addFallback(
                     $textOffset,
@@ -633,10 +919,15 @@ final class LineBlockBuilder
                 }
                 if ($next < $count) {
                     $span = $inline instanceof HardBreak
-                        ? $this->lineEndingCoordinates($pos, $this->sourceLineFor($lineEndings[$next][1]))
+                        ? ($pos->startOffset > $pos->endOffset
+                            ? $this->endOfLineSpan($lineEndings[$next][1])
+                            : $this->lineEndingCoordinates($pos, $this->sourceLineFor($lineEndings[$next][1])))
                         : $this->endOfLineSpan($lineEndings[$next][1]);
                     $next++;
                 }
+            }
+            if ($span !== null && ($span->startOffset > $span->endOffset || $span->startLine > $span->endLine)) {
+                $span = $next > 0 ? $this->endOfLineSpan($lineEndings[$next - 1][1]) : null;
             }
 
             $nextPosition = ($parent->getChildren()[$index + 1] ?? null)?->getPos();

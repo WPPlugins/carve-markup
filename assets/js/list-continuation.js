@@ -60,6 +60,10 @@
 		if ( match[ 4 ] === ')' && value === undefined ) {
 			return null;
 		}
+		// One space after a letter or roman `.` marker is prose, like `J. R. R.` (carve#4811).
+		if ( value && match[ 4 ] === '.' && /^[a-zA-Z]+$/.test( value ) && match[ 6 ].length < 2 ) {
+			return null;
+		}
 		if ( value && value.length > 1 && /^[a-zA-Z]+$/.test( value ) ) {
 			const sameCase = value === value.toLowerCase() || value === value.toUpperCase();
 			if ( ! sameCase || ! fromRoman( value ) ) {
@@ -249,9 +253,10 @@
 	// whitespace, under any quote markers. `+` and `* * *` are not markers.
 	function isBareMarker( line ) {
 		const body = line.replace( /^[ \t]*(?:>[ \t]*)*/, '' ).replace( /[ \t]+$/, '' );
-		const item = body ? matchItem( body + ' ' ) : null;
+		// Two spaces, so a bare letter or roman `a.` still reads as a marker.
+		const item = body ? matchItem( body + '  ' ) : null;
 
-		return !! item && item.length === body.length + 1;
+		return !! item && item.length === body.length + 2;
 	}
 
 	// Whether a preview should wait while the cursor sits at offset `cursor`.
@@ -314,9 +319,14 @@
 			}
 			marker = value + item.delimiter;
 		}
-		const prefix = '\n' + item.indent + marker + item.separator + ( item.task ? '[ ] ' : '' );
+		const prefix = '\n' + item.indent + marker + separatorFor( marker, item.separator ) + ( item.task ? '[ ] ' : '' );
 
 		return { from: cursor, to: cursor, text: prefix, cursor: cursor + prefix.length };
+	}
+
+	// A letter or roman marker with `.` needs two spaces before its text (carve#4811).
+	function separatorFor( marker, separator ) {
+		return /^[a-zA-Z]+\.$/.test( marker ) && separator.length < 2 ? '  ' : separator;
 	}
 
 	function markerOf( item ) {
@@ -445,11 +455,13 @@
 		}
 		const end = itemEnd( lines, index, item );
 		const oldPrefix = item.indent.length + markerOf( item ).length;
+		const pad = separatorFor( marker, item.separator ).length - item.separator.length;
 		const newPrefix = column + marker.length;
-		const delta = newPrefix - oldPrefix;
+		const delta = newPrefix + pad - oldPrefix;
 		const saved = lines.slice( index, end + 1 );
 		const local = [ { index: index, cut: oldPrefix, delta: delta } ];
-		lines[ index ] = ' '.repeat( column ) + marker + lines[ index ].slice( oldPrefix );
+		const rest = lines[ index ].slice( oldPrefix ).replace( /^(\{[^{}\n]*\})?( +)/, ( all, attributes, spaces ) => ( attributes || '' ) + spaces + ' '.repeat( pad ) );
+		lines[ index ] = ' '.repeat( column ) + marker + rest;
 		for ( let at = index + 1; at <= end; at++ ) {
 			const indent = leading( lines[ at ] );
 			if ( ! lines[ at ].trim() || indent <= item.indent.length ) {

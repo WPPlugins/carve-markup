@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace MarkupCarve\Carve\Parser;
 
 use MarkupCarve\Carve\Ast\SourceSpan;
+use MarkupCarve\Carve\Node\Block\DefinitionDescription;
 use MarkupCarve\Carve\Node\Block\Div;
 use MarkupCarve\Carve\Node\Block\ListItem;
 use MarkupCarve\Carve\Node\Block\Paragraph;
+use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\Block\ListParser;
 use WeakMap;
 
@@ -18,6 +20,8 @@ use WeakMap;
  */
 final class BlockParseSession
 {
+    public string $plusLetter = '';
+
     /**
      * Physical opener column of a folded fence inside a parsed paragraph.
      *
@@ -41,6 +45,42 @@ final class BlockParseSession
     public function listItemContentColumn(ListItem $item): ?int
     {
         return $this->listItemContentColumns[$item] ?? null;
+    }
+
+    /**
+     * Visual content column of each description, measured after quote markers.
+     *
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Block\DefinitionDescription, int>|null
+     */
+    private ?WeakMap $descriptionContentColumns = null;
+
+    public function recordDescriptionContentColumn(DefinitionDescription $description, int $column): void
+    {
+        $this->descriptionContentColumns ??= new WeakMap();
+        $this->descriptionContentColumns[$description] = $column;
+    }
+
+    public function descriptionContentColumn(DefinitionDescription $description): ?int
+    {
+        return $this->descriptionContentColumns[$description] ?? null;
+    }
+
+    /**
+     * Paragraphs that hold only a refused braced comment run: literal text, but invisible to list looseness.
+     *
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Node, true>|null
+     */
+    private ?WeakMap $refusedCommentParagraphs = null;
+
+    public function recordRefusedCommentParagraph(Paragraph $paragraph): void
+    {
+        $this->refusedCommentParagraphs ??= new WeakMap();
+        $this->refusedCommentParagraphs[$paragraph] = true;
+    }
+
+    public function isRefusedCommentParagraph(Node $node): bool
+    {
+        return isset($this->refusedCommentParagraphs[$node]);
     }
 
     public function recordFoldedFenceColumn(Paragraph $paragraph, int $column): void
@@ -120,8 +160,6 @@ final class BlockParseSession
         return $this->parsedNestedListContentColumns[$item] ?? null;
     }
 
-    private ?ContinuationMarkerClassifier $continuationMarkers = null;
-
     /**
      * @var \WeakMap<\MarkupCarve\Carve\Node\Block\ListItem, bool>|null
      */
@@ -139,44 +177,26 @@ final class BlockParseSession
     }
 
     /**
-     * @return array{owner: array{kind: string, column: int, depth: int, content: int, first: bool}|null, reason: string|null, column: int, depth: int, stale: bool, open: bool}
+     * @return array{owner: array{kind: string, column: int, depth: int, content: int, first: bool, list: int|null, note: int|null}|null, column: int, depth: int}
      */
     public function continuationMarkerDecision(BlockSourceState $source, ListParser $lists, int $line): array
     {
-        $this->continuationMarkers ??= new ContinuationMarkerClassifier($source->sourceLines, $lists);
+        $host = $source->plusHosts[$line] ?? null;
+        if ($host === null || $host['first']) {
+            return ['owner' => null, 'column' => -1, 'depth' => 0];
+        }
 
-        return $this->continuationMarkers->decision($line);
+        return ['owner' => $host, 'column' => $host['column'], 'depth' => $host['depth']];
     }
 
     /**
-     * @return array{kind: string, column: int, depth: int, content: int, first: bool}|null
+     * @return array{kind: string, column: int, depth: int, content: int, first: bool, list: int|null, note: int|null}|null
      */
     public function firstBlockMarkerOwner(BlockSourceState $source, ListParser $lists, int $line): ?array
     {
-        $this->continuationMarkers ??= new ContinuationMarkerClassifier($source->sourceLines, $lists);
+        $host = $source->plusHosts[$line] ?? null;
 
-        return $this->continuationMarkers->firstBlockOwner($line);
-    }
-
-    public function plusAtHostContentColumn(BlockSourceState $source, ListParser $lists, int $line): bool
-    {
-        $this->continuationMarkers ??= new ContinuationMarkerClassifier($source->sourceLines, $lists);
-
-        return $this->continuationMarkers->atHostContentColumn($line);
-    }
-
-    public function innermostListColumnBefore(BlockSourceState $source, ListParser $lists, int $line): ?int
-    {
-        $this->continuationMarkers ??= new ContinuationMarkerClassifier($source->sourceLines, $lists);
-
-        return $this->continuationMarkers->innermostListColumnBefore($line);
-    }
-
-    public function footnoteColumnBefore(BlockSourceState $source, ListParser $lists, int $line): ?int
-    {
-        $this->continuationMarkers ??= new ContinuationMarkerClassifier($source->sourceLines, $lists);
-
-        return $this->continuationMarkers->footnoteColumnBefore($line);
+        return $host !== null && $host['first'] ? $host : null;
     }
 
     /**
@@ -185,14 +205,11 @@ final class BlockParseSession
     public array $unclosedCodeFences = [];
 
     /**
-     * @var list<array{line: int, column: int, host: string, reason: string}>
+     * Source lines an unclosed code fence holds as payload.
+     *
+     * @var array<int, true>
      */
-    public array $refusedContinuationMarkers = [];
-
-    /**
-     * @var array<int, array{line: int, column: int, host: string, reason: string}>
-     */
-    public array $unclaimedDocumentMarkers = [];
+    public array $unclosedFencePayloadLines = [];
 
     /**
      * The opener line and `>` offsets of quotes a stacked `+` nests, handed from collection to span assignment.
@@ -200,28 +217,6 @@ final class BlockParseSession
      * @var array{0: int, 1: array<int>}|null
      */
     public ?array $nestedQuoteOpenerOffsets = null;
-
-    public function recordRefusedContinuationMarker(BlockSourceState $source, int $line, string $host): void
-    {
-        $next = $source->sourceLines[$line + 1] ?? null;
-        if ($next === '' && $line + 1 === array_key_last($source->sourceLines)) {
-            $next = null;
-        }
-        if ($next !== null && trim($next) !== '') {
-            return;
-        }
-        $physical = $source->sourceLines[$line] ?? '';
-        $plus = strpos($physical, '+');
-        if ($plus === false) {
-            return;
-        }
-        $this->refusedContinuationMarkers[] = [
-            'line' => $line + 1,
-            'column' => mb_strlen(substr($physical, 0, $plus), 'UTF-8') + 1,
-            'host' => $host,
-            'reason' => $next === null ? 'document' : 'blank',
-        ];
-    }
 
     /**
      * @var array<string, \MarkupCarve\Carve\Parser\ReferenceDefinition>
@@ -278,21 +273,9 @@ final class BlockParseSession
     public array $unplaceableNodeIds = [];
 
     /**
-     * Paragraphs whose FIRST LINE sat above their container's content column.
-     *
-     * A block image is a top-level block construct, so PART 9 section 15's
-     * strict column-0 rule reaches it: an INDENTED lone image is a paragraph
-     * holding an inline image, never a block image (markup-carve/carve#1660).
-     * {@see \MarkupCarve\Carve\Parser\BlockParser::promoteBlockImages()} is the only reader.
-     *
-     * PARSER-LOCAL, keyed by object id like `$unplaceableNodeIds` above, rather
-     * than a property on `Paragraph`: {@see \MarkupCarve\Carve\Ast\AstCodec}
-     * publishes every non-static property a node declares, so a flag on the node
-     * would put a parse internal on the wire that no other engine emits.
-     *
-     * @var array<int, true>
+     * @var array<int, \MarkupCarve\Carve\Node\Block\Comment> The walk's stand-ins for a refused `+` by object id, dropped once spans are derived.
      */
-    public array $paragraphsAboveContentColumn = [];
+    public array $consumedPlusComments = [];
 
     /**
      * Abbreviation definitions: maps abbreviation text to its definition
@@ -302,12 +285,26 @@ final class BlockParseSession
     public array $abbreviations = [];
 
     /**
+     * The source line each term in `$abbreviations` was defined on.
+     *
+     * @var array<string, int>
+     */
+    public array $abbreviationLines = [];
+
+    /**
      * Every authored abbreviation definition line in source order, shadowed
      * ones kept.
      *
      * @var array<int, array<string, string>>
      */
     public array $abbreviationDefinitions = [];
+
+    /**
+     * The source line of each `$abbreviationDefinitions` entry, by index.
+     *
+     * @var array<int, int>
+     */
+    public array $abbreviationDefinitionLines = [];
 
     public bool $abbreviationsBeforeBody = false;
 
@@ -317,7 +314,7 @@ final class BlockParseSession
     public array $abbreviationSpans = [];
 
     /**
-     * @var array<string, array{lines: array<string>, lineMap: array<int, int>}>
+     * @var array<string, array{lines: array<string>, lineMap: array<int, int>, definitionLine?: int}>
      */
     public array $discoveredFootnoteBodies = [];
 
@@ -325,6 +322,20 @@ final class BlockParseSession
      * @var array<int, true>
      */
     public array $discoveredAbbreviationLines = [];
+
+    /**
+     * Abbreviation definitions a sibling run skipped, by source line: no node carries them.
+     *
+     * @var array<int, array{string, string}>
+     */
+    public array $siblingSkippedAbbreviations = [];
+
+    /**
+     * The 0-based source line each document child started on.
+     *
+     * @var \WeakMap<\MarkupCarve\Carve\Node\Node, int>|null
+     */
+    public ?WeakMap $documentChildStartLines = null;
 
     /**
      * The authoritative structural walk is currently collecting mixed
@@ -432,4 +443,52 @@ final class BlockParseSession
     public array $unattachedBlockAttributes = [];
 
     public ?SourceSpan $pendingAttributeSpan = null;
+
+    /**
+     * The later source line wins, even when a footnote body is parsed after the document.
+     */
+    /**
+     * Visible line index to authored line index while an erased document's
+     * visible stream is parsed (carve#5012).
+     *
+     * @var array<int, int>|null
+     */
+    public ?array $transparentLineMap = null;
+
+    /**
+     * The authored line a definition line stands for: a negative line is an
+     * erased one, `-(line + 1)`.
+     */
+    public function lineOrder(int $line): int
+    {
+        if ($line < 0) {
+            return -$line - 1;
+        }
+
+        return $this->transparentLineMap[$line] ?? $line;
+    }
+
+    public function defineAbbreviation(string $term, string $expansion, int $line): void
+    {
+        $this->abbreviationDefinitions[] = ['abbr' => $term, 'expansion' => $expansion];
+        $this->abbreviationDefinitionLines[] = $line;
+        if (isset($this->abbreviationLines[$term]) && $this->lineOrder($this->abbreviationLines[$term]) > $this->lineOrder($line)) {
+            return;
+        }
+        $this->abbreviations[$term] = $expansion;
+        $this->abbreviationLines[$term] = $line;
+    }
+
+    /**
+     * Every authored definition in source order, whatever order the bodies were parsed in.
+     *
+     * @return array<int, array<string, string>>
+     */
+    public function abbreviationDefinitionsInSourceOrder(): array
+    {
+        $order = array_keys($this->abbreviationDefinitions);
+        usort($order, fn (int $a, int $b): int => $this->lineOrder($this->abbreviationDefinitionLines[$a] ?? 0) <=> $this->lineOrder($this->abbreviationDefinitionLines[$b] ?? 0) ?: $a <=> $b);
+
+        return array_map(fn (int $k): array => $this->abbreviationDefinitions[$k], $order);
+    }
 }

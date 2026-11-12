@@ -76,6 +76,7 @@ use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\HeadingReferenceCollector;
 use MarkupCarve\Carve\Parser\LabelKey;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
+use MarkupCarve\Carve\Transform\BlockImagePromotion;
 use ReflectionClass;
 use ReflectionNamedType;
 use RuntimeException;
@@ -341,7 +342,24 @@ class ProseMirrorToCarve
             }
         }
 
+        self::markAttributedBlockImages($carveDocument);
+        BlockImagePromotion::liftAttributed($carveDocument);
+
         return $carveDocument;
+    }
+
+    /**
+     * An attributed paragraph around a lone image is how the renderer sends a
+     * promoted image's attribute line.
+     */
+    private static function markAttributedBlockImages(Node $node): void
+    {
+        foreach ($node->getChildren() as $child) {
+            if (!$node instanceof LineBlock && $child instanceof Paragraph && $child->getAttributeEntries() !== [] && BlockImagePromotion::isBlockImage($child)) {
+                $child->setBlockImage(true);
+            }
+            self::markAttributedBlockImages($child);
+        }
     }
 
     /**
@@ -730,7 +748,8 @@ class ProseMirrorToCarve
                 }
             }
 
-            $isHeaderRow = $row->isHeader();
+            // A placeholder is header-kind only where a separator promoted the row (PART 11 §6h).
+            $isHeaderRow = $row->isHeader() && ($table->getSeparatorWidths() !== null || isset($this->separatorAligns[$table]));
             $newCells = [];
             $logicalCol = 0;
 
@@ -1840,7 +1859,7 @@ class ProseMirrorToCarve
 
                 continue;
             }
-            if (($consumed[$key] ?? false) === true) {
+            if (($consumed[$key] ?? false) === true || SchemaMap::isLayoutAttribute((string)$key)) {
                 continue;
             }
             if ($key === 'class' && is_array($value) && !$node instanceof Mention) {
@@ -1861,14 +1880,10 @@ class ProseMirrorToCarve
             // A Carve attribute value is a string, so a non-scalar has no form
             // here. `null` is the editor's way of saying "unset", so it carries
             // nothing to lose; anything else does, and used to fall off the end
-            // of this loop without a word. Tiptap's resizable table stores
-            // `colwidth` as an array, which is the case with a real producer
-            // behind it.
-            //
-            // Reported rather than encoded: a joined string would come back as
-            // a string and not an array, and a JSON-encoded one would put an
-            // unauthorable value in source. Which of those is right is a design
-            // question (carve-php#541); being silent is not.
+            // of this loop without a word. Tiptap's `colwidth` array is editor
+            // layout and skipped above (carve-php#4948); any other array is
+            // reported rather than encoded, since neither a joined nor a
+            // JSON-encoded string reads back as what the editor held.
             if ($value !== null) {
                 $this->droppedAttributes[(string)$key] = sprintf(
                     'a Carve attribute holds a string, and this value is of type %s',
@@ -2458,7 +2473,7 @@ class ProseMirrorToCarve
         foreach ($value as $wireInline) {
             $data = $this->stringKeyedObject($wireInline, 'A substitution half must contain inline nodes');
             foreach ($this->buildInlines($data) as $built) {
-                if (!$built instanceof InlineNode) {
+                if (!$built instanceof InlineNode && !$built instanceof Comment) {
                     throw new RuntimeException('A substitution half must contain inline nodes');
                 }
                 $inlines[] = $built;
@@ -2467,8 +2482,20 @@ class ProseMirrorToCarve
         foreach ($half->getChildren() as $child) {
             $half->removeChild($child);
         }
-        foreach ($this->mergeInlineMarks($inlines) as $inline) {
-            $half->appendChild($inline);
+        $run = [];
+        foreach ($inlines as $inline) {
+            if ($inline instanceof Comment) {
+                foreach ($this->mergeInlineMarks($run) as $merged) {
+                    $half->appendChild($merged);
+                }
+                $run = [];
+                $half->appendChild($inline);
+            } else {
+                $run[] = $inline;
+            }
+        }
+        foreach ($this->mergeInlineMarks($run) as $merged) {
+            $half->appendChild($merged);
         }
 
         return true;

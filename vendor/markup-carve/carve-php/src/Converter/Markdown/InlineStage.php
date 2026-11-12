@@ -28,6 +28,8 @@ final class InlineStage
     use EscapesCarveConstructs;
     use ReportsMigrationFidelity;
 
+    private static ?CarveConverter $markupProbe = null;
+
     /**
      * @var string
      */
@@ -107,6 +109,7 @@ final class InlineStage
 
             return "\x00P" . (count($protected) - 1) . "\x00";
         };
+        $line = $this->resolveMarkdownAngleLabelClosers($line, $protect);
         $line = $this->maskDestinationGlyphs($line, $protect);
 
         $definitionPrefix = '[ \t]*(?:>[ \t]*)*' . self::DEFINITION_MARKER;
@@ -140,6 +143,8 @@ final class InlineStage
             if ($fence === 0) {
                 return $protectCode($span, $raw);
             }
+            $span = $this->withoutBlockEscapes($span);
+            $fence = strspn($span, '`');
             $value = preg_replace('/\n[ \t]*/', ' ', substr($span, $fence, -$fence)) ?? '';
             if (str_starts_with($value, ' ') && str_ends_with($value, ' ') && trim($value, ' ') !== '') {
                 $value = substr($value, 1, -1);
@@ -149,7 +154,12 @@ final class InlineStage
 
             return $protectCode($codeWriter->spellImportedCodeSpan($value), $span);
         };
-        $line = $this->protectCodeSpans($line, $writeCodeSpan);
+        $line = $this->spellBlockEscapes($this->protectCodeSpans($line, $writeCodeSpan));
+        $line = preg_replace_callback(
+            '/(?<!\\\\)\[(\^[^\[\]\n]*?)\\\\\]/',
+            static fn (array $match): string => $protect('\\[', '[') . $match[1] . '\\]',
+            $line,
+        ) ?? $line;
         $line = preg_replace_callback('/(?<!\\\\)\[(?!\^)([^\[\]\n]+)\](?=\[\^([^\[\]\n]+)\])/', function (array $match) use ($protect): string {
             $first = $this->normalizeReferenceLabel($match[1]);
 
@@ -306,7 +316,7 @@ final class InlineStage
         $imageLabel = function (string $label) use (&$protected, &$protectedSources): string {
             $alt = $this->plainAltText(substr($label, 2, -1), $protected, $protectedSources);
 
-            return '![' . (BracketScanner::rawRunCloses($alt) && AttributeParser::processEscapes($alt) === $alt
+            return '![' . (BracketScanner::rawRunCloses($alt, false) && AttributeParser::processEscapes($alt) === $alt
                 ? $alt : str_replace(['\\', '[', ']', '`'], ['\\\\', '\\[', '\\]', '\\`'], $alt)) . ']';
         };
 
@@ -485,7 +495,7 @@ final class InlineStage
             $subject = $line;
             // A literal closer written by protectClosersOfLinksHoldingALink() is text, not a reference tail.
             $line = preg_replace_callback(
-                '/(!?)\[([^[\]\n^][^[\]\n]*)\]/',
+                '/(!?)\[([^[\]\n^][^[\]]*)\]/',
                 function (array $match) use ($subject, $protected, $protectedSources, $protect, $protectDestination, $closers, $literalReferenceOpeners, $table, $isReferenceDefinition, &$referenceUrls, &$referenceUrlAt): string {
                     return $this->rewriteShortcutReference($match, $subject, $protected, $protectedSources, $protect, $protectDestination, $closers, $literalReferenceOpeners, $table, $isReferenceDefinition, $referenceUrls, $referenceUrlAt);
                 },
@@ -527,9 +537,7 @@ final class InlineStage
         $line = str_replace('&#', '&\\#', $line);
 
         $line = $this->escapeLinkLabelSlashes($line, $protected);
-        $line = Emphasis::convert($line, function (): void {
-            $this->context->flattenedEmphasis = true;
-        }, null, $protected, strikethrough: true);
+        $line = $this->convertEmphasis($line, $protected, $protectedSources);
 
         $line = strtr($line, $nativeInlineTags);
 
@@ -538,6 +546,103 @@ final class InlineStage
         $line = $this->escapeFinalInlineText($line, $work, $protect, $hasProtectedEscapeBefore, $table);
 
         return $this->restoreProtectedInlineOutput($line, $work, $table);
+    }
+
+    /**
+     * @param string $line
+     * @param array<string> $protected
+     * @param array<string> $protectedSources
+     */
+    private function convertEmphasis(string $line, array $protected, array $protectedSources): string
+    {
+        $onFlatten = function (): void {
+            $this->context->flattenedEmphasis = true;
+        };
+        $converted = Emphasis::convert($line, $onFlatten, null, $protected, strikethrough: true, spanSources: $protectedSources);
+        // A `_` or `*` run Markdown leaves bare can still pair under Carve's
+        // flanking rules (`._!___a`), so it is escaped when Carve would read markup.
+        if (preg_match_all('/(?<!\\\\)[_*]/', $converted) >= 2) {
+            $escaped = Emphasis::convert($line, $onFlatten, null, $protected, strikethrough: true, spanSources: $protectedSources, escapeBare: true);
+            if ($escaped !== $converted && self::escapesAFlankingRun($converted, $escaped) && $this->pairedMarkupCount($converted, $protected) > $this->pairedMarkupCount($escaped, $protected)) {
+                $converted = $escaped;
+            }
+        }
+
+        return $converted;
+    }
+
+    /**
+     * A code span's text without the block stage's escape markers.
+     */
+    private function withoutBlockEscapes(string $span): string
+    {
+        return $this->context->blockEscape === InlineContext::BLOCK_ESCAPE ? str_replace(InlineContext::BLOCK_ESCAPE, '', $span) : $span;
+    }
+
+    /**
+     * The block stage's escape markers outside code spans, written as backslashes.
+     */
+    private function spellBlockEscapes(string $line): string
+    {
+        return $this->context->blockEscape === InlineContext::BLOCK_ESCAPE ? str_replace(InlineContext::BLOCK_ESCAPE, '\\', $line) : $line;
+    }
+
+    /**
+     * Whether an escape `$escaped` adds sits on a run with a non-word neighbor:
+     * a run between two letters or digits pairs with nothing in Carve.
+     */
+    private static function escapesAFlankingRun(string $converted, string $escaped): bool
+    {
+        $length = strlen($converted);
+        for ($at = 0, $other = 0; $at < $length; $at++, $other++) {
+            if ($converted[$at] === ($escaped[$other] ?? '')) {
+                continue;
+            }
+            $other++;
+            $before = $converted[$at - 1] ?? ' ';
+            $after = $converted[$at + 1] ?? ' ';
+            if ($at === 0 || !ctype_alnum($before) || !ctype_alnum($after)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * How many strong and underline spans Carve reads in a converted line.
+     *
+     * @param string $line
+     * @param array<string> $protected
+     */
+    private function pairedMarkupCount(string $line, array $protected): int
+    {
+        for ($pass = 0; $pass < 4 && str_contains($line, "\x00P"); $pass++) {
+            $line = preg_replace_callback('/\x00P(\d+)\x00/', static fn (array $m): string => $protected[(int)$m[1]] ?? 'x', $line) ?? $line;
+        }
+        self::$markupProbe ??= new CarveConverter();
+        $html = self::$markupProbe->convert(str_replace("\x00", 'x', $line));
+
+        return (int)preg_match_all('/<(?:strong|u)>/', $html);
+    }
+
+    private function resolveMarkdownAngleLabelClosers(string $line, Closure $protect): string
+    {
+        // CommonMark closes a label at its first unescaped closing bracket,
+        // including one that Carve holds inside an angle run.
+        $line = preg_replace_callback(
+            '/(?<!\\\\)\[([^\[\]\n]*<[^>\n]*)(?<!\\\\)\]([^\[\]\n]+)\]\([^()\n]*\)/',
+            static fn (array $match): string => $protect('\\[') . substr($match[0], 1),
+            $line,
+        ) ?? $line;
+
+        // Carve's angle run already holds a literal bracket, so decode the
+        // Markdown escape after label ownership has been decided.
+        return preg_replace_callback(
+            '/(\[[^\[\]\n]*<[^>\n]*?)\\\\\]([^>\n]*>[^\[\]\n]*\]\([^()\n]*\))/',
+            static fn (array $match): string => $match[1] . ']' . $match[2],
+            $line,
+        ) ?? $line;
     }
 
     /**
@@ -903,7 +1008,7 @@ final class InlineStage
             }
 
             return preg_replace('/[!-\/:-@\[-`{-~]/', '\\\\$0', $this->decodeLinkTitle($part, $protected)) ?? $part;
-        }, preg_split('/(\x00P\d+\x00|<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[a-zA-Z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>)/', $value, flags: PREG_SPLIT_DELIM_CAPTURE) ?: []));
+        }, preg_split('/(\x00P\d+\x00|<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*|[a-zA-Z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>)/', $value, flags: PREG_SPLIT_DELIM_CAPTURE) ?: []));
     }
 
     /**
@@ -913,7 +1018,7 @@ final class InlineStage
      */
     private function preserveReferenceAutolinks(string $value, Closure $protect, bool $table): string
     {
-        return preg_replace_callback('/<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[a-zA-Z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/', static function (array $match) use ($protect, $table): string {
+        return preg_replace_callback('/<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*|[a-zA-Z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/', static function (array $match) use ($protect, $table): string {
             $body = substr($match[0], 1, -1);
             $prefix = preg_match('/^[A-Za-z][A-Za-z0-9+.-]{1,31}:/', $body) === 1 ? '' : 'mailto:';
             $url = $prefix . ($table ? DestinationEncoding::destination($body, true) : $body);
@@ -1053,7 +1158,7 @@ final class InlineStage
 
                     continue;
                 }
-                if ($authored[$at] === '<' && preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[A-Za-z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[A-Za-z0-9.-]+)>/', $authored, $autolink, 0, $at) === 1) {
+                if ($authored[$at] === '<' && preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*|[A-Za-z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[A-Za-z0-9.-]+)>/', $authored, $autolink, 0, $at) === 1) {
                     $guarded .= $autolink[0];
                     $at += strlen($autolink[0]);
 
@@ -1178,7 +1283,7 @@ final class InlineStage
 
                     continue;
                 }
-                if (preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s]+)>/', $subject, $auto, 0, $cursor) === 1) {
+                if (preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*|[^<>\s@]+@[^<>\s]+)>/', $subject, $auto, 0, $cursor) === 1) {
                     $cursor += strlen($auto[0]);
 
                     continue;
@@ -1311,7 +1416,8 @@ final class InlineStage
         $referenceClosers[$offset + strlen($match[0][0]) - 1] = true;
         $labelStart = $reference === '' ? strrpos(substr($subject, 0, max(0, $offset - 1)), '[') : false;
         $preceding = $labelStart === false ? '' : substr($subject, $labelStart + 1, $offset - $labelStart - 2);
-        $label = $reference !== '' ? $reference : (strpbrk($preceding, "]\n") === false ? $preceding : null);
+        $label = $reference !== '' ? $reference : (!str_contains($preceding, ']') ? $preceding : null);
+        $label = $label === null ? null : self::withoutQuoteMarkers($label);
         $target = $label !== null ? $this->complexReferenceTarget($label, $protectedSources) : null;
         if ($target !== null) {
             return $protectDestination('', '(' . $target . ')', null, true);
@@ -1401,6 +1507,7 @@ final class InlineStage
             return $match[0][0];
         }
         $label = $match[2][0];
+        $key = self::withoutQuoteMarkers($label);
         $end = $match[0][1] + strlen($match[0][0]);
         if (preg_match('/\G\x00P(\d+)\x00/', $subject, $next, 0, $end) === 1 && !isset($closers[(int)$next[1]])) {
             $tail = $protectedSources[(int)$next[1]] ?? '';
@@ -1415,12 +1522,12 @@ final class InlineStage
         if (($this->cmarkReadsTaskCheckbox)($subject, $match[0][1])) {
             return $match[0][0];
         }
-        $target = $this->complexReferenceTarget($label, $protectedSources);
-        $rawLabel = $this->referenceSourceText($label, $protectedSources);
+        $target = $this->complexReferenceTarget($key, $protectedSources);
+        $rawLabel = $this->referenceSourceText($key, $protectedSources);
         $definition = preg_match('/&(?:#[xX][0-9A-Fa-f]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/', $rawLabel) === 1
                     && !isset($this->context->authoredReferenceLabelKeys[$this->normalizeReferenceLabel($rawLabel)])
                     ? null
-                    : ($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($label, $protectedSources))] ?? null);
+                    : ($this->context->referenceDefinitionLabels[$this->normalizeReferenceLabel($this->decodeLinkTitle($key, $protectedSources))] ?? null);
         if ($url !== null && $offset < $url['start'] && ($target !== null || $definition !== null)) {
             for ($at = $referenceUrlAt; isset($referenceUrls[$at]) && $referenceUrls[$at]['start'] < $end; $at++) {
                 $referenceUrls[$at]['end'] = min($referenceUrls[$at]['end'], $end);
@@ -1437,7 +1544,7 @@ final class InlineStage
         }
 
         return $match[1][0] . '[' . $label . ']'
-                    . ($definition === $label && preg_match('/^[\p{L}\p{N} .-]*$/u', $label) === 1 && preg_match('/(?:\.{3,}|--)/', $label) !== 1 ? '[]' : $protect('[' . $definition . ']'));
+                    . ($definition === $label && preg_match('/^[\p{L}\p{N} .!-]*$/u', $label) === 1 && preg_match('/(?:\.{3,}|--)/', $label) !== 1 ? '[]' : $protect('[' . $definition . ']'));
     }
 
     /**
@@ -1534,7 +1641,7 @@ final class InlineStage
                 $href = $candidate['prefix'] . $body;
                 $document = new Document();
                 $paragraph = new Paragraph();
-                $link = new Link($href);
+                $link = new Link(DestinationEncoding::href($href));
                 foreach (preg_split('/([\[\]])/', $body, flags: PREG_SPLIT_DELIM_CAPTURE) ?: [] as $piece) {
                     if ($piece !== '') {
                         $link->appendChild(new Text($piece));
@@ -1578,7 +1685,7 @@ final class InlineStage
 
                 continue;
             }
-            if (($line[$at] === '<' || ($line[$at] === 'h' && $openLabels === [])) && preg_match('~\G(?:<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*>|https?://[^\s<>`\x00]+)~', $line, $url, 0, $at) === 1) {
+            if (($line[$at] === '<' || ($line[$at] === 'h' && $openLabels === [])) && preg_match('~\G(?:<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*>|https?://[^\s<>`\x00]+)~', $line, $url, 0, $at) === 1) {
                 $at += strlen($url[0]) - 1;
 
                 continue;
@@ -1686,7 +1793,7 @@ final class InlineStage
 
                         continue;
                     }
-                    if (preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s]+)>/', $footnoteSource, $auto, 0, $footnoteCursor) === 1) {
+                    if (preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*|[^<>\s@]+@[^<>\s]+)>/', $footnoteSource, $auto, 0, $footnoteCursor) === 1) {
                         $footnoteCursor += strlen($auto[0]);
 
                         continue;
@@ -1822,7 +1929,7 @@ final class InlineStage
             if ($end !== null) {
                 return $end;
             }
-            if (preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[A-Za-z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[A-Za-z0-9.-]+)>/', $sourceInput, $angle, 0, $at) === 1) {
+            if (preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*|[A-Za-z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[A-Za-z0-9.-]+)>/', $sourceInput, $angle, 0, $at) === 1) {
                 return $at + strlen($angle[0]);
             }
 
@@ -1833,7 +1940,7 @@ final class InlineStage
             $href = $candidate['prefix'] . $body;
             $document = new Document();
             $paragraph = new Paragraph();
-            $link = new Link($href);
+            $link = new Link(DestinationEncoding::href($href));
             foreach (preg_split('/([\[\]])/', $body, flags: PREG_SPLIT_DELIM_CAPTURE) ?: [] as $piece) {
                 if ($piece !== '') {
                     $link->appendChild(new Text($piece));
@@ -1886,7 +1993,7 @@ final class InlineStage
                 $boundarySubject = $subject;
                 $autolinkRanges = [];
                 $autolinks = [];
-                preg_match_all('/<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[a-zA-Z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/', $subject, $autolinks, PREG_OFFSET_CAPTURE);
+                preg_match_all('/<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*|[a-zA-Z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/', $subject, $autolinks, PREG_OFFSET_CAPTURE);
                 foreach ($autolinks[0] as [$text, $offset]) {
                     $autolinkRanges[] = [$offset, $offset + strlen($text)];
                 }
@@ -2204,6 +2311,9 @@ final class InlineStage
             return preg_replace_callback($pattern, static fn (array $match): string => $protect($open) . $match[1] . $protect($close), $subject) ?? $subject;
         };
         if ($this->context->convertHighlight) {
+            // A bare `=` beside `!`, `<` or `>` reads as a comparison.
+            $line = $replaceNativeInline('/(?<=[!<>])==(?!\s)([^=]+?)(?<!\s)==/', '{=$1=}', $line);
+            $line = $replaceNativeInline('/==(?!\s)([^=]*?[!<>])==/', '{=$1=}', $line);
             $line = $replaceNativeInline('/==(?!\s)([^=]+?)(?<!\s)==/', '=$1=', $line);
         }
 
@@ -2257,6 +2367,7 @@ final class InlineStage
                 flags: PREG_OFFSET_CAPTURE,
             ) ?? $line;
             $line = $replaceNativeInline('/<mark>([^<]+)<\/mark>(?=\w)/i', '{=$1=}', $line);
+            $line = $replaceNativeInline('/<mark>([^<]*[!>])<\/mark>/i', '{=$1=}', $line);
             $line = $replaceNativeInline('/<mark>([^<]+)<\/mark>/i', '=$1=', $line);
             // §8c writes `underline` as `<u>`, which this table did not read back
             // at all (carve#2838). The bare `_x_` form is preferred, braced where
@@ -2271,14 +2382,21 @@ final class InlineStage
             '/<mark>([^<]+)<\/mark>/i' => '{=$1=}',
             '/<u>([^<]+)<\/u>/i' => '{_$1_}',
             '/<ins>([^<]+)<\/ins>/i' => '{+$1+}',
-            '/<del>([^<]+)<\/del>/i' => '~$1~',
-            '/<s>([^<]+)<\/s>/i' => '~$1~',
             '/<sup>([^<]+)<\/sup>/i' => '{^$1^}',
             '/<sub>([^<]+)<\/sub>/i' => '{,$1,}',
         ];
         foreach ($htmlRules as $pattern => $replacement) {
             $line = $replaceNativeInline($pattern, $replacement, $line);
         }
+        $line = preg_replace_callback(
+            '/<(del|s)>([^<]+)<\/\1>/i',
+            static function (array $match) use ($protect): string {
+                $forced = preg_match('/^\s|\s$/u', $match[2]) === 1;
+
+                return $protect($forced ? '{~' : '~') . $match[2] . $protect($forced ? '~}' : '~');
+            },
+            $line,
+        ) ?? $line;
         foreach (['strong|b', 'em|i'] as $tagPattern) {
             $protected = $work->protected;
             $htmlSource = $line;
@@ -2305,7 +2423,10 @@ final class InlineStage
                         }
                     }
                     $after = $htmlSource[$offset + strlen($match[0][0])] ?? '';
-                    $forced = preg_match('/[A-Za-z0-9]/', $before . $after) === 1 || preg_match('/^\s|\s$/u', $body) === 1
+                    if ($marker === '*') {
+                        $body = preg_replace('/(?<!\\\\)\*([^*]+)(?<!\\\\)\*/', '{*$1*}', $body) ?? $body;
+                    }
+                    $forced = preg_match('/[A-Za-z0-9*\/]/', $before . $after) === 1 || preg_match('/^\s|\s$/u', $body) === 1
                         || preg_match('/^[*\/]|[*\/]$/', $body) === 1 || ($marker === '/' && $before === '/');
                     $written = $marker . $body . $marker;
 
@@ -2342,7 +2463,7 @@ final class InlineStage
     {
         $protected =&$work->protected;
         $line = $this->escapeCarveConstructsSpelledLikeText($line, $protected);
-        $line = $this->escapeTypographicDashes($line);
+        $line = $this->escapeTypographicDashes($line, $table);
         $line = preg_replace_callback('/(?<!\\\\)\.{3,}/', static fn (array $run): string => str_replace('.', '\\.', $run[0]), $line) ?? $line;
         $symbolSubject = $line;
         $line = preg_replace_callback(
@@ -2609,7 +2730,7 @@ final class InlineStage
 
                 continue;
             }
-            if ($char === '<' && preg_match('/\\G<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\\s]*>/', $line, $autolink, 0, $i) === 1) {
+            if ($char === '<' && preg_match('/\\G<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\\x00-\\x20]*>/', $line, $autolink, 0, $i) === 1) {
                 // Brackets inside an autolink are text; the enclosing link stays active.
                 $i += strlen($autolink[0]) - 1;
 
@@ -3030,7 +3151,10 @@ final class InlineStage
             $label,
         ) ?? $label;
 
+        // A hard break's plain text is the line ending, an autolink's its address.
+        $label = preg_replace('/(?<!\\\\)((?:\\\\\\\\)*)\\\\\n|(?<! ) {2,}\n/', "\$1\n", $label) ?? $label;
         $label = Emphasis::convert($label, protectedSpans: $protected, plainText: true);
+        $label = preg_replace('/<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*|[a-zA-Z0-9.!#$%&\'*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/', '$1', $label) ?? $label;
 
         return preg_replace_callback(
             '/\x00P(\d+)\x00/',
@@ -3054,9 +3178,8 @@ final class InlineStage
 
             return "\\\n" . (($this->context->pointyContinuationStrip[$pointyLine] ?? false) ? '' : substr($match[0], 2));
         }, $pointy) ?? $pointy;
-        $url = preg_replace_callback('/\\\\([!-\/:-@\[-`{-~])/', static fn (array $match): string => $match[1] === '&' ? $match[0] : $match[1], $pointy) ?? $pointy;
 
-        return str_replace('\\%0A', '\\\\%0A', DestinationEncoding::destination($url));
+        return DestinationEncoding::href(DestinationEncoding::markdownBare($this->decodeMarkdownScalar($pointy)));
     }
 
     private function decodeMarkdownScalar(string $text): string
@@ -3085,6 +3208,14 @@ final class InlineStage
         $this->recordAuthoredDestination($encoded, $this->referenceSourceText($url, $protected));
 
         return $encoded;
+    }
+
+    /**
+     * A label wrapped inside a quote still carries the `>` markers of its continuation lines; they are not label text.
+     */
+    private static function withoutQuoteMarkers(string $label): string
+    {
+        return str_contains($label, "\n") ? preg_replace('/\n {0,3}(?:>[ \t]?)+/', "\n", $label) ?? $label : $label;
     }
 
     /**
@@ -3421,7 +3552,11 @@ final class InlineStage
             // disappear from the render and everything between them is
             // wrapped. Carve wants a space or a line end after the colons, so
             // `:::note` is already literal.
-            $line = preg_replace_callback('/^(?=:{3,}([ \t]|$))/m', static fn (): string => '\\', $line) ?? $line;
+            $line = preg_replace_callback(
+                '/^([ \t]*(?:(?:>[ \t]?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)[ \t]*)*)(?=(?:\^|:{2,})(?:[ \t]|$))/m',
+                static fn (array $match): string => $match[1] . '\\',
+                $line,
+            ) ?? $line;
         }
 
         return $line;
@@ -3433,14 +3568,14 @@ final class InlineStage
      * only a thematic break, alone or under its containers' markers, is
      * structure rather than text and keeps its hyphens.
      */
-    protected function escapeTypographicDashes(string $line): string
+    protected function escapeTypographicDashes(string $line, bool $table = false): string
     {
         if (!str_contains($line, '--')) {
             return $line;
         }
         $rest = preg_replace('/^[ \t]*(?:>[ \t]?)*/', '', $line) ?? $line;
         while (true) {
-            if (preg_match('/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/', $rest) === 1) {
+            if (!$table && preg_match('/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/', $rest) === 1) {
                 return $line;
             }
             if (preg_match('/^[ \t]*(?:(?:[-*+]|\d+[.)]) +|>[ \t]?)/', $rest, $marker) !== 1) {
@@ -3480,7 +3615,74 @@ final class InlineStage
      */
     protected function breaksOutOfACriticBody(string $body): bool
     {
-        return preg_match('/[{}\\\\\n]|~>/', $body) === 1;
+        $brackets = 0;
+        for ($at = 0, $length = strlen($body); $at < $length; $at++) {
+            $char = $body[$at];
+            if ($char === '[') {
+                $brackets++;
+            } elseif ($char === ']' && $brackets > 0) {
+                $brackets--;
+                $end = $this->markdownActivationTailEnd($body, $at + 1);
+                if ($end !== null) {
+                    $at = $end;
+
+                    continue;
+                }
+            }
+            if (
+                $char === '{' || $char === '}' || $char === '\\' || $char === "\n"
+                || $char === '~' && ($body[$at + 1] ?? '') === '>'
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * How many of the following lines a raw HTML construct the text leaves open
+     * needs before it ends (0 when none ends within them), and the offset in
+     * the last of them where it ends.
+     *
+     * @param string $text
+     * @param array<int, string> $next
+     *
+     * @return array{0: int, 1: int}
+     */
+    public function rawHtmlLinesAcross(string $text, array $next): array
+    {
+        if (!str_contains($text, '<') || $next === []) {
+            return [0, 0];
+        }
+        $joined = $text;
+        $ends = [];
+        foreach ($next as $line) {
+            $ends[] = strlen($joined) + 1 + strlen($line);
+            $joined .= "\n" . $line;
+        }
+        $length = strlen($text);
+        for ($at = strpos($text, '<'); $at !== false; $at = strpos($text, '<', $at + 1)) {
+            if ($at > 0 && $text[$at - 1] === '\\') {
+                continue;
+            }
+            $kinds = [];
+            if ($this->opaqueHtmlEnd($text, $at, $kinds) !== null || $this->htmlTagAt($text, $at) !== null) {
+                continue;
+            }
+            $kinds = [];
+            $end = $this->opaqueHtmlEnd($joined, $at, $kinds) ?? ($this->htmlTagAt($joined, $at)['end'] ?? null);
+            if ($end === null || $end <= $length) {
+                continue;
+            }
+            foreach ($ends as $index => $lineEnd) {
+                if ($end <= $lineEnd) {
+                    return [$index + 1, $end - ($lineEnd - strlen($next[$index]))];
+                }
+            }
+        }
+
+        return [0, 0];
     }
 
     /**
@@ -3541,7 +3743,7 @@ final class InlineStage
             $end = $source[$at] === '<'
                 ? $this->opaqueHtmlEnd($source, $at, $ends) ?? ($this->htmlTagAt($source, $at)['end'] ?? null)
                 : null;
-            if ($end === null && $source[$at] === '<' && preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[A-Za-z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)>/', $source, $autolink, 0, $at) === 1) {
+            if ($end === null && $source[$at] === '<' && preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*|[A-Za-z0-9.!#$%&\x27*+\/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)>/', $source, $autolink, 0, $at) === 1) {
                 $end = $at + strlen($autolink[0]);
             }
             if ($end === null) {
@@ -3688,7 +3890,7 @@ final class InlineStage
                     continue;
                 }
             }
-            if ($line[$i] === '<' && preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\s]*|[a-zA-Z0-9.!#$%&\'*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/', $line, $autolink, 0, $i) === 1) {
+            if ($line[$i] === '<' && preg_match('/\G<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*|[a-zA-Z0-9.!#$%&\'*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/', $line, $autolink, 0, $i) === 1) {
                 $out .= $autolink[0];
                 $i += strlen($autolink[0]);
 

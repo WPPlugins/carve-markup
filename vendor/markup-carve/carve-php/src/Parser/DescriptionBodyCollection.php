@@ -18,11 +18,20 @@ final class DescriptionBodyCollection
 
     public CollectedCommentSpan $commentSpan;
 
+    /**
+     * Whether the stanza before the current verse span held content.
+     */
+    public ?bool $blankSpanKeepsStanza = null;
+
     public IndexedFenceView $bodyFenceView;
 
     public ?int $lastOpenerKey = null;
 
     public ?bool $lastOpenerIsParagraph = null;
+
+    /**
+     * Last line index of a refused brace run opened past the body column, its follower included.
+     */
 
     /**
      * Whether a FORM A line has been pushed since the last blank.
@@ -70,15 +79,52 @@ final class DescriptionBodyCollection
 
     public int $bodyNestedCursor = 0;
 
+    /**
+     * Per column: body entries scanned so far, and the latest one standing left of that column.
+     *
+     * @var array<int, array{int, ?int}>
+     */
+    public array $shallowerEntry = [];
+
+    public ?PlainContinuationState $childFence = null;
+
+    /**
+     * A block a `+` attached ends at a blank, so its own open fence keeps no blank run.
+     */
+    public bool $attachedBlockOpen = false;
+
+    public ?TrailingCodeFence $attachedFence = null;
+
+    public bool $attachedOwnLine = false;
+
     public int $bodyAttributeThrough = -1;
 
     public bool $bodyEndsWithAttribute = false;
 
     public bool $nestedAttributeClosed = false;
 
+    public int $markerChainCursor = 0;
+
+    /**
+     * Content columns of the latest body entry's marker chain (`- - a`).
+     *
+     * @var array<int>
+     */
+    public array $markerChainColumns = [];
+
+    /**
+     * Lowest column of a non-marker line since that entry.
+     */
+    public int $markerChainFloor = PHP_INT_MAX;
+
     public bool $nestedLazyParagraph = false;
 
     public bool $retainedBelowComment = false;
+
+    /**
+     * The body ended at the line after a comment below its column.
+     */
+    public bool $closedByComment = false;
 
     public ?int $restoredDivLength = null;
 
@@ -173,6 +219,8 @@ final class DescriptionBodyCollection
         $this->bodyFenceView = new IndexedFenceView();
         $this->bodyState = new TrailingBlockState();
         $this->nestedLeadFence = new NestedLeadFenceState();
+        // A line left of the lead item's column ends the item and its open fence (carve#4727).
+        $this->nestedLeadFence->releaseAtListAncestor = true;
         $this->bodyNestedState = new TrailingBlockState();
         $this->bodyFrames = new DefinitionBodyFrameState();
     }

@@ -9,6 +9,7 @@ use JsonException;
 use MarkupCarve\Carve\CarveConverter;
 use MarkupCarve\Carve\Exception\AstDecodeException;
 use MarkupCarve\Carve\Node\Block\BlockExtension;
+use MarkupCarve\Carve\Node\Block\BlockNode;
 use MarkupCarve\Carve\Node\Block\Comment;
 use MarkupCarve\Carve\Node\Block\Div;
 use MarkupCarve\Carve\Node\Block\Footnote as FootnoteBlock;
@@ -35,10 +36,12 @@ use MarkupCarve\Carve\Node\Inline\UnresolvedReference;
 use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\BlockParser;
 use MarkupCarve\Carve\Profile;
+use MarkupCarve\Carve\Renderer\CarveRenderer;
 use MarkupCarve\Carve\Renderer\CrossReferenceResolver;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
 use MarkupCarve\Carve\Renderer\TableSpanGrid;
 use MarkupCarve\Carve\Transform\BlockImagePromotion;
+use MarkupCarve\Carve\Transform\VisibleFootnotes;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use ReflectionClass;
@@ -52,6 +55,61 @@ use SplFileInfo;
 class AstCodec
 {
     private bool $decodeImporterHints = false;
+
+    private bool $verifyingDecodedShape = false;
+
+    /**
+     * Publish direct images from an array-backed importer tree as block-image paragraphs.
+     *
+     * @param array<mixed, mixed> $node
+     *
+     * @return array<string, mixed>
+     */
+    public static function canonicalizeBlockImages(array $node): array
+    {
+        $type = $node['type'] ?? null;
+        $class = is_string($type) ? (self::classMap()[ReferenceShape::classTypeFor($type)] ?? null) : null;
+        $blockChildren = $class === Document::class || $class !== null && is_subclass_of($class, BlockNode::class)
+            && !in_array($type, ['paragraph', 'heading', 'figure', 'definition_term', 'line_block', 'caption', 'table_cell'], true);
+        foreach ($node as $key => $value) {
+            $arrayIsListFunction = function (array $array): bool {
+                if (function_exists('array_is_list')) {
+                    return array_is_list($array);
+                }
+                if ($array === []) {
+                    return true;
+                }
+                $current_key = 0;
+                foreach ($array as $key => $noop) {
+                    if ($key !== $current_key) {
+                        return false;
+                    }
+                    ++$current_key;
+                }
+                return true;
+            };
+            if (!is_array($value) || !$arrayIsListFunction($value)) {
+                continue;
+            }
+            foreach ($value as $index => $child) {
+                if (!is_array($child) || !isset($child['type'])) {
+                    continue;
+                }
+                $child = self::canonicalizeBlockImages($child);
+                if ($key === 'children' && $blockChildren && $child['type'] === 'image') {
+                    $paragraph = ['type' => 'paragraph', 'blockImage' => true];
+                    if (isset($child['pos'])) {
+                        $paragraph['pos'] = $child['pos'];
+                    }
+                    $child = $paragraph + ['children' => [$child]];
+                }
+                $value[$index] = $child;
+            }
+            $node[$key] = $value;
+        }
+
+        return $node;
+    }
 
     /**
      * Encoding version.
@@ -207,6 +265,8 @@ class AstCodec
      */
     private const BASE_PROPERTIES = [
         'resolvedEmptyReference',
+        // Published as the block-image paragraph's own `attrs` instead.
+        'blockAttributeSplit',
         'parent',
         'children',
         'attributes',
@@ -223,6 +283,8 @@ class AstCodec
         // field the reference shape does not carry (PART 12 §3). Re-derived
         // after decoding, in `resolveFootnoteRefs`.
         'unresolved',
+        // The run an unresolved reference keeps as text; no wire field names it (carve#4816).
+        'attributeSource',
     ];
 
     /**
@@ -728,6 +790,10 @@ class AstCodec
         // without this an ingested lone-image paragraph rendered `<p><img></p>`
         // where the same document parsed from source rendered a bare `<img>`.
         BlockImagePromotion::promoteWhereAbsent($node);
+        // The HTML importer's writer keeps the authored attribute line.
+        if (!$this->decodeImporterHints) {
+            BlockImagePromotion::liftAttributed($node);
+        }
 
         return $node;
     }
@@ -812,8 +878,8 @@ class AstCodec
     }
 
     /**
-     * Give every heading the id the renderer would give it, unless the source
-     * wrote one.
+     * Give visible headings the id the renderer would give them, unless the
+     * source wrote one. Body headings precede visible footnote definitions.
      *
      * The id takes no `order` slot: `order` is the source-appearance order of
      * the slots in a `{#id .class key=value}` block, and a slugged id was never
@@ -823,6 +889,9 @@ class AstCodec
     {
         $tracker = new HeadingIdTracker();
         $walk = function (Node $node) use (&$walk, $tracker): void {
+            if ($node instanceof FootnoteBlock) {
+                return;
+            }
             if ($node instanceof Heading) {
                 $id = $tracker->getIdForHeading($node);
                 if ($id !== '' && $node->getAttribute('id') === null) {
@@ -834,6 +903,16 @@ class AstCodec
             }
         };
         $walk($document);
+        $definitions = VisibleFootnotes::definitions($document);
+        $visible = VisibleFootnotes::labels($document, $definitions);
+        foreach ($definitions as $label => $definition) {
+            if (!isset($visible[$label])) {
+                continue;
+            }
+            foreach ($definition->getChildren() as $child) {
+                $walk($child);
+            }
+        }
     }
 
     /**
@@ -961,9 +1040,15 @@ class AstCodec
             }
         }
 
-        $walk = static function (Node $node) use (&$walk, $defined): void {
+        $writer = null;
+        $walk = static function (Node $node) use (&$walk, &$writer, $defined): void {
             if ($node instanceof FootnoteRef) {
                 $node->setUnresolved(!isset($defined[$node->getLabel()]));
+                // The kept run is not on the wire, so a decoded reference spells its attributes canonically (carve#4816).
+                if ($node->isUnresolved() && $node->getAttributeSource() === '' && $node->getAttributeEntries() !== []) {
+                    $writer ??= new CarveRenderer();
+                    $node->setAttributeSource($writer->spellAttributes($node));
+                }
             }
             foreach ($node->getChildren() as $child) {
                 $walk($child);
@@ -983,7 +1068,13 @@ class AstCodec
     private function verifyNothingWasLost(array $input, Document $document): void
     {
         $lost = [];
-        $this->compareNode($input, $this->encodeDocument($document), '', $lost);
+        $this->verifyingDecodedShape = true;
+        try {
+            $encoded = $this->encodeDocument($document);
+        } finally {
+            $this->verifyingDecodedShape = false;
+        }
+        $this->compareNode($input, $encoded, '', $lost);
 
         if ($lost !== []) {
             throw new AstDecodeException(sprintf(
@@ -1334,6 +1425,13 @@ class AstCodec
             return true;
         }
 
+        // The span fields are written by hand, so the reflected default walk
+        // below cannot see them. An ingested one is the cell's default extent
+        // and the encoder deliberately omits it (PART 12 §22, carve#4651).
+        if ($type === 'table_cell' && ($field === 'colspan' || $field === 'rowspan') && $value === 1) {
+            return true;
+        }
+
         $class = self::classMap()[ReferenceShape::classTypeFor($type)] ?? null;
         if ($class === null) {
             return false;
@@ -1572,10 +1670,11 @@ class AstCodec
      *
      * @param array<string, string|list<string>> $attributes
      * @param list<string> $order
+     * @param array<string, string> $lastSpellings Lowercase name => spelling written last
      *
      * @return array<string, mixed>
      */
-    private static function attrsToWire(array $attributes, array $order): array
+    private static function attrsToWire(array $attributes, array $order, array $lastSpellings = []): array
     {
         $wire = [];
         if (isset($attributes['id'])) {
@@ -1596,10 +1695,43 @@ class AstCodec
             $wire['keyValues'] = $keyValues;
         }
         if ($order !== []) {
-            $wire['order'] = $order;
+            $wire['order'] = self::withLastWrittenSlots($attributes, $order, $lastSpellings);
         }
 
         return $wire;
+    }
+
+    /**
+     * `order` lists each slot once, so `{#a ID=b #c}` and `{#a #c ID=b}` would
+     * encode alike although the last write differs (carve#5982). Where a name
+     * written in several spellings did not end on its last listed slot, the
+     * last-written slot is listed again; the decoder replays `order` as writes.
+     *
+     * @param array<string, string|list<string>> $attributes
+     * @param list<string> $order
+     * @param array<string, string> $lastSpellings
+     *
+     * @return list<string>
+     */
+    private static function withLastWrittenSlots(array $attributes, array $order, array $lastSpellings): array
+    {
+        foreach ($lastSpellings as $name => $key) {
+            if ($name === 'class' || !array_key_exists($key, $attributes)) {
+                continue;
+            }
+            $tail = null;
+            foreach ($order as $slot) {
+                if ($slot !== '.class' && strtolower($slot === '#id' ? 'id' : $slot) === $name) {
+                    $tail = $slot;
+                }
+            }
+            $last = $key === 'id' ? '#id' : $key;
+            if ($tail !== null && $tail !== $last) {
+                $order[] = $last;
+            }
+        }
+
+        return $order;
     }
 
     /**
@@ -1915,7 +2047,7 @@ class AstCodec
             $attributes = self::withoutOpenerClass($attributes, self::openerKind($node));
         }
         if ($attributes !== []) {
-            $encoded['attrs'] = self::attrsToWire($attributes, $node->getAttributeOrder());
+            $encoded['attrs'] = self::attrsToWire($attributes, $node->getAttributeOrder(), $node->getLastSpellings());
         }
 
         foreach ($this->derivedFields($node) as $field => $derived) {
@@ -1933,6 +2065,31 @@ class AstCodec
         }
 
         $children = $node->getChildren();
+        // HTML treats a braced-comment-only paragraph as an invisible line.
+        // A multi-line run still belongs to the AST. Publish its comments at
+        // the containing block level without publishing an empty paragraph.
+        $published = [];
+        foreach ($children as $child) {
+            if ($child instanceof Paragraph && $child->rendersNothing()) {
+                $comments = [];
+                $hasMultilineRun = false;
+                foreach ($child->getChildren() as $inline) {
+                    if ($inline instanceof Comment) {
+                        $comments[] = $inline;
+                        $hasMultilineRun = $hasMultilineRun || $inline->isDelimited() && str_contains($inline->getContent(), "\n");
+                    }
+                }
+                if ($hasMultilineRun) {
+                    // Separate block siblings lose the inline spacing between
+                    // comments on a JSON writer roundtrip.
+                    $published[] = count($comments) === 1 ? $comments[0] : $child;
+                }
+
+                continue;
+            }
+            $published[] = $child;
+        }
+        $children = $published;
         if ($node instanceof Ruby) {
             // The same inlines are exposed as children for ordinary tree walks.
             // The wire owns them only through pairs, never through children.
@@ -1982,7 +2139,34 @@ class AstCodec
             ));
         }
 
-        return self::citationShape(self::captionShape(self::spanShape(self::substitutionShape(self::figureShape(self::listMarkerShape($encoded))))));
+        $encoded = self::citationShape(self::captionShape(self::spanShape(self::substitutionShape(self::figureShape(self::listMarkerShape($encoded))))));
+
+        // The parser keeps a block image as a direct child for its writers.
+        // PART 12 §23 publishes that same image inside a marked paragraph.
+        $parent = $node->getParent();
+        if (
+            !$this->verifyingDecodedShape && $node instanceof Image
+            && ($parent instanceof Document || $parent instanceof BlockNode
+                && !in_array($parent->getType(), ['paragraph', 'heading', 'figure', 'definition_term', 'line_block', 'caption', 'table_cell'], true))
+        ) {
+            $paragraph = ['type' => 'paragraph', 'blockImage' => true];
+            if (isset($encoded['pos'])) {
+                $paragraph['pos'] = $encoded['pos'];
+            }
+            $split = $node->getBlockAttributeSplit();
+            if ($split !== null) {
+                $paragraph['attrs'] = self::attrsToWire($split['block'], $split['blockOrder'], $node->getLastSpellings());
+                unset($encoded['attrs']);
+                if ($split['own'] !== []) {
+                    $encoded['attrs'] = self::attrsToWire($split['own'], $split['ownOrder'], $node->getLastSpellings());
+                }
+            }
+            $paragraph['children'] = [$encoded];
+
+            return $paragraph;
+        }
+
+        return $encoded;
     }
 
     /**
@@ -2436,17 +2620,17 @@ class AstCodec
         }
 
         if ($node instanceof Table) {
-            // The reference has no row flag: a header row owns a cell that is
-            // not a placeholder, and every cell it owns is a header cell. A
-            // placeholder the T5 walk resolves belongs to the cell covering it,
-            // so it does not vote; a blocked one is a cell the row owns and
-            // votes with its own flag (carve#3047).
+            // The reference has no row flag: a header row owns a header cell,
+            // and every cell it owns is a header cell or an orphan placeholder,
+            // which takes the row's kind (T9). A placeholder the T5 walk
+            // resolves belongs to the cell covering it, so it does not vote
+            // (carve#3047).
             $rows = array_values(array_filter($node->getChildren(), static fn ($row): bool => $row instanceof TableRow));
             foreach (TableSpanGrid::resolve($node) as $index => $gridRow) {
                 $owned = array_filter($gridRow, static fn (array $entry): bool => !$entry['skip']);
-                $allHeaders = array_filter($owned, static fn (array $entry): bool => $entry['cell']->getSpanMarker() === null) !== [];
+                $allHeaders = array_filter($owned, static fn (array $entry): bool => $entry['cell']->isHeader()) !== [];
                 foreach ($owned as $entry) {
-                    if (!$entry['cell']->isHeader()) {
+                    if (!$entry['cell']->isHeader() && $entry['cell']->getSpanMarker() === null) {
                         $allHeaders = false;
 
                         break;
@@ -2470,7 +2654,7 @@ class AstCodec
             $vertical = [];
             foreach (array_slice($rows, 0, $headRows) as $row) {
                 foreach ($row->getChildren() as $column => $cell) {
-                    if (!$cell instanceof TableCell || !$cell->isHeader()) {
+                    if (!$cell instanceof TableCell || (!$cell->isHeader() && $cell->getSpanMarker() === null)) {
                         continue;
                     }
                     if ($cell->hasExplicitAlignment()) {
@@ -2532,7 +2716,7 @@ class AstCodec
             }
             foreach (array_slice($rows, 0, $headRows) as $candidate) {
                 foreach ($candidate->getChildren() as $column => $headerCell) {
-                    if ($headerCell instanceof TableCell && $headerCell->isHeader() && $headerCell->hasExplicitAlignment()) {
+                    if ($headerCell instanceof TableCell && ($headerCell->isHeader() || $headerCell->getSpanMarker() !== null) && $headerCell->hasExplicitAlignment()) {
                         $columns[$column] = $headerCell->getAlignment();
                     }
                 }
@@ -2922,6 +3106,10 @@ class AstCodec
             $wire['classes'] = $classes;
         }
         [$attrs, $order] = self::attrsFromWire($wire);
+        // A typed div's directive classes lead its attributes, whatever slot the authored class holds (corpus 858).
+        if ($node instanceof Div && is_string($data['kind'] ?? null) && $data['kind'] !== '' && isset($attrs['class'])) {
+            $attrs = ['class' => $attrs['class']] + $attrs;
+        }
         if ($this->decodeImporterHints && $node instanceof Heading && array_key_exists('id', $attrs) && !in_array('#id', $order, true)) {
             array_unshift($order, '#id');
         }

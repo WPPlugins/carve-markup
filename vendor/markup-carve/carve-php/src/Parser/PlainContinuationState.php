@@ -11,9 +11,16 @@ namespace MarkupCarve\Carve\Parser;
  */
 final class PlainContinuationState
 {
+    public bool $captionOpen = false;
+
     public ?int $rejectedColonFenceLength = null;
 
     public bool $interruptedParagraphFence = false;
+
+    /**
+     * The last line was a comment below the content column: the next below-column line leaves the item.
+     */
+    public bool $lowComment = false;
 
     public ?int $authoredCodeColumn = null;
 
@@ -113,6 +120,13 @@ final class PlainContinuationState
 
     public int $noteSourceCursor = 0;
 
+    /**
+     * Source cursor for leaving the item below its column; it reads a marker-line `+` block as note body (carve#5512).
+     */
+    public int $leaveSourceCursor = 0;
+
+    public bool $leaveSourceBroken = false;
+
     public int $leaveCursor = 1;
 
     public int $blockCursor = 1;
@@ -129,7 +143,34 @@ final class PlainContinuationState
 
     public ?int $openCommentLength = null;
 
+    /**
+     * A code fence a child description's or note's marker line opened, still open.
+     *
+     * @var array{char: string, length: int, column: int, base: int}|null
+     */
+    public ?array $markerLineFence = null;
+
+    public int $markerLineFenceCursor = 0;
+
+    public ?int $markerLineFenceTerm = null;
+
+    public bool $lowSpanCloser = false;
+
     public ?int $openDefinitionBody = null;
+
+    /**
+     * The blank line last asked whether the open description continues, and the answer.
+     *
+     * @var array{0: int, 1: bool}|null
+     */
+    public ?array $definitionBlankAnswer = null;
+
+    /**
+     * The open-term answer for the blank run ending at the first index.
+     *
+     * @var array{0: int, 1: bool}|null
+     */
+    public ?array $termBlankAnswer = null;
 
     public bool $pendingDefinitionTerm = false;
 
@@ -153,9 +194,12 @@ final class PlainContinuationState
 
     public bool $termCodeTailAfterBlank = false;
 
-    public bool $termCodeTailHasCloser = false;
-
     public bool $definitionBodyHasTerm = false;
+
+    /**
+     * A deeper line after the pending term ended its entry, so a later `: ` line is no description of it (carve#5289).
+     */
+    public bool $termEntryEnded = false;
 
     public ?int $recentDefinitionBodyColumn = null;
 
@@ -167,6 +211,11 @@ final class PlainContinuationState
     public ?array $descriptionFence = null;
 
     public bool $spanFromMarkerLine = false;
+
+    /**
+     * Index past the refused brace run the last line opened, so the line there joins its paragraph (CARVE-P2-035).
+     */
+    public ?int $refusedBraceEnd = null;
 
     public function __construct()
     {

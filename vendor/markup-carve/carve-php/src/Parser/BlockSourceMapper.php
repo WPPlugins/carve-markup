@@ -12,6 +12,7 @@ use MarkupCarve\Carve\Node\Block\Comment;
 use MarkupCarve\Carve\Node\Block\DefinitionDescription;
 use MarkupCarve\Carve\Node\Block\DefinitionList;
 use MarkupCarve\Carve\Node\Block\DefinitionTerm;
+use MarkupCarve\Carve\Node\Block\Div;
 use MarkupCarve\Carve\Node\Block\Figure;
 use MarkupCarve\Carve\Node\Block\Footnote;
 use MarkupCarve\Carve\Node\Block\Heading;
@@ -21,7 +22,6 @@ use MarkupCarve\Carve\Node\Block\Paragraph;
 use MarkupCarve\Carve\Node\Block\RawBlock;
 use MarkupCarve\Carve\Node\Block\TableCell;
 use MarkupCarve\Carve\Node\Block\TableRow;
-use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Node\Inline\SoftBreak;
 use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Node;
@@ -96,7 +96,7 @@ final class BlockSourceMapper
             return null;
         }
 
-        $lastLength = strlen($this->state->source->sourceLines[$last] ?? '');
+        $lastLength = strlen($this->state->source->authoredLines[$last] ?? '');
         // PART 12 §4, as in `stampBlockSpan`: an item nested in a container
         // begins at its own marker, not at the container prefix (carve#913).
         $opening = $start + ($openingColumn ?? ($this->state->frame->currentContentColumns[$first] ?? 0));
@@ -127,8 +127,8 @@ final class BlockSourceMapper
 
         // Both ends must actually be found in the lines they claim, or the span
         // would cover bytes belonging to something else.
-        $firstRaw = $this->state->source->sourceLines[$firstLine] ?? '';
-        $lastRaw = $this->state->source->sourceLines[$lastLine] ?? '';
+        $firstRaw = $this->state->source->authoredLines[$firstLine] ?? '';
+        $lastRaw = $this->state->source->authoredLines[$lastLine] ?? '';
         $firstFound = $firstText === '' ? $firstColumn : strpos($firstRaw, $firstText, $this->footnoteBodyStart($firstRaw, $firstText));
         $lastFound = $lastText === '' ? $lastColumn : strpos($lastRaw, $lastText, $this->footnoteBodyStart($lastRaw, $lastText));
         if ($firstFound === false || $lastFound === false) {
@@ -168,10 +168,10 @@ final class BlockSourceMapper
      */
     public function openerTitleMap(int $line, string $title): ?SourceMap
     {
-        if (!$this->state->source->trackPositions || $title === '') {
+        if (!$this->state->source->trackPositions || $this->state->source->blockPositionsOnly || $title === '') {
             return null;
         }
-        $lineText = $this->state->source->sourceLines[$line] ?? null;
+        $lineText = $this->state->source->authoredLines[$line] ?? null;
         $lineStart = $this->state->source->lineStartOffsets[$line] ?? null;
         if ($lineText === null || $lineStart === null) {
             return null;
@@ -197,10 +197,11 @@ final class BlockSourceMapper
      *   marker's width is a lower bound on where the text can sit in the raw
      *   line (a container prefix only pushes it further right), so searching
      *   from it can never skip the real occurrence.
+     * @param array<int, true> $literalLines Lines the content holds escaped (a refused brace run).
      */
-    public function foldedLinesMap(array $contentLines, int $firstLineSearchFrom = 0): ?SourceMap
+    public function foldedLinesMap(array $contentLines, int $firstLineSearchFrom = 0, array $literalLines = []): ?SourceMap
     {
-        if (!$this->state->source->trackPositions || $contentLines === []) {
+        if (!$this->state->source->trackPositions || $this->state->source->blockPositionsOnly || $contentLines === []) {
             return null;
         }
 
@@ -209,7 +210,7 @@ final class BlockSourceMapper
         $any = false;
         $index = 0;
         foreach ($contentLines as [$sourceLine, $column, $length, $lineText]) {
-            $rawLine = $this->state->source->sourceLines[$sourceLine] ?? '';
+            $rawLine = $this->state->source->authoredLines[$sourceLine] ?? '';
             $searchFrom = max($index === 0 ? min($firstLineSearchFrom, strlen($rawLine)) : 0, $this->footnoteBodyStart($rawLine, $lineText));
             $index++;
             $lineStart = $this->state->source->lineStartOffsets[$sourceLine] ?? null;
@@ -225,7 +226,26 @@ final class BlockSourceMapper
                 // once. Falling back to the nested column produced spans that
                 // pointed at unrelated bytes; skipping the segment means the
                 // affected nodes get no position, which is the correct answer.
-                $textOffset += $length + 1;
+                $textOffset += (isset($literalLines[$index - 1]) ? strlen(RefusedBraceRun::escape($lineText)) : $length) + 1;
+
+                continue;
+            }
+            if (isset($literalLines[$index - 1])) {
+                // A refused run escapes only its opening brace. Map that
+                // inserted backslash to the brace's authored byte.
+                $brace = strpos($lineText, '{');
+                for ($k = 0; $k < $length; $k++) {
+                    $escaped = $k === $brace;
+                    if ($lineStart !== null) {
+                        if ($escaped) {
+                            $map->add($textOffset, $lineStart + $sourceColumn + $k, 1, $sourceLine + 1, $sourceColumn + $k + 1);
+                        }
+                        $map->add($textOffset + ($escaped ? 1 : 0), $lineStart + $sourceColumn + $k, 1, $sourceLine + 1, $sourceColumn + $k + 1);
+                        $any = true;
+                    }
+                    $textOffset += $escaped ? 2 : 1;
+                }
+                $textOffset++;
 
                 continue;
             }
@@ -292,6 +312,20 @@ final class BlockSourceMapper
             || $node instanceof Heading;
     }
 
+    /**
+     * Whether the AST publishes this comment-only paragraph's comments: it does for a multi-line run.
+     */
+    private static function publishesCommentRun(Paragraph $paragraph): bool
+    {
+        foreach ($paragraph->getChildren() as $inline) {
+            if ($inline instanceof Comment && $inline->isDelimited() && str_contains($inline->getContent(), "\n")) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public function deriveContainerSpans(Node $node): ?SourceSpan
     {
         if (isset($this->state->session->unplaceableNodeIds[spl_object_id($node)])) {
@@ -301,7 +335,27 @@ final class BlockSourceMapper
         }
         $first = null;
         $last = null;
+        $refusedPlus = [];
         foreach ($node->getChildren() as $child) {
+            // The AST omits comment-only paragraphs, so they cannot extend a
+            // container whose extent is defined by its placed children. A
+            // multi-line comment run is published in their place and does.
+            if (
+                self::endsAtLastChild($node) && $child instanceof Paragraph && $child->rendersNothing()
+                && !self::publishesCommentRun($child)
+            ) {
+                $child->setPos(null);
+
+                continue;
+            }
+            // A refused `+` is stood in by a synthetic comment that is removed
+            // later. After a placed child it adds no owned source (CARVE-P12-014);
+            // an otherwise empty container still spans it as its own markup.
+            if ($child instanceof Comment && isset($this->state->session->consumedPlusComments[spl_object_id($child)])) {
+                $refusedPlus[] = $child->getPos();
+
+                continue;
+            }
             $span = $this->deriveContainerSpans($child);
             if ($span === null) {
                 continue;
@@ -312,6 +366,22 @@ final class BlockSourceMapper
             if ($last === null || $span->endOffset > $last->endOffset) {
                 $last = $span;
             }
+        }
+        if ($last === null) {
+            foreach ($refusedPlus as $span) {
+                if ($span === null) {
+                    continue;
+                }
+                if ($first === null || $span->startOffset < $first->startOffset) {
+                    $first = $span;
+                }
+                if ($last === null || $span->endOffset > $last->endOffset) {
+                    $last = $span;
+                }
+            }
+        }
+        if ($node instanceof DefinitionList) {
+            $this->unplaceDescriptionsAcrossTerms($node, false);
         }
 
         $own = $node->getPos();
@@ -363,7 +433,7 @@ final class BlockSourceMapper
         // the ruling above rejects for a container that does have children.
         $emptiedMarkup = $this->emptiedContainerMarkup($node);
         if ($emptiedMarkup !== null && $own !== null && $last === null) {
-            $line = $this->state->source->sourceLines[$own->startLine - 1] ?? '';
+            $line = $this->state->source->authoredLines[$own->startLine - 1] ?? '';
             $tail = mb_substr($line, $own->startColumn - 1, null, 'UTF-8');
             if (preg_match($emptiedMarkup, $tail, $matched) === 1) {
                 $width = mb_strlen($matched[0], 'UTF-8');
@@ -374,25 +444,6 @@ final class BlockSourceMapper
                     endColumn: $own->startColumn + $width,
                     startOffset: $own->startOffset,
                     endOffset: $own->startOffset + $width,
-                );
-                $node->setPos($own);
-            }
-        }
-        if (
-            $node instanceof ListItem
-            && $own !== null
-            && $node->getParent() instanceof ListBlock
-            && $node->getParent()->getParent() instanceof Document
-        ) {
-            $lineStart = $this->state->source->lineStartOffsets[$own->startLine - 1] ?? null;
-            if ($lineStart !== null) {
-                $own = new SourceSpan(
-                    startLine: $own->startLine,
-                    endLine: $own->endLine,
-                    startColumn: 1,
-                    endColumn: $own->endColumn,
-                    startOffset: $this->state->source->positionIndex?->codepointAt($lineStart) ?? $own->startOffset,
-                    endOffset: $own->endOffset,
                 );
                 $node->setPos($own);
             }
@@ -441,6 +492,221 @@ final class BlockSourceMapper
     }
 
     /**
+     * Leading indentation on a description's `:` line is inside its span from
+     * its owner's content column (CARVE-P12-013, the carve#5063 list reading;
+     * carve#5976).
+     */
+    public function startDescriptionsAtOwnerColumn(Node $node): void
+    {
+        foreach ($node->getChildren() as $child) {
+            $this->startDescriptionsAtOwnerColumn($child);
+        }
+        if ($node instanceof DefinitionList) {
+            foreach ($node->getChildren() as $child) {
+                if ($child instanceof DefinitionDescription) {
+                    $this->startDescriptionAtOwnerColumn($child);
+                }
+            }
+        }
+    }
+
+    private function startDescriptionAtOwnerColumn(DefinitionDescription $description): void
+    {
+        $pos = $description->getPos();
+        if ($pos === null || $pos->startColumn <= 1) {
+            return;
+        }
+        $line = $this->state->source->authoredLines[$pos->startLine - 1] ?? null;
+        if ($line === null) {
+            return;
+        }
+        $before = mb_substr($line, 0, $pos->startColumn - 1, 'UTF-8');
+        if (mb_substr($line, $pos->startColumn - 1, 1, 'UTF-8') !== ':' || preg_match('/^[\x00-\x7F]*$/', $before) !== 1) {
+            return;
+        }
+        $prefixEnd = 0;
+        while (preg_match('/^(?:[ \t]*> ?|[ \t]*: +|[ \t]*\[\^[^\]]+\]: +|[ \t]*(?:[-*.]|[0-9]+[.)]|[a-zA-Z]+[.)]) )/', substr($before, $prefixEnd), $marker) === 1) {
+            $prefixEnd += strlen($marker[0]);
+        }
+        if (strspn($before, " \t", $prefixEnd) !== strlen($before) - $prefixEnd) {
+            return;
+        }
+        $owner = $this->descriptionOwnerColumn($description);
+        if ($owner === null) {
+            return;
+        }
+        $start = $prefixEnd;
+        $length = strlen($before);
+        $visual = self::visualWidth(substr($before, 0, $prefixEnd));
+        while ($start < $length && $visual < $owner) {
+            $next = $before[$start] === "\t" ? $visual + IndentationHelper::TAB_STOP - ($visual % IndentationHelper::TAB_STOP) : $visual + 1;
+            if ($next > $owner) {
+                break;
+            }
+            $visual = $next;
+            $start++;
+        }
+        if ($start >= $length || self::visualWidth($before) < $owner) {
+            return;
+        }
+        $shift = $length - $start;
+        $description->setPos(new SourceSpan(
+            startLine: $pos->startLine,
+            endLine: $pos->endLine,
+            startColumn: $pos->startColumn - $shift,
+            endColumn: $pos->endColumn,
+            startOffset: $pos->startOffset - $shift,
+            endOffset: $pos->endOffset,
+        ));
+    }
+
+    /**
+     * The content column of the nearest container that owns a description's
+     * list, as the spec's AST position checker measures it; 0 at top level.
+     */
+    private function descriptionOwnerColumn(DefinitionDescription $description): ?int
+    {
+        $owner = $description->getParent()?->getParent();
+        while (
+            $owner !== null && !(
+            $owner instanceof ListItem || $owner instanceof Footnote || $owner instanceof DefinitionDescription
+            || $owner instanceof Div || ($owner instanceof BlockQuote && $owner->isFenced())
+            )
+        ) {
+            $owner = $owner->getParent();
+        }
+        if ($owner === null) {
+            return 0;
+        }
+        $pos = $owner->getPos();
+        $line = $pos === null ? null : ($this->state->source->authoredLines[$pos->startLine - 1] ?? null);
+        if ($pos === null || $line === null) {
+            return null;
+        }
+        $before = mb_substr($line, 0, $pos->startColumn - 1, 'UTF-8');
+        $at = self::visualWidth($before);
+        $tail = substr($line, strlen($before));
+        if ($owner instanceof Div || $owner instanceof BlockQuote) {
+            return $at;
+        }
+        if ($owner instanceof Footnote) {
+            return $at + 2;
+        }
+        if ($owner instanceof DefinitionDescription) {
+            return preg_match('/^[ \t]*: +/', $tail, $separator) === 1 ? self::visualWidth($before . $separator[0]) : null;
+        }
+        if (preg_match('/^([ \t]*)([-*.]|[0-9]+[.)]|[a-zA-Z]+[.)])(?:\{[^}]*\})?( +)/', $tail, $marker) !== 1) {
+            return null;
+        }
+
+        return self::visualWidth($before . $marker[1]) + strlen($marker[2]) + strlen($marker[3]);
+    }
+
+    private static function visualWidth(string $text): int
+    {
+        $column = 0;
+        foreach (mb_str_split($text, 1, 'UTF-8') as $char) {
+            $column = $char === "\t" ? $column + IndentationHelper::TAB_STOP - ($column % IndentationHelper::TAB_STOP) : $column + 1;
+        }
+
+        return $column;
+    }
+
+    /**
+     * A description whose leading comment sits before a term of its own entry
+     * omits `pos`: no contiguous span holds the comment without the term
+     * (CARVE-P12-027, CARVE-P12-022, carve#5167).
+     */
+    public function unplaceDescriptionsAcrossTerms(Node $node, bool $recurse = true, int $depth = 0): void
+    {
+        if ($node instanceof DefinitionList) {
+            $termStart = null;
+            foreach ($node->getChildren() as $child) {
+                $pos = $child->getPos();
+                if ($child instanceof DefinitionTerm) {
+                    $termStart = $pos?->startOffset;
+
+                    continue;
+                }
+                $first = $child->getChildren()[0] ?? null;
+                if ($pos !== null && $termStart !== null && $first instanceof Comment && $pos->startOffset < $termStart) {
+                    $child->setPos(null);
+                }
+                $termStart = null;
+            }
+        }
+        if (!$recurse || $depth >= BlockGrammar::MAX_NESTING_DEPTH * 4) {
+            return;
+        }
+        foreach ($node->getChildren() as $child) {
+            $this->unplaceDescriptionsAcrossTerms($child, true, $depth + 1);
+        }
+    }
+
+    /**
+     * A node joined across a `%%` line S1 erased omits `pos`, down to the break
+     * that crosses it; the comment keeps its span (CARVE-P12-022, carve#5136).
+     */
+    public function unplaceAcrossErasedLines(Node $node): void
+    {
+        $children = $node->getChildren();
+        $lines = [];
+        foreach ($children as $child) {
+            $pos = $child->getPos();
+            if ($child instanceof Comment && !$child->isDelimited() && $pos !== null) {
+                $lines[] = $pos;
+            }
+        }
+        if ($lines !== []) {
+            usort($lines, static fn (SourceSpan $a, SourceSpan $b): int => $a->startOffset <=> $b->startOffset);
+            foreach ($children as $child) {
+                if (!$child instanceof Comment) {
+                    $this->unplaceAcross($child, $lines);
+                }
+            }
+        }
+        foreach ($children as $child) {
+            $this->unplaceAcrossErasedLines($child);
+        }
+    }
+
+    /**
+     * @param \MarkupCarve\Carve\Node\Node $node
+     * @param array<\MarkupCarve\Carve\Ast\SourceSpan> $lines Sorted by start offset.
+     */
+    private function unplaceAcross(Node $node, array $lines): void
+    {
+        $pos = $node->getPos();
+        if ($pos !== null) {
+            $count = count($lines);
+            $low = 0;
+            $high = $count;
+            while ($low < $high) {
+                $mid = intdiv($low + $high, 2);
+                if ($lines[$mid]->startOffset <= $pos->startOffset) {
+                    $low = $mid + 1;
+                } else {
+                    $high = $mid;
+                }
+            }
+            $inside = [];
+            for ($i = $low; $i < $count && $lines[$i]->startOffset < $pos->endOffset; $i++) {
+                if ($lines[$i]->endOffset < $pos->endOffset) {
+                    $inside[] = $lines[$i];
+                }
+            }
+            if ($inside === []) {
+                return;
+            }
+            $node->setPos(null);
+            $lines = $inside;
+        }
+        foreach ($node->getChildren() as $child) {
+            $this->unplaceAcross($child, $lines);
+        }
+    }
+
+    /**
      * Where each line an unresolved caption slot gives back sits in the source.
      *
      * The slot comes back as a soft break plus a text run per line. Both are
@@ -476,9 +742,9 @@ final class BlockSourceMapper
 
         $sourceLine = $this->sourceLineFor($index);
         $lineStart = $this->state->source->lineStartOffsets[$sourceLine] ?? null;
-        $sourceText = $this->state->source->sourceLines[$sourceLine] ?? null;
+        $sourceText = $this->state->source->authoredLines[$sourceLine] ?? null;
         $aboveStart = $this->state->source->lineStartOffsets[$sourceLine - 1] ?? null;
-        $above = $this->state->source->sourceLines[$sourceLine - 1] ?? null;
+        $above = $this->state->source->authoredLines[$sourceLine - 1] ?? null;
         if ($lineStart === null || $sourceText === null || $aboveStart === null || $above === null) {
             return $unplaced;
         }
@@ -532,7 +798,7 @@ final class BlockSourceMapper
             return null;
         }
 
-        $end = $start + strlen($this->state->source->sourceLines[$sourceLine] ?? '');
+        $end = $start + strlen($this->state->source->authoredLines[$sourceLine] ?? '');
 
         $next = $this->state->source->lineStartOffsets[$sourceLine + 1] ?? ($end + 1);
 
@@ -617,6 +883,12 @@ final class BlockSourceMapper
         if (!$this->state->source->trackPositions || isset($this->state->session->footnoteDefinitionSpans[$label])) {
             return;
         }
+        // A stream line the walk re-indented (after a losing `+` note) is not
+        // the line as written; the authored one is, when it holds the same text.
+        $authored = $this->state->source->authoredLines[$index] ?? null;
+        if ($authored !== null && strlen($authored) < strlen($raw) && str_ends_with($authored, $bare)) {
+            $raw = $authored;
+        }
         // Every caller strips from the FRONT, so this holds; a caller that ever
         // stopped doing so would record nothing rather than a wrong column,
         // which is the answer §4 asks for.
@@ -663,8 +935,8 @@ final class BlockSourceMapper
             $span === null
             || $endByte === null
             || ($this->state->session->footnoteDefinitionPrefixed[$label] ?? false)
-            || $lineIndex >= count($this->state->source->sourceLines) - 1
-            || !IndentationHelper::isBlankLine($this->state->source->sourceLines[$lineIndex] ?? '')
+            || $lineIndex >= count($this->state->source->authoredLines) - 1
+            || !IndentationHelper::isBlankLine($this->state->source->authoredLines[$lineIndex] ?? '')
         ) {
             return;
         }
@@ -675,6 +947,43 @@ final class BlockSourceMapper
             endColumn: 1,
             startOffset: $span->startOffset,
             endOffset: $this->state->source->positionIndex?->codepointAt($endByte) ?? $span->endOffset,
+        );
+    }
+
+    /**
+     * An empty definition owns only its opener, even if collected body lines were hoisted.
+     */
+    public function endEmptyFootnoteDefinitionAtOpener(string $label): void
+    {
+        $span = $this->state->session->footnoteDefinitionSpans[$label] ?? null;
+        if ($span === null) {
+            return;
+        }
+        $lineIndex = $span->startLine - 1;
+        $line = $this->state->source->authoredLines[$lineIndex] ?? null;
+        $lineStart = $this->state->source->lineStartOffsets[$lineIndex] ?? null;
+        if ($line === null || $lineStart === null) {
+            return;
+        }
+        $endByte = $lineStart + strlen($line);
+        $end = $this->state->source->positionIndex?->span(
+            $endByte,
+            $endByte,
+            $span->startLine,
+            $span->startLine,
+            $lineStart,
+            $lineStart,
+        );
+        if ($end === null) {
+            return;
+        }
+        $this->state->session->footnoteDefinitionSpans[$label] = new SourceSpan(
+            startLine: $span->startLine,
+            endLine: $span->startLine,
+            startColumn: $span->startColumn,
+            endColumn: $end->endColumn,
+            startOffset: $span->startOffset,
+            endOffset: $end->endOffset,
         );
     }
 
@@ -690,7 +999,7 @@ final class BlockSourceMapper
             return null;
         }
 
-        $length = strlen($this->state->source->sourceLines[$sourceLine] ?? '');
+        $length = strlen($this->state->source->authoredLines[$sourceLine] ?? '');
 
         return $this->state->source->positionIndex?->span(
             $start,
@@ -702,6 +1011,28 @@ final class BlockSourceMapper
         );
     }
 
+    /**
+     * A leaf starts at its own markup, after indentation on its authored line.
+     */
+    public function leafLineSpan(int $index): ?SourceSpan
+    {
+        $span = $this->wholeLineSpan($index);
+        if ($span === null) {
+            return null;
+        }
+        $line = $this->state->source->authoredLines[$this->sourceLineFor($index)] ?? '';
+        $opening = strspn($line, " \t");
+
+        return $this->state->source->positionIndex?->span(
+            $this->state->source->lineStartOffsets[$span->startLine - 1] + $opening,
+            $this->state->source->lineStartOffsets[$span->startLine - 1] + strlen($line),
+            $span->startLine,
+            $span->endLine,
+            $this->state->source->lineStartOffsets[$span->startLine - 1],
+            $this->state->source->lineStartOffsets[$span->startLine - 1],
+        );
+    }
+
     public function wholeLinesSpan(int $firstIndex, int $lastIndex, int $openingColumn = 0): ?SourceSpan
     {
         if (!$this->state->source->trackPositions) {
@@ -709,7 +1040,7 @@ final class BlockSourceMapper
         }
         while (
             $lastIndex > $firstIndex
-            && IndentationHelper::isBlankLine($this->state->source->sourceLines[$this->sourceLineFor($lastIndex)] ?? '')
+            && IndentationHelper::isBlankLine($this->state->source->authoredLines[$this->sourceLineFor($lastIndex)] ?? '')
         ) {
             $lastIndex--;
         }
@@ -720,7 +1051,7 @@ final class BlockSourceMapper
         if ($start === null || $lastStart === null) {
             return null;
         }
-        $end = $lastStart + strlen($this->state->source->sourceLines[$lastLine] ?? '');
+        $end = $lastStart + strlen($this->state->source->authoredLines[$lastLine] ?? '');
 
         return $this->state->source->positionIndex?->span(
             min($start + $openingColumn, $end),
@@ -758,7 +1089,8 @@ final class BlockSourceMapper
         // Locate the content in the raw slice. When the text was rewritten (an
         // escape collapsed) it will not be found verbatim, and the node keeps no
         // position rather than one that covers different bytes.
-        $within = strpos($raw, $content);
+        $cellOffset = $cellData['cellOffset'] ?? $offset;
+        $within = strpos($raw, $content, max(0, $offset - $cellOffset));
         if ($within === false) {
             return null;
         }
@@ -769,21 +1101,17 @@ final class BlockSourceMapper
             return null;
         }
 
-        $start = $lineStart + $offset + $within;
+        $sourceLineText = $this->state->source->authoredLines[$sourceLine] ?? '';
+        $prefix = strpos($sourceLineText, '|');
+        if ($prefix === false) {
+            return null;
+        }
+        $start = $lineStart + $prefix + $cellOffset + $within;
 
-        // A table nested in a list item reaches here already re-indented, so the
-        // cell offset is short by whatever was stripped and the span would land
-        // on the wrong bytes. Check, and fall back to locating the content in
-        // the real source line before giving up.
+        // The split row starts at its first pipe. Check the exact slice before
+        // publishing a span; another copy in an attribute is not this text.
         if (substr($this->positionSource(), $start, strlen($content)) !== $content) {
-            $inSourceLine = strpos($this->state->source->sourceLines[$sourceLine] ?? '', $content);
-            if ($inSourceLine === false) {
-                return null;
-            }
-            $start = $lineStart + $inSourceLine;
-            if (substr($this->positionSource(), $start, strlen($content)) !== $content) {
-                return null;
-            }
+            return null;
         }
 
         return $this->state->source->positionIndex?->span(
@@ -822,7 +1150,7 @@ final class BlockSourceMapper
             return null;
         }
 
-        $prefix = strpos($this->state->source->sourceLines[$sourceLine] ?? '', '|');
+        $prefix = strpos($this->state->source->authoredLines[$sourceLine] ?? '', '|');
         $prefix = $prefix === false ? 0 : $prefix;
 
         return $this->state->source->positionIndex?->span(
@@ -846,7 +1174,7 @@ final class BlockSourceMapper
             return null;
         }
         $lineStart = $this->state->source->lineStartOffsets[$sourceLine] ?? null;
-        $line = $this->state->source->sourceLines[$sourceLine] ?? null;
+        $line = $this->state->source->authoredLines[$sourceLine] ?? null;
         if ($lineStart === null || $line === null) {
             return null;
         }
@@ -879,7 +1207,7 @@ final class BlockSourceMapper
         if ($lineStart === null) {
             return null;
         }
-        $line = $this->state->source->sourceLines[$sourceLine] ?? '';
+        $line = $this->state->source->authoredLines[$sourceLine] ?? '';
         $prefix = strpos($line, '|');
         if ($prefix === false) {
             return null;
@@ -903,7 +1231,7 @@ final class BlockSourceMapper
      */
     public function cellSourceMap(int $index, array $cellData, string $content): ?SourceMap
     {
-        if (!$this->state->source->trackPositions || $content === '' || ($cellData['verbatim'] ?? false) !== true) {
+        if (!$this->state->source->trackPositions || $this->state->source->blockPositionsOnly || $content === '' || ($cellData['verbatim'] ?? false) !== true) {
             return null;
         }
 
@@ -919,16 +1247,14 @@ final class BlockSourceMapper
             return null;
         }
 
-        $start = $lineStart + $cellOffset + $within;
+        $sourceLineText = $this->state->source->authoredLines[$sourceLine] ?? '';
+        $prefix = strpos($sourceLineText, '|');
+        if ($prefix === false) {
+            return null;
+        }
+        $start = $lineStart + $prefix + $cellOffset + $within;
         if (substr($this->positionSource(), $start, strlen($content)) !== $content) {
-            $sourceColumn = strpos($this->state->source->sourceLines[$sourceLine] ?? '', $content);
-            if ($sourceColumn === false) {
-                return null;
-            }
-            $start = $lineStart + $sourceColumn;
-            if (substr($this->positionSource(), $start, strlen($content)) !== $content) {
-                return null;
-            }
+            return null;
         }
 
         return SourceMap::contiguous($start, strlen($content), $sourceLine + 1, $start - $lineStart + 1)
@@ -1000,7 +1326,7 @@ final class BlockSourceMapper
      */
     public function rowPrefixDelta(int $index, string $line): int
     {
-        $source = $this->state->source->sourceLines[$this->sourceLineFor($index)] ?? '';
+        $source = $this->state->source->authoredLines[$this->sourceLineFor($index)] ?? '';
 
         return strcspn($source, '|+') - strcspn($line, '|+');
     }
@@ -1048,6 +1374,34 @@ final class BlockSourceMapper
     }
 
     /**
+     * The pipe that opens each slot of a `+` line, by cell index.
+     *
+     * @param int $index
+     * @param string $line
+     * @param array<int, int> $openDelimiters
+     *
+     * @return array<int, \MarkupCarve\Carve\Ast\SourceSpan>
+     */
+    public function continuationSlotPipeSpans(int $index, string $line, array $openDelimiters = []): array
+    {
+        if (!$this->state->source->trackPositions) {
+            return [];
+        }
+        $trimmed = ltrim($line, " \t");
+        $prefix = strlen($line) - strlen($trimmed) + $this->rowPrefixDelta($index, $line);
+        $sourceLine = $this->sourceLineFor($index);
+        $spans = [];
+        foreach (($this->getTableParser)()->splitCells('|' . substr($trimmed, 1), $openDelimiters) as $idx => $cell) {
+            $span = $this->cellWrapSpan($sourceLine, $prefix + $cell['offset'], true);
+            if ($span !== null) {
+                $spans[$idx] = $span;
+            }
+        }
+
+        return $spans;
+    }
+
+    /**
      * A map for a table cell rebuilt from a base row plus `+` continuation rows.
      *
      * The spaces between chunks are parser-consumed joins, not source bytes, so
@@ -1060,7 +1414,7 @@ final class BlockSourceMapper
      */
     public function rebuiltCellSourceMap(array $cellData, string $content): ?SourceMap
     {
-        if (!$this->state->source->trackPositions || $content === '') {
+        if (!$this->state->source->trackPositions || $this->state->source->blockPositionsOnly || $content === '') {
             return null;
         }
 
@@ -1163,7 +1517,7 @@ final class BlockSourceMapper
      */
     public function captionSourceMap(int $start, array $captionLines, int $markerWidth): ?SourceMap
     {
-        if (!$this->state->source->trackPositions) {
+        if (!$this->state->source->trackPositions || $this->state->source->blockPositionsOnly) {
             return null;
         }
 
@@ -1234,7 +1588,7 @@ final class BlockSourceMapper
             if ($sourceLine < 0) {
                 continue;
             }
-            $source = $this->state->source->sourceLines[$sourceLine] ?? null;
+            $source = $this->state->source->authoredLines[$sourceLine] ?? null;
             if ($source === null) {
                 continue;
             }
@@ -1306,7 +1660,7 @@ final class BlockSourceMapper
 
     public function isBlankAtContentColumn(int $sourceLine): bool
     {
-        $line = $this->state->source->sourceLines[$sourceLine] ?? '';
+        $line = $this->state->source->authoredLines[$sourceLine] ?? '';
         $column = $this->state->frame->currentContentColumns[$sourceLine] ?? 0;
 
         return IndentationHelper::isBlankLine(substr($line, $column));
@@ -1332,6 +1686,13 @@ final class BlockSourceMapper
         if ($node->getPos() !== null) {
             return;
         }
+        // A refused `+` that ends an unclosed fence adds no owned source (CARVE-P12-014).
+        if ($node instanceof CodeBlock || $node instanceof RawBlock) {
+            while ($endLine > $startLine && array_key_exists($endLine, $this->state->source->refusedPlus)) {
+                $endLine--;
+                $ownedEnd = null;
+            }
+        }
 
         // A trailing blank line is normally spacing after the block, not part of
         // it. It is NOT spacing when the block is verbatim and the blank is its
@@ -1351,7 +1712,7 @@ final class BlockSourceMapper
             return;
         }
 
-        $endOffset = $end + ($endBytesOnEndLine ?? strlen($this->state->source->sourceLines[$endLine] ?? ''));
+        $endOffset = $end + ($endBytesOnEndLine ?? strlen($this->state->source->authoredLines[$endLine] ?? ''));
         if (LayoutWork::$on && ($node instanceof CodeBlock || $node instanceof RawBlock)) {
             LayoutWork::$spanStamps++;
         }
@@ -1360,9 +1721,9 @@ final class BlockSourceMapper
         if (
             ($node instanceof CodeBlock || $node instanceof RawBlock)
             && $this->isBlankAtContentColumn($endLine)
-            && $endLine + 1 < count($this->state->source->sourceLines)
+            && $endLine + 1 < count($this->state->source->authoredLines)
                 - (int)str_ends_with($this->state->source->normalizedSource, "\n")
-            && rtrim($this->state->source->sourceLines[$endLine], " \t") === $this->state->source->sourceLines[$endLine]
+            && rtrim($this->state->source->authoredLines[$endLine], " \t") === $this->state->source->authoredLines[$endLine]
             && str_ends_with($node->getContent(), "\n")
             && ($this->state->source->normalizedSource[$endOffset] ?? null) === "\n"
         ) {
@@ -1373,8 +1734,14 @@ final class BlockSourceMapper
         // PART 12 §4: begin at the markup that opens THIS block, not at the
         // container prefix that carried its line (carve#913).
         $opening = $start + ($this->state->frame->currentContentColumns[$startLine] ?? 0);
+        if ($node instanceof Comment) {
+            $sourceLine = $this->state->source->authoredLines[$startLine] ?? '';
+            if (preg_match('/^[ \t]*%{2,}/', substr($sourceLine, $opening - $start), $marker) === 1) {
+                $opening += strspn($marker[0], " \t");
+            }
+        }
         if ($node instanceof CodeBlock) {
-            $sourceLine = $this->state->source->sourceLines[$startLine] ?? '';
+            $sourceLine = $this->state->source->authoredLines[$startLine] ?? '';
             if (preg_match('/^[ \t]*[`~]{3,}/', substr($sourceLine, $opening - $start), $fence) === 1) {
                 $opening += strspn($fence[0], " \t");
             }
@@ -1427,7 +1794,7 @@ final class BlockSourceMapper
         if ($pos !== null && $end !== null) {
             $ending = $this->state->source->positionIndex?->span(
                 $end,
-                $end + strlen($this->state->source->sourceLines[$endLine] ?? ''),
+                $end + strlen($this->state->source->authoredLines[$endLine] ?? ''),
                 $endLine + 1,
                 $endLine + 1,
                 $end,
@@ -1606,7 +1973,7 @@ final class BlockSourceMapper
 
         $sourceLine = $this->sourceLineFor($index);
         $start = $this->state->source->lineStartOffsets[$sourceLine] ?? null;
-        $line = $this->state->source->sourceLines[$sourceLine] ?? null;
+        $line = $this->state->source->authoredLines[$sourceLine] ?? null;
         if ($start === null || $line === null || !str_ends_with($line, $content)) {
             return null;
         }
@@ -1647,7 +2014,16 @@ final class BlockSourceMapper
             return IndentationHelper::getLeadingColumns($authored);
         }
 
-        $prefix = substr($authored, 0, strlen($authored) - strlen($content));
+        // The walk's LAZY frame takes no column.
+        $prefix = str_replace(BlockGrammar::LAZY_FRAME, '', substr($authored, 0, strlen($authored) - strlen($content)));
+        // A tab in this frame's indentation stops relative to the frame column, not the line start (PART 9 §24 C5).
+        $lead = strspn($line, " \t");
+        if ($lead > 0 && $lead < strlen($prefix) && str_contains(substr($line, 0, $lead), "\t") && str_ends_with($prefix, substr($line, 0, $lead))) {
+            $outer = substr($prefix, 0, -$lead);
+
+            return IndentationHelper::getLeadingColumns((string)preg_replace('/[^\t]/', ' ', $outer) . 'x')
+                + IndentationHelper::getLeadingColumns($line);
+        }
 
         return IndentationHelper::getLeadingColumns((string)preg_replace('/[^\t]/', ' ', $prefix) . 'x');
     }
@@ -1664,7 +2040,7 @@ final class BlockSourceMapper
             return null;
         }
 
-        return $this->state->source->positionIndex?->codepointAt($lineStart + strlen($this->state->source->sourceLines[$sourceLine] ?? ''));
+        return $this->state->source->positionIndex?->codepointAt($lineStart + strlen($this->state->source->authoredLines[$sourceLine] ?? ''));
     }
 
     private function positionSource(): string

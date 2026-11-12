@@ -79,7 +79,8 @@ class SettingsPage
             if (is_bool($default)) {
                 $out[$key] = !empty($input[$key]);
             } elseif (is_int($default)) {
-                $out[$key] = (int)($input[$key] ?? $default);
+                $value = (int)($input[$key] ?? $default);
+                $out[$key] = str_starts_with($key, 'untrusted_max_') ? max(1, $value) : $value;
             } elseif ($key === 'include_root') {
                 // Stored verbatim: trimming or normalizing could turn a refused
                 // relative root into an accepted absolute one.
@@ -224,6 +225,11 @@ class SettingsPage
         $this->toggle($s, 'frontmatter_meta', __('Frontmatter to meta', 'carve-markup'), __('Map frontmatter to post meta and SEO fields.', 'carve-markup'));
         $this->toggle($s, 'render_cache', __('Render cache', 'carve-markup'), __('Cache rendered HTML on save.', 'carve-markup'));
         $this->text($s, 'include_root', __('Include root', 'carve-markup'), __('Absolute server directory that {{ file.crv }} include directives may read from. Only posts last saved by a user who can post unfiltered HTML expand them. Empty disables includes.', 'carve-markup'));
+        $this->gridEnd();
+        $this->group(__('Untrusted content budgets', 'carve-markup'));
+        $this->grid();
+        $this->number($s, 'untrusted_max_bytes', __('Maximum source bytes', 'carve-markup'), __('Maximum Carve source size for comments and shortcodes. Larger input is shown as escaped text.', 'carve-markup'));
+        $this->number($s, 'untrusted_max_nesting', __('Maximum nesting', 'carve-markup'), __('Maximum engine nesting depth for comments and shortcodes. Deeper input is shown as escaped text.', 'carve-markup'));
         $this->gridEnd();
         $this->group(__('Attribution & source', 'carve-markup'), __('Shown only on public, singular Carve posts and pages. Publishing source can reveal comments or metadata that rendered HTML omits.', 'carve-markup'));
         $this->grid();

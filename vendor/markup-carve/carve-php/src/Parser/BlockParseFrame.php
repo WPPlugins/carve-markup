@@ -27,9 +27,33 @@ final class BlockParseFrame
 
     public int $colonFenceBase = 0;
 
+    /**
+     * Colon boundaries for list-hosted continuation divs, shared with their
+     * nested bodies while those bodies are the scanned lines unchanged.
+     */
+    public ?ColonFenceIndex $hostedColonFenceIndex = null;
+
+    public int $hostedColonFenceBase = 0;
+
+    /**
+     * Set when the item rebase of a hosted div cannot change these lines: none
+     * is walked without eligibility and no authored line, after `quotes` quote
+     * markers, starts past `column`.
+     *
+     * @var array{column: int, quotes: int}|null
+     */
+    public ?array $inertItemRebase = null;
+
     public bool $hostedColonFences = false;
 
     public bool $listHostedColonFences = false;
+
+    public bool $noteHostedColonFences = false;
+
+    /**
+     * An item, description or footnote body: a list marker opens a list here (PART 0 S3, carve#4860).
+     */
+    public bool $markerBody = false;
 
     /**
      * Where THIS level's content begins on each source line, in bytes.
@@ -37,34 +61,6 @@ final class BlockParseFrame
      * @var array<int, int>
      */
     public array $currentContentColumns = [];
-
-    /**
-     * Comment-fence index for the current line set, built once per line set.
-     *
-     * A closer must match the opener width EXACTLY, so any later line carrying a
-     * fence of that width IS a valid closer: "is there a closer after $i" is
-     * exactly "last index for this width > $i". That replaces a per-opener scan
-     * to the end of the line set, which is superlinear on input full of openers
-     * with DISTINCT widths - the case where a per-width negative cache can never
-     * help, because each width is only seen once.
-     *
-     * @var array<int, int>|null Fence length => LAST index carrying that fence.
-     */
-    public ?array $commentFenceLastIndex = null;
-
-    /**
-     * Source index => next same-width quoted fence before the quote ends.
-     *
-     * @var array<int, int>|null
-     */
-    public ?array $blockQuoteCommentCloserIndex = null;
-
-    /**
-     * Next matching comment fence by source indentation, quote depth and line.
-     *
-     * @var array<string, array<int, int>>|null
-     */
-    public ?array $blockQuoteCommentCloserIndexes = null;
 
     /**
      * Where a closer of each fence shape LAST occurs in the current line set,
@@ -97,11 +93,7 @@ final class BlockParseFrame
      */
     public array $itemSourceBoundaryPositions = [];
 
-    public ?IndexedFenceView $descriptionFenceView = null;
-
     public ?IndexedFenceView $literalSourceFenceView = null;
-
-    public ?LiteralCommentClosers $literalSourceCommentView = null;
 
     public ?RangeMaximum $literalSourceBoundaryColumns = null;
 
@@ -109,20 +101,6 @@ final class BlockParseFrame
      * @var array<int, int>
      */
     public array $literalSourceBoundaryPositions = [];
-
-    public ?RangeMaximum $descriptionBoundaryView = null;
-
-    public ?RangeMaximum $descriptionVisibleBoundaryView = null;
-
-    /**
-     * @var array<int, int>
-     */
-    public array $descriptionBoundaryPositions = [];
-
-    /**
-     * @var array<int, int>
-     */
-    public array $descriptionVisibleBoundaryPositions = [];
 
     public function sourceLineFor(int $index): int
     {

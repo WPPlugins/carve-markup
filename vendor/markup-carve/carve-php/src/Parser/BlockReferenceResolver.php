@@ -6,6 +6,7 @@ namespace MarkupCarve\Carve\Parser;
 
 use Closure;
 use MarkupCarve\Carve\Ast\SourceSpan;
+use MarkupCarve\Carve\Node\Block\Div;
 use MarkupCarve\Carve\Node\Block\LinkReferenceDefinition;
 use MarkupCarve\Carve\Node\Block\Table;
 use MarkupCarve\Carve\Node\Document;
@@ -47,7 +48,11 @@ final class BlockReferenceResolver
         if ($depth >= BlockGrammar::MAX_HEADING_WALK_DEPTH) {
             return;
         }
-        foreach ($node->getChildren() as $child) {
+        $children = $node->getChildren();
+        if ($node instanceof Div) {
+            $children = array_merge($node->getHeaderNodes(), $children);
+        }
+        foreach ($children as $child) {
             if ($child instanceof Link && UnresolvedReference::sourceOf($child) !== null) {
                 $label = $child->getReferenceLabel();
                 $definition = $label !== null ? $this->getReference($label) : null;
@@ -56,7 +61,7 @@ final class BlockReferenceResolver
                     if ($definition->url === '') {
                         UnresolvedReference::markResolvedEmpty($child);
                     }
-                    $this->applyDeferredReferenceAttributes($child, $definition->attributes);
+                    $this->applyDeferredReferenceAttributes($child, $definition->attributes, $definition->lastSpellings);
                     $this->markReferenceUsed($label, 0);
                     $this->trackAnchorOfResolvedLink($child, $definition->url);
                 }
@@ -82,7 +87,7 @@ final class BlockReferenceResolver
                     $child->setReferenceLabel($rawLabel);
                     $child->setFromHeadingReference(false);
                     $child->resolveReference($definition->url, $definition->title);
-                    $this->applyDeferredReferenceAttributes($child, $definition->attributes);
+                    $this->applyDeferredReferenceAttributes($child, $definition->attributes, $definition->lastSpellings);
                     $this->markReferenceUsed($rawLabel, 0);
                     $this->trackAnchorOfResolvedLink($child, $definition->url);
                 }
@@ -94,13 +99,13 @@ final class BlockReferenceResolver
                     if ($definition->url === '') {
                         UnresolvedReference::markResolvedEmpty($child);
                     }
-                    $this->applyDeferredReferenceAttributes($child, $definition->attributes);
+                    $this->applyDeferredReferenceAttributes($child, $definition->attributes, $definition->lastSpellings);
                     $this->markReferenceUsed($label, 0);
                 }
             } elseif ($child instanceof FootnoteRef && $child->isUnresolved() && $this->hasFootnote($child->getLabel())) {
                 $child->setUnresolved(false);
             }
-            if ($child->hasChildren()) {
+            if ($child->hasChildren() || ($child instanceof Div && $child->getHeaderNodes() !== [])) {
                 $this->resolveForwardReferences($child, $depth + 1);
             }
         }
@@ -164,18 +169,12 @@ final class BlockReferenceResolver
      *
      * @param \MarkupCarve\Carve\Node\Node $node
      * @param array<string, string|list<string>> $definitionAttributes
+     * @param array<string, string> $definitionSpellings
      */
-    public function applyDeferredReferenceAttributes(Node $node, array $definitionAttributes): void
+    public function applyDeferredReferenceAttributes(Node $node, array $definitionAttributes, array $definitionSpellings = []): void
     {
         if ($definitionAttributes === []) {
             return;
-        }
-        $authored = $node->getAttributeEntries();
-        $authoredOrder = $node->getAttributeOrder();
-        $definition = $definitionAttributes;
-        if (isset($definition['class'], $authored['class'])) {
-            $authored['class'] = array_merge((array)$definition['class'], (array)$authored['class']);
-            unset($definition['class']);
         }
         $order = array_map(
             static fn (string $name): string => match ($name) {
@@ -183,9 +182,9 @@ final class BlockReferenceResolver
                 'class' => '.class',
                 default => $name,
             },
-            array_keys($definition),
+            array_keys($definitionAttributes),
         );
-        $node->setAttributesWithOrder(array_merge($definition, $authored), array_merge($order, $authoredOrder));
+        $node->mergeLeadingAttributes($definitionAttributes, $order, $definitionSpellings);
     }
 
     public function appendLinkReferenceDefinitions(Document $document): void
@@ -229,14 +228,38 @@ final class BlockReferenceResolver
                         array_map('strval', array_keys($definition->attributes)),
                     ),
                 );
+                $node->inheritLastSpellings($definition->lastSpellings);
             }
             // PART 12 §4 requires `pos` on every node but the root, and §10 says
             // a hoisted definition's span still points at the line the author
             // wrote it on - which is the whole point of hoisting a NODE rather
             // than a root map. The definition is single-line by production.
-            $node->setPos($this->wholeLineSpan($definition->line));
+            $node->setPos($this->fromOwnBracket($this->wholeLineSpan($definition->line), $label));
             $document->appendChild($node);
         }
+    }
+
+    /**
+     * A definition is a leaf: a container prefix and indentation are outside its span (carve#4952).
+     */
+    private function fromOwnBracket(?SourceSpan $span, string $label): ?SourceSpan
+    {
+        $line = $span === null ? null : ($this->state->source->authoredLines[$span->startLine - 1] ?? null);
+        $bracket = $line === null ? false : strpos($line, '[' . $label . ']');
+        if ($span === null || $bracket === false || $bracket === 0) {
+            return $span;
+        }
+        $shift = mb_strlen(substr((string)$line, 0, $bracket), 'UTF-8');
+
+        return new SourceSpan(
+            startLine: $span->startLine,
+            endLine: $span->endLine,
+            startColumn: $span->startColumn + $shift,
+            endColumn: $span->endColumn,
+            startOffset: $span->startOffset + $shift,
+            endOffset: $span->endOffset,
+            file: $span->file,
+        );
     }
 
     private function getReference(string $label): ?ReferenceDefinition

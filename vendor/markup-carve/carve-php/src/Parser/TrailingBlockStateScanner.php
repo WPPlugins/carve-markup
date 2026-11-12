@@ -141,6 +141,14 @@ final class TrailingBlockStateScanner
         bool $atContentColumn,
     ): TrailingBlockState {
         $state = clone $state;
+        if ($state->quoteCommentLength !== null) {
+            if (($this->getFencedBlockParser)()->isFencedCommentCloserAnyColumn(substr($line, $at), $state->quoteCommentLength)) {
+                $state->quoteCommentLength = null;
+            }
+            $state->openParagraph = false;
+
+            return $state;
+        }
         if ($state->nestedDiv !== null) {
             $nestedResult = $this->advanceNestedDivState($state, $line);
             if ($nestedResult !== null) {
@@ -160,22 +168,13 @@ final class TrailingBlockStateScanner
                 return $state;
             }
         }
-        // PART 9 §12's absorption belongs to ONE open paragraph, so it ends
-        // wherever that paragraph does. Clearing it here and re-arming it only
-        // in the two branches that continue the same paragraph is what keeps a
-        // heading, a table or a code fence between a malformed fence and a
-        // later bare `:::` from leaving it set: those end the paragraph, and
-        // the later fence opens a real div (carve#891).
-        $wasAbsorbing = $state->absorbingFence;
-        $state->absorbingFence = false;
         // `isLead` is retained in the state shape for callers that seed it, but
         // headings now answer from their block kind rather than their position.
         $state->isLead = false;
         // A CONTINUATION ROW IS MORE TABLE, and only where a table is above it
         // (markup-carve/carve#1349). Cleared here and re-armed only by the two
-        // row branches, for the same reason `absorbingFence` is: every other
-        // block ENDS the table, so a `+ b |` under a blank line, a heading or a
-        // fence is the ordinary prose it looks like.
+        // row branches: every other block ENDS the table, so a `+ b |` under a
+        // blank line, a heading or a fence is the ordinary prose it looks like.
         $wasInTable = $state->inTable;
         $state->inTable = false;
         // The nested quote's own table run, carried across ITS lines and never
@@ -311,7 +310,8 @@ final class TrailingBlockStateScanner
                 return $state;
             }
             if (($this->getFencedBlockParser)()->isDivFenceCloser(BlockGrammar::subjectFrom($line, $at, $end), $state->divFenceLength)) {
-                $state->inDiv = false;
+                // A div opened inside this one takes the first closer, so this div stays open (PART 9 §10).
+                $state->inDiv = $state->divDepth > 1;
                 $state->literalDiv = false;
                 // The closer is consumed HERE rather than by the bare-run branch
                 // below, so the depth has to come back down here too. Left
@@ -364,8 +364,11 @@ final class TrailingBlockStateScanner
                 return $state;
             }
 
-            if (($this->getFencedBlockParser)()->parseDivFenceOpener(BlockGrammar::subjectFrom($line, $at, $end)) !== null) {
+            $nestedOpener = ($this->getFencedBlockParser)()->parseDivFenceOpener(BlockGrammar::subjectFrom($line, $at, $end));
+            if ($nestedOpener !== null) {
                 $state->divDepth++;
+                // A line block holds no div, so its closer returns to a non-literal parent.
+                $state->literalDiv = $nestedOpener['className'] === '|';
                 $state->openParagraph = false;
 
                 return $state;
@@ -405,9 +408,10 @@ final class TrailingBlockStateScanner
             // open paragraph, exactly as they do outside one.
             $trimmedInDiv = ltrim(BlockGrammar::subjectFrom($line, $at, $end), " \t");
             if (
-                preg_match('/^([-*_])\1{2,}[ \t]*$/', $trimmedInDiv) === 1
+                preg_match('/^(?:([-*_])\1{2,}|-(?: -){2,}|\*(?: \*){2,})[ \t]*$/', $trimmedInDiv) === 1
                 || ($column === $state->divColumn && preg_match('/^#{1,6} .*' . StringUtil::NON_WHITESPACE_CLASS . '/', $trimmedInDiv) === 1)
                 || ($this->getTableParser)()->isTableRow($trimmedInDiv)
+                || preg_match(BlockGrammar::DEFINITION_TERM_LINE_PATTERN, $trimmedInDiv) === 1
             ) {
                 $state->openParagraph = false;
 
@@ -447,7 +451,12 @@ final class TrailingBlockStateScanner
                 $fenceChar,
                 $fenceLength,
                 $fenceColumn,
-                ($nestedColumnOnEntry > 0 && $fenceColumn >= $nestedColumnOnEntry) ? $nestedColumnOnEntry : 0,
+                match (true) {
+                    $nestedColumnOnEntry > 0 && $fenceColumn >= $nestedColumnOnEntry => $nestedColumnOnEntry,
+                    $wasInFootnoteBody && $fenceColumn >= $state->footnoteColumn + BlockGrammar::FOOTNOTE_BODY_COLUMN
+                        => $state->footnoteColumn + BlockGrammar::FOOTNOTE_BODY_COLUMN,
+                    default => 0,
+                },
             );
             $state->openParagraph = false;
 
@@ -455,8 +464,7 @@ final class TrailingBlockStateScanner
         }
 
         $bareFence = preg_match('/:{3,}[ \t]*$/A', $line, $ignored, 0, $at) === 1;
-        // A bare run with a container open is that container's CLOSER, so it is
-        // neither an opener nor absorbable text.
+        // A bare run with a container open is that container's CLOSER, not an opener.
         if ($bareFence && $state->divDepth > 0) {
             $state->divDepth--;
             $state->openParagraph = false;
@@ -468,19 +476,6 @@ final class TrailingBlockStateScanner
             ? ($this->getFencedBlockParser)()->parseDivFenceOpener(BlockGrammar::subjectFrom($line, $at, $end))
             : null;
         if ($divOpener !== null) {
-            // ...unless the paragraph above already absorbed a malformed fence
-            // and this is a BARE run, in which case §12 takes it as text too and
-            // the paragraph stays open. Not width-tagged: after a malformed
-            // `:::note` a following `::::` is absorbed as readily as a `:::`. A
-            // line that opens something of its own - `::: note`, `::: |`,
-            // `::: [label]` - still interrupts, exactly as it does at the top
-            // level, where this engine already implements §12.
-            if ($wasAbsorbing && $bareFence) {
-                $state->absorbingFence = true;
-                $state->openParagraph = true;
-
-                return $state;
-            }
             /** @var int $divFenceLength */
             $divFenceLength = $divOpener['length'];
             $state->inDiv = true;
@@ -510,14 +505,9 @@ final class TrailingBlockStateScanner
         }
 
         // A fence-shaped line that is NOT a valid opener is ordinary paragraph
-        // text, and from here the paragraph absorbs the next fence-shaped line
-        // as well. `:::note` fails §12's opener test because a type word must be
-        // separated from the fence by a space. Inside an open container it is
-        // body text and arms nothing: the bare run below it is still that
-        // container's closer.
+        // text and leaves no state (carve#4863).
         $colonAt = $atContentColumn ? IndentationHelper::pastLeadingWhitespace($line, $at) : $at;
         if (preg_match('/:{3,}/A', $line, $ignored, 0, $colonAt) === 1) {
-            $state->absorbingFence = $state->divDepth === 0;
             $state->openParagraph = true;
 
             return $state;
@@ -583,6 +573,7 @@ final class TrailingBlockStateScanner
             // ONE table, exactly as the unquoted spelling is. Nothing else in
             // the inner state crosses lines, because nothing else has to.
             $seed = new TrailingBlockState();
+            $seed->isQuoteInner = true;
             $seed->inTable = $wasQuotedTable;
             // THE QUOTE'S NESTED COLUMN AND NOTE BODY DO cross lines: a
             // definition at a quoted item's column is that item's, and leaves
@@ -591,9 +582,13 @@ final class TrailingBlockStateScanner
             $quoteAt = $deepestAt + $quoteWidth;
             $reachesNested = false;
             if ($previous !== null) {
+                $seed->quoteCommentLength = $previous->quoteCommentLength;
                 $seed->nestedColumn = $previous->nestedColumn;
                 $seed->inFootnoteBody = $previous->inFootnoteBody;
                 $seed->footnoteColumn = $previous->footnoteColumn;
+                $seed->quotedTable = $previous->quotedTable;
+                $seed->quoteInner = $previous->quoteInner;
+                $seed->nestedIsQuote = $previous->nestedIsQuote;
                 $reachesNested = $previous->nestedColumn > 0
                     && IndentationHelper::pastLeadingWhitespace($line, $quoteAt) - $quoteAt >= $previous->nestedColumn;
             }
@@ -633,11 +628,6 @@ final class TrailingBlockStateScanner
         //  - a FLOATING ATTRIBUTE attaches FORWARD, so it is not a paragraph a
         //    line behind it could join. Left as prose here it did worse than
         //    fold the line in: the attribute then landed ON the folded line.
-        //
-        // The two facts stay separate below: `absorbingFence` already tracked a
-        // heading and a thematic break as paragraph-ENDING while this reported
-        // an open paragraph anyway. That disagreement inside one function is
-        // what this resolves.
         // A COMMENT IS TRANSPARENT, WHICH IS NEITHER OF THE TWO ANSWERS. §24 C3
         // keeps it invisible at any column and closing nothing, so it must
         // leave `openParagraph` exactly as it found it: `- a` / `%% c` / `b`
@@ -648,6 +638,10 @@ final class TrailingBlockStateScanner
         // reason a new TrailingBlockState starts closed - an item whose
         // first line is a comment has to inherit "nothing open" from somewhere.
         if ($this->isCommentLineOrFence($line, $at)) {
+            $comment = ($this->getFencedBlockParser)()->parseFencedCommentOpenerAnyColumn(substr($line, $at));
+            if ($state->isQuoteInner && $comment !== null) {
+                $state->quoteCommentLength = $comment['length'];
+            }
             // AT THE CONTENT COLUMN IT IS A BLOCK, and an invisible block ends
             // the paragraph exactly as a definition does - which is the rule
             // markup-carve/carve#1350 states and corpus 350-6 pins:
@@ -675,6 +669,9 @@ final class TrailingBlockStateScanner
                 $state->afterInvisible = $wasAfterInvisible;
                 $state->afterComment = $wasAfterComment;
             }
+            // A comment in a footnote's body leaves the body open.
+            $state->inFootnoteBody = $wasInFootnoteBody
+                && IndentationHelper::getLeadingColumns($line) >= $state->footnoteColumn + BlockGrammar::FOOTNOTE_BODY_COLUMN;
 
             return $state;
         }
@@ -683,6 +680,12 @@ final class TrailingBlockStateScanner
         // leaves no paragraph open for a flush-left line to continue (PART 1
         // S4, markup-carve/carve#1377), regardless of earlier item prose.
         if (preg_match('/#{1,6} .*' . StringUtil::NON_WHITESPACE_CLASS . '/A', $line, $ignored, 0, $deepestAt) === 1) {
+            $state->openParagraph = false;
+
+            return $state;
+        }
+        // So is a term: it is one line, like a heading (carve#4861).
+        if (preg_match('/::(?!:) +(?=[ \t]*' . StringUtil::NON_WHITESPACE_CLASS . ')/A', $line, $ignored, 0, $deepestAt) === 1) {
             $state->openParagraph = false;
 
             return $state;
@@ -718,7 +721,7 @@ final class TrailingBlockStateScanner
         // answer a heading gets one branch up, which is the shape a rule should
         // match. The definition and the attribute line stay where they are: each
         // has a tightness half that has to move with it, and that is a ruling.
-        if (preg_match('/([-*_])\1{2,}[ \t]*$/A', $line, $ignored, 0, $deepestAt) === 1) {
+        if (preg_match('/(?:([-*_])\1{2,}|-(?: -){2,}|\*(?: \*){2,})[ \t]*$/A', $line, $ignored, 0, $deepestAt) === 1) {
             $state->openParagraph = false;
 
             return $state;
@@ -846,7 +849,7 @@ final class TrailingBlockStateScanner
 
                 return $state;
             }
-            if ($inner->fence === null && !$inner->absorbingFence) {
+            if ($inner->fence === null) {
                 $state->openParagraph = $inner->openParagraph
                     && !$this->isContinuationMarker(substr($line, $contentOffset));
                 // THE FIRST MARKER'S COLUMN, not the walk's innermost. `- - a`
@@ -865,22 +868,6 @@ final class TrailingBlockStateScanner
         // paragraph, blockquote, heading text). Treat the trailing block
         // as having an open paragraph and let the existing lazy-continuation
         // behavior fold the dedented line in.
-        //
-        // An absorption already under way survives PROSE, because that is the
-        // same paragraph - but not a heading or a thematic break, which end it.
-        // This tracker keeps `openParagraph` true for those (its own older
-        // choice, and the gate above is the only consumer), so the two facts are
-        // tracked separately: after `:::note` + `# h`, the bare `:::` below is a
-        // real div opener, exactly as it is at the top level.
-        $endsTheParagraph = preg_match(
-            '/[ \t]*#{1,6} .*' . StringUtil::NON_WHITESPACE_CLASS . '/A',
-            $line,
-            $ignored,
-            0,
-            $at,
-        ) === 1
-            || preg_match('/[ \t]*([-*_])\1{2,}[ \t]*$/A', $line, $ignored, 0, $at) === 1;
-        $state->absorbingFence = $wasAbsorbing && !$endsTheParagraph;
         // A nested item that is only a heading leaves no paragraph open, so an
         // unclosed fence at this column opens a block (CARVE-P0-014).
         $nestedItem = ($this->getListParser)()->parseListItemMarker(ltrim(substr($line, $at), " \t"));
@@ -895,7 +882,9 @@ final class TrailingBlockStateScanner
         //
         // Re-arm from the prior quote state. No known input reaches this line
         // with both the quote paragraph and paragraph-end flags set.
-        $state->quoteParagraph = $wasQuoteParagraph;
+        // A caption at the content column ends the quote; it is no lazy line (CARVE-P2-008).
+        $state->quoteParagraph = $wasQuoteParagraph
+            && preg_match('/\^ +.*' . StringUtil::NON_WHITESPACE_CLASS . '/A', $line, $ignored, 0, $at) !== 1;
 
         return $state;
     }

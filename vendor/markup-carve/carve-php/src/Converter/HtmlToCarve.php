@@ -413,6 +413,9 @@ class HtmlToCarve
         $this->inspectedImportSourceBytes = null;
         $this->emittedHasRawHtml = null;
         $this->builtImportDocument = null;
+        $this->referencedImportEndnoteItems = null;
+        $this->externalImportFootnoteItems = null;
+        $this->externalImportFootnoteReferences = null;
         $this->droppedFootnoteLabelCarriers = null;
         $this->droppedReferenceCarriers = null;
         $this->contradictoryLinkCarriers = null;
@@ -447,6 +450,9 @@ class HtmlToCarve
         $this->contradictoryLinkCarriers = $session->contradictoryLinkCarriers;
         $this->sourceTablePartitions = $session->retainedTablePartitions;
         $this->builtImportDocument = $session->builtDocument;
+        $this->referencedImportEndnoteItems = $session->referencedEndnoteItems;
+        $this->externalImportFootnoteItems = $session->externalFootnoteItems;
+        $this->externalImportFootnoteReferences = $session->externalFootnoteReferences;
         $this->retainedListTypes = $session->retainedListTypes;
         $this->summaryImportTitles = $session->summaryTitles;
         $this->keptRawImportElements = $session->keptRawElements;
@@ -1013,33 +1019,6 @@ class HtmlToCarve
             );
         }
 
-        $directLoneImage = $tag === 'p' ? $this->directAstLoneImage($node) : null;
-        if (
-            $tag === 'p'
-            && $directLoneImage instanceof DOMElement
-            && $this->importParagraphIsWrittenAsABlock($node)
-            && !($node->parentNode instanceof DOMElement && strtolower(DomLoader::elementName($node->parentNode)) === 'figure')
-        ) {
-            $paragraphAttrs = $this->writtenImportAttributeNames($node);
-            $lost = [
-                'attributed' => $paragraphAttrs !== [] || $node->hasAttribute('class'),
-                'overwritten' => $this->overwrittenImportImageAttributes($node, $directLoneImage),
-            ];
-            $head = 'A paragraph holding nothing but an image has no Carve spelling; '
-                . 'the image is written as a block';
-            if (!$lost['attributed']) {
-                $message = $head . ', which renders without the <p> around it';
-            } elseif ($lost['overwritten'] === []) {
-                $message = $head . ', so the <p> is lost and the attributes it carried '
-                    . 'are written on the image instead';
-            } else {
-                $message = $head . ', so the <p> is lost and the attributes it carried '
-                    . 'are written on the image - except ' . implode(', ', $lost['overwritten'])
-                    . ', which the image\'s own value overwrites';
-            }
-            $this->addImportDiagnostic($diagnostics, 'structure-unspellable', $message, 'warning', $path);
-        }
-
         if ($tag === 'p' && $this->holdsOnlyLayoutCharacters($node)) {
             $this->addImportDiagnostic(
                 $diagnostics,
@@ -1522,6 +1501,9 @@ class HtmlToCarve
 
     private function directAstUnwraps(DOMElement $node): bool
     {
+        if (isset($this->externalImportFootnoteItems[$node])) {
+            return false;
+        }
         $tag = strtolower(DomLoader::elementName($node));
         if ($tag === 'span' && isset($this->unwrappedBareImportSpans[$node])) {
             return true;
@@ -1567,52 +1549,6 @@ class HtmlToCarve
         }
 
         return false;
-    }
-
-    private function directAstLoneImage(DOMElement $paragraph): ?DOMElement
-    {
-        $find = function (DOMElement $container) use (&$find): ?DOMElement {
-            $found = null;
-            foreach ($container->childNodes as $child) {
-                if ($child instanceof DOMText) {
-                    if (trim($child->textContent) !== '') {
-                        return null;
-                    }
-
-                    continue;
-                }
-                if (!$child instanceof DOMElement) {
-                    continue;
-                }
-                $tag = strtolower(DomLoader::elementName($child));
-                if ($tag === 'img') {
-                    if ($found !== null || HtmlAstBuilder::carriesNoDestination($child->getAttribute('src'))) {
-                        return null;
-                    }
-                    $found = $child;
-
-                    continue;
-                }
-                if (!in_array($tag, ['span', 'picture', 'source', 'figure'], true)) {
-                    return null;
-                }
-                if ($tag === 'source' && !$child->hasChildNodes()) {
-                    continue;
-                }
-                if ($tag !== 'source' && $child->attributes->length !== 0) {
-                    return null;
-                }
-                $nested = $find($child);
-                if ($nested === null || $found !== null) {
-                    return null;
-                }
-                $found = $nested;
-            }
-
-            return $found;
-        };
-
-        return $find($paragraph);
     }
 
     private function importKeepsElementRaw(DOMElement $node): bool
@@ -2441,9 +2377,15 @@ class HtmlToCarve
         }
         foreach ($node->attributes as $attribute) {
             $name = strtolower(DomLoader::attributeName($attribute));
-            $canonical = CarrierNames::canonicalName($name);
             if (
-                !$preserved && $tag === 'a' && (CarrierNames::wasUsed($node, 'data-carve-xref') || CarrierNames::wasUsed($node, 'data-djot-xref'))
+                (isset($this->externalImportFootnoteReferences[$node]) && in_array($name, ['href', 'role'], true))
+                || (isset($this->externalImportFootnoteItems[$node]) && ($name === 'id' || ($name === 'role' && strtolower($attribute->value) === 'doc-footnote')))
+            ) {
+                continue;
+            }
+            $canonical = strtolower($name);
+            if (
+                !$preserved && $tag === 'a' && CarrierNames::wasUsed($node, 'data-carve-xref')
                 && !isset($this->contradictoryLinkCarriers[$node]) && CarrierNames::wasUsed($node, $name)
             ) {
                 continue;
@@ -2496,15 +2438,15 @@ class HtmlToCarve
             } elseif ($tag === 'ol' && $name === 'start' && filter_var($attribute->value, FILTER_VALIDATE_INT) === 1) {
                 // The native default preserves this value without an attribute.
                 continue;
-            } elseif (CarrierNames::canonicalName($name) === 'data-carve-footnote-label' && !HtmlAstBuilder::hasConflictingEndnoteCarriers($node) && !HtmlAstBuilder::isValidFootnoteCarrierLabel($attribute->value)) {
+            } elseif (strtolower($name) === 'data-carve-footnote-label' && !HtmlAstBuilder::hasConflictingEndnoteCarriers($node) && !HtmlAstBuilder::isValidFootnoteCarrierLabel($attribute->value)) {
                 $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped invalid footnote carrier label on <' . $tag . '>', 'warning', $path);
-            } elseif (CarrierNames::canonicalName($name) === 'data-carve-label' && !HtmlAstBuilder::isValidCodeLabel($attribute->value)) {
+            } elseif (strtolower($name) === 'data-carve-label' && !HtmlAstBuilder::isValidCodeLabel($attribute->value)) {
                 $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped invalid code block label on <' . $tag . '>', 'warning', $path);
-            } elseif (CarrierNames::canonicalName($name) === 'data-carve-col-widths' && !HtmlAstBuilder::isValidSeparatorWidthCarrier($attribute->value)) {
+            } elseif (strtolower($name) === 'data-carve-col-widths' && !HtmlAstBuilder::isValidSeparatorWidthCarrier($attribute->value)) {
                 $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped invalid table separator width carrier on <' . $tag . '>', 'warning', $path);
-            } elseif (CarrierNames::canonicalName($name) === 'data-carve-raw' && !HtmlAstBuilder::isValidRawCarrierFormat($attribute->value)) {
+            } elseif (strtolower($name) === 'data-carve-raw' && !HtmlAstBuilder::isValidRawCarrierFormat($attribute->value)) {
                 $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped invalid raw format carrier on <' . $tag . '>', 'warning', $path);
-            } elseif (CarrierNames::canonicalName($name) === 'data-carve-id-slot' && !CarrierNames::wasUsed($node, $name)) {
+            } elseif (strtolower($name) === 'data-carve-id-slot' && !CarrierNames::wasUsed($node, $name)) {
                 $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped invalid heading id slot carrier on <' . $tag . '>', 'info', $path);
             } elseif (CarrierNames::isReserved($name)) {
                 if (!CarrierNames::wasUsed($node, $name)) {
@@ -2573,7 +2515,11 @@ class HtmlToCarve
             } elseif ($name === 'id' && isset($this->consumedExtensionElements[$node]) && (CarrierNames::consumePresence($node, 'data-carve-group-generated') || CarrierNames::consumePresence($node, 'data-carve-fence-language'))) {
                 // The builder retained this authored extension ID.
                 continue;
-            } elseif (!$this->importAttributeSurvived($tag, $name, $attribute->value)) {
+            } elseif (
+                ($name !== 'id' && isset($this->referencedImportEndnoteItems[$node])
+                    && ($attribute->value !== '' || in_array($name, self::HTML_BOOLEAN_ATTRIBUTES, true)))
+                || !$this->importAttributeSurvived($tag, $name, $attribute->value)
+            ) {
                 $this->addImportDiagnostic($diagnostics, 'attribute-dropped', 'Dropped unsupported attribute ' . $name . ' on <' . $tag . '>', 'info', $path);
             }
         }
@@ -3343,6 +3289,19 @@ class HtmlToCarve
     ];
 
     /**
+     * An empty value still means that a boolean HTML attribute was authored.
+     *
+     * @var list<string>
+     */
+    private const HTML_BOOLEAN_ATTRIBUTES = [
+        'allowfullscreen', 'async', 'autofocus', 'autoplay', 'checked', 'compact',
+        'controls', 'declare', 'default', 'defer', 'disabled', 'formnovalidate',
+        'hidden', 'inert', 'ismap', 'itemscope', 'loop', 'multiple', 'muted',
+        'nohref', 'nomodule', 'noresize', 'noshade', 'novalidate', 'nowrap',
+        'open', 'playsinline', 'readonly', 'required', 'reversed', 'selected',
+    ];
+
+    /**
      * Check whether the emitted HTML still carries this attribute value.
      * Match values in attribute positions because the converter can change
      * tags. Scope by attribute name so an unrelated attribute cannot answer
@@ -3857,6 +3816,8 @@ class HtmlToCarve
         $document = (new AstCodec())->decodeImporterTree($tree);
 
         $renderer = new CarveRenderer();
+        $renderer->setPreserveTableSeparators(true);
+        $renderer->flattenCellBreaksForImport();
         if ($this->captureImportIdentity) {
             $renderer->beginConversionDiagnosticCollection();
         }
@@ -4175,6 +4136,9 @@ class HtmlToCarve
         }
 
         return HtmlAstBuilder::isDerivedRole($node, $value)
+            || (strtolower(DomLoader::elementName($node)) === 'li'
+                && strtolower(trim($value)) === 'doc-endnote'
+                && isset($this->referencedImportEndnoteItems[$node]))
             || (strtolower(DomLoader::elementName($node)) === 'section' && strtolower(trim($value)) === 'doc-endnotes');
     }
 
@@ -4448,42 +4412,6 @@ class HtmlToCarve
     }
 
     /**
-     * The paragraph attribute names the image's own attribute block overwrites.
-     *
-     * The paragraph's attributes are written as a block ABOVE the image and the
-     * image's own `{...}` after it, and BOTH are read onto one node - so a name
-     * the image also sets is the one that survives. `<p id="p"><img id="i">`
-     * writes `{#p}` above `![a](a){#i}` and reads back with `id="i"` alone, so a
-     * message claiming the paragraph's attributes were written on the image
-     * would leave that loss undeclared, which is the same defect one level down.
-     *
-     * CLASSES ARE NOT IN THIS SET: the class slot merges rather than replacing,
-     * so `{.p}` and `{.i}` both reach the rendered element and nothing is lost.
-     * An image's `src`, `alt` and `title` are not either - they go into the
-     * destination, the label and the destination's title slot, none of which is
-     * the attribute block, so they never collide with a paragraph's.
-     *
-     * @return list<string>
-     */
-    protected function overwrittenImportImageAttributes(DOMElement $paragraph, DOMElement $image): array
-    {
-        $imageNames = $this->writtenImportAttributeNames($image, ['src', 'alt', 'title', 'data-carve-ref']);
-        if ($imageNames === []) {
-            return [];
-        }
-
-        $lost = [];
-        foreach ($this->writtenImportAttributeNames($paragraph) as $name) {
-            if (in_array($name, $imageNames, true)) {
-                $lost[] = $name;
-            }
-        }
-        sort($lost);
-
-        return $lost;
-    }
-
-    /**
      * The attribute NAMES an element writes into a Carve attribute block.
      *
      * The same policy {@see self::getElementAttributes()} writes by, asked for
@@ -4555,16 +4483,15 @@ class HtmlToCarve
     ];
 
     /**
-     * The inline kinds Carve spells with a forced `X}` closer, which is one of
-     * the two places an unclosed backtick run ends (PART 3, UNCLOSED RUN).
+     * The inline kinds Carve spells with a forced `X}` closer, which an open
+     * run reads as content (PART 3, UNCLOSED RUN, carve#3973 X5).
      *
      * @var array<int, string>
      */
     protected const EMPTY_CODE_CLOSING_TAGS = ['del', 'ins', 'sub', 'sup'];
 
     /**
-     * The five bare kinds, whose closer {@see boundaryDelimiters()} braces when
-     * it has to end a run.
+     * The five bare kinds, whose closer an open run reads as content too.
      *
      * @var array<int, string>
      */
@@ -4587,8 +4514,8 @@ class HtmlToCarve
      * Does this `<code>` leave the document rather than be written wrong?
      *
      * An empty verbatim span is a backtick run nothing closes, so it survives
-     * only where the run ITSELF ends: at the end of a block, or at the `X}`
-     * closing a forced span (PART 3, UNCLOSED RUN). Anywhere else the run reads
+     * only where the run ITSELF ends: at the end of a block (PART 3, UNCLOSED
+     * RUN, carve#3973 X5). Anywhere else the run reads
      * what follows as its content, and PART 11 §1c makes that a declared
      * ceiling - `structure-unspellable` - rather than a spelling.
      */
@@ -4625,8 +4552,11 @@ class HtmlToCarve
                 return true;
             }
             $tag = strtolower(DomLoader::elementName($parent));
+            // An enclosing span's closer does not end the run (carve#3973 X5).
             if (
                 in_array($tag, static::EMPTY_CODE_OPEN_RUN_TAGS, true)
+                || in_array($tag, static::EMPTY_CODE_CLOSING_TAGS, true)
+                || in_array($tag, static::EMPTY_CODE_BRACEABLE_TAGS, true)
                 || ($tag === 'span' && $parent->attributes->length > 0)
             ) {
                 return false;
@@ -4634,8 +4564,6 @@ class HtmlToCarve
             if (
                 in_array($tag, $this->blockElements, true)
                 || in_array($tag, static::BOUNDARY_BLOCK_TAGS, true)
-                || in_array($tag, static::EMPTY_CODE_CLOSING_TAGS, true)
-                || in_array($tag, static::EMPTY_CODE_BRACEABLE_TAGS, true)
             ) {
                 return true;
             }
@@ -4981,6 +4909,27 @@ class HtmlToCarve
     private ?int $inspectedImportSourceBytes = null;
 
     private ?ImportSession $astImportSession = null;
+
+    /**
+     * Endnote items consumed as footnote definitions.
+     *
+     * @var \SplObjectStorage<\DOMElement, true>|null
+     */
+    private ?SplObjectStorage $referencedImportEndnoteItems = null;
+
+    /**
+     * Referenced definitions outside an endnotes section.
+     *
+     * @var \SplObjectStorage<\DOMElement, true>|null
+     */
+    private ?SplObjectStorage $externalImportFootnoteItems = null;
+
+    /**
+     * Marked references to those definitions.
+     *
+     * @var \SplObjectStorage<\DOMElement, true>|null
+     */
+    private ?SplObjectStorage $externalImportFootnoteReferences = null;
 
     /**
      * @var \SplObjectStorage<\DOMElement, true>|null

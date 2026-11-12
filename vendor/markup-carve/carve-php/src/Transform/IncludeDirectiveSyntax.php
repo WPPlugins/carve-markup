@@ -29,6 +29,22 @@ use MarkupCarve\Carve\Parser\Utility\AttributeParser;
  */
 class IncludeDirectiveSyntax
 {
+    private static ?string $closerText = null;
+
+    private static int $closerFrom = 0;
+
+    private static int $closerAt = -1;
+
+    private static int $closerStop = -1;
+
+    private static ?string $pairText = null;
+
+    private static int $pairFrom = 0;
+
+    private static int $pairAt = 0;
+
+    private static int $pairNewline = -1;
+
     /**
      * Scan for directive spans inside a reassembled run.
      *
@@ -39,8 +55,11 @@ class IncludeDirectiveSyntax
      * character, which leaves exactly one position where both fail. That
      * position is the closer, so it is matched rather than looked for.
      *
+     * Only the path slot (`"`) and an `@key:` value slot (`"` or `'`) open a
+     * run; a quote anywhere else is a character of its token.
+     *
      * Every quantifier is possessive, so no character can be handed back and
-     * the walk cannot re-enter. The one alternation - a `"` either opens a run
+     * the walk cannot re-enter. The one alternation - a quote either opens a run
      * or is ordinary text - is decided in place: the quoted form is tried
      * first, and with no closing quote on the line it fails and the `"` is
      * taken as ordinary text. That IS the spec's "an unterminated quote does
@@ -54,7 +73,7 @@ class IncludeDirectiveSyntax
      *
      * @var string
      */
-    public const SCAN = '/\{\{ ++(?:"(?:\\\\.|[^"\\\\\n])*+"|[^{}])*+(?<= )\}\}/s';
+    public const SCAN = '/\{\{ ++(?:"(?:\\\\.|[^"\\\\\n])*+")?+(?:@[A-Za-z_][A-Za-z0-9_-]*+:(?:"(?:\\\\.|[^"\\\\\n])*+"|\'(?:\\\\.|[^\'\\\\\n])*+\')|[^{}])*+(?<= )\}\}/s';
 
     /**
      * Loose directive shape: one whole token, valid options or not. Same body
@@ -85,6 +104,26 @@ class IncludeDirectiveSyntax
      * @var string
      */
     public const ERROR_UNKNOWN_OPTION = 'unknown-option';
+
+    /**
+     * @var string
+     */
+    public const ERROR_LINES_INVALID = 'lines-invalid';
+
+    /**
+     * @var string
+     */
+    public const ERROR_ROWS_INVALID = 'rows-invalid';
+
+    /**
+     * @var string
+     */
+    public const ERROR_COLS_INVALID = 'cols-invalid';
+
+    /**
+     * @var string
+     */
+    public const ERROR_TABLE_OPTION_REPEATED = 'table-option-repeated';
 
     /**
      * @var string
@@ -174,7 +213,7 @@ class IncludeDirectiveSyntax
      * CarveRenderer::emitDirective) - so option order, spacing and the author's
      * exact spelling are preserved without this having to carry them.
      *
-     * @return array{path: string, section: string|null, lines: array{start: int, end: int}|null, region: string|null, code: array{lang: string|null}|null, shift: int|'auto', error: string|null, errorPart: string|null}|null
+     * @return array{path: string, section: string|null, lines: array{start: int, end: int}|null, invalidLines: bool, rows: array{start: int, end: int}|null, cols: list<string>|array{start: int, end: int}|null, invalidRows: bool, invalidCols: bool, region: string|null, code: array{lang: string|null}|null, shift: int|'auto', error: string|null, errorPart: string|null}|null
      */
     public static function parse(string $text): ?array
     {
@@ -205,6 +244,11 @@ class IncludeDirectiveSyntax
 
         $section = null;
         $lines = null;
+        $invalidLines = false;
+        $rows = null;
+        $cols = null;
+        $invalidRows = false;
+        $invalidCols = false;
         $region = null;
         $code = null;
         $shift = 0;
@@ -227,6 +271,10 @@ class IncludeDirectiveSyntax
         };
         if ($rest !== '') {
             foreach (static::slots($rest) as $part) {
+                // Outside `@cols`, quotes only delimit an option value (PART 10).
+                if (preg_match('/^(@(?:lines|rows|shift|region|code):)"((?:\\\\.|[^"\\\\])*)"$/s', $part, $quotedOption) === 1) {
+                    $part = $quotedOption[1] . AttributeParser::processEscapes($quotedOption[2]);
+                }
                 if ($part === '@code') {
                     if (!$repeats('code', $part)) {
                         $code = ['lang' => null];
@@ -261,10 +309,7 @@ class IncludeDirectiveSyntax
                 }
 
                 if (str_starts_with($part, '@lines:')) {
-                    // Line numbers are 1-based and the range must run forward. A
-                    // leading-zero, zero, or inverted range is NOT a valid
-                    // option: it falls through to the invalid-option handling
-                    // below (Warning + literal), matching the reference engine.
+                    // Line numbers are 1-based and the range must run forward.
                     if (
                         preg_match('/^@lines:([1-9]\d*)-([1-9]\d*)$/', $part, $lineMatch) === 1
                         && (int)$lineMatch[2] >= (int)$lineMatch[1]
@@ -275,6 +320,44 @@ class IncludeDirectiveSyntax
 
                         continue;
                     }
+                    $invalidLines = true;
+                    if ($error === null) {
+                        $error = static::ERROR_LINES_INVALID;
+                        $errorPart = $part;
+                    }
+
+                    continue;
+                }
+
+                if (preg_match('/^@rows(?::(.*))?$/s', $part, $rowOption)) {
+                    if ($repeats('rows', $part)) {
+                        $error = self::ERROR_TABLE_OPTION_REPEATED;
+
+                        continue;
+                    }
+                    $rows = self::positiveRange($rowOption[1] ?? '');
+                    if ($rows === null) {
+                        $invalidRows = true;
+                        $error ??= self::ERROR_ROWS_INVALID;
+                    }
+
+                    continue;
+                }
+
+                if (preg_match('/^@cols(?::(.*))?$/s', $part, $colOption)) {
+                    if ($repeats('cols', $part)) {
+                        $error = self::ERROR_TABLE_OPTION_REPEATED;
+
+                        continue;
+                    }
+                    $raw = $colOption[1] ?? '';
+                    $cols = self::positiveRange($raw) ?? self::columnNames($raw);
+                    if ($cols === null) {
+                        $invalidCols = true;
+                        $error ??= self::ERROR_COLS_INVALID;
+                    }
+
+                    continue;
                 }
 
                 if (preg_match('/^@region:([A-Za-z_][A-Za-z0-9_-]*)$/', $part, $regionMatch)) {
@@ -314,12 +397,62 @@ class IncludeDirectiveSyntax
             'path' => $path,
             'section' => $section,
             'lines' => $lines,
+            'invalidLines' => $invalidLines,
+            'rows' => $rows,
+            'cols' => $cols,
+            'invalidRows' => $invalidRows,
+            'invalidCols' => $invalidCols,
             'region' => $region,
             'code' => $code,
             'shift' => $shift,
             'error' => $error,
             'errorPart' => $errorPart,
         ];
+    }
+
+    /**
+     * @return array{start: int, end: int}|null
+     */
+    private static function positiveRange(string $raw): ?array
+    {
+        if (preg_match('/^([1-9]\d*)-([1-9]\d*)$/', $raw, $match) !== 1) {
+            return null;
+        }
+        $start = filter_var($match[1], FILTER_VALIDATE_INT);
+        $end = filter_var($match[2], FILTER_VALIDATE_INT);
+
+        return $start !== false && $end !== false && $start <= $end
+            ? ['start' => $start, 'end' => $end] : null;
+    }
+
+    /**
+     * @return list<string>|null
+     */
+    private static function columnNames(string $raw): ?array
+    {
+        if (strlen($raw) < 2 || $raw[0] !== '"' || substr($raw, -1) !== '"') {
+            return null;
+        }
+        $names = [];
+        $name = '';
+        for ($i = 1, $end = strlen($raw) - 1; $i < $end; $i++) {
+            if ($raw[$i] === '\\') {
+                if (++$i >= $end) {
+                    return null;
+                }
+                $name .= $raw[$i];
+            } elseif ($raw[$i] === '"') {
+                return null;
+            } elseif ($raw[$i] === ',') {
+                $names[] = $name;
+                $name = '';
+            } else {
+                $name .= $raw[$i];
+            }
+        }
+        $names[] = $name;
+
+        return in_array('', $names, true) ? null : $names;
     }
 
     /**
@@ -351,5 +484,262 @@ class IncludeDirectiveSyntax
         }
 
         return $slots;
+    }
+
+    /**
+     * Read the `include_directive` opening at `$open` by its SHAPE only (PART 6):
+     * any identifier key, value or not. PART 10 I2 decides a code include line
+     * from this spelling, so an unknown or malformed option must not unmake it.
+     *
+     * @return array{end: int, quoted: bool, options: list<array{0: string, 1: string|null}>}|null
+     */
+    public static function shape(string $text, int $open = 0): ?array
+    {
+        if (substr($text, $open, 2) !== '{{') {
+            return null;
+        }
+        $closer = self::closerIndex($text, $open + 2);
+        if ($closer === -1) {
+            return null;
+        }
+        $inner = substr($text, $open + 2, $closer - $open - 2);
+        $length = strlen($inner);
+        $i = strspn($inner, ' ');
+        if ($i === 0 || $i >= $length) {
+            return null;
+        }
+        $quoted = $inner[$i] === '"';
+        if ($quoted) {
+            $end = self::quotedRunEnd($inner, $i);
+            if ($end === -1) {
+                return null;
+            }
+            $i = $end + 1;
+        } else {
+            $run = strcspn($inner, '#@} ', $i);
+            if ($run === 0) {
+                return null;
+            }
+            $i += $run;
+        }
+        $j = $i + strspn($inner, ' ', $i);
+        if ($j < $length && $inner[$j] === '#') {
+            if (preg_match('/\G[A-Za-z0-9_][A-Za-z0-9_-]*/', $inner, $name, 0, $j + 1) !== 1) {
+                return null;
+            }
+            $i = $j + 1 + strlen($name[0]);
+        }
+        $options = [];
+        while (true) {
+            $j = $i + strspn($inner, ' ', $i);
+            if ($j >= $length || $inner[$j] !== '@') {
+                break;
+            }
+            if (preg_match('/\G[A-Za-z_][A-Za-z0-9_-]*/', $inner, $key, 0, $j + 1) !== 1) {
+                return null;
+            }
+            $i = $j + 1 + strlen($key[0]);
+            if ($i >= $length || $inner[$i] !== ':') {
+                $options[] = [$key[0], null];
+
+                continue;
+            }
+            if ($i + 1 < $length && ($inner[$i + 1] === '"' || $inner[$i + 1] === "'")) {
+                $end = self::quotedRunEnd($inner, $i + 1);
+                if ($end === -1) {
+                    return null;
+                }
+                $options[] = [$key[0], substr($inner, $i + 2, $end - $i - 2)];
+                $i = $end + 1;
+
+                continue;
+            }
+            $run = strcspn($inner, "}|\"'\\ \t\r\n@", $i + 1);
+            if ($run === 0) {
+                return null;
+            }
+            $options[] = [$key[0], substr($inner, $i + 1, $run)];
+            $i += 1 + $run;
+        }
+        $tail = substr($inner, $i);
+        if ($tail === '' || strspn($tail, ' ') !== strlen($tail)) {
+            return null;
+        }
+
+        return ['end' => $closer + 2, 'quoted' => $quoted, 'options' => $options];
+    }
+
+    /**
+     * A directive that stays literal text in core inline content: an invalid
+     * `@lines` range, a `@code` language that is no `language_info` token (PART 10 I1c),
+     * or a bare `@code` on a bare path.
+     *
+     * @param array{end: int, quoted: bool, options: list<array{0: string, 1: string|null}>} $shape
+     */
+    public static function isLiteralInline(array $shape): bool
+    {
+        foreach ($shape['options'] as [$key, $value]) {
+            if ($key === 'lines' && !self::isLineRange($value ?? '')) {
+                return true;
+            }
+            if ($key === 'code' && $value === null && !$shape['quoted']) {
+                return true;
+            }
+            if ($key === 'code' && $value !== null && preg_match('~^[A-Za-z0-9_+#./-]+$~D', $value) !== 1) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array{end: int, quoted: bool, options: list<array{0: string, 1: string|null}>} $shape
+     */
+    public static function hasCodeOption(array $shape): bool
+    {
+        foreach ($shape['options'] as [$key]) {
+            if ($key === 'code') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The shape of a line holding only a directive with a `code` option, or null.
+     *
+     * @return array{end: int, quoted: bool, options: list<array{0: string, 1: string|null}>}|null
+     */
+    public static function codeIncludeLine(string $line): ?array
+    {
+        $subject = trim($line, " \t");
+        $shape = str_starts_with($subject, '{{') ? self::shape($subject) : null;
+
+        return $shape !== null && $shape['end'] === strlen($subject) && self::hasCodeOption($shape) ? $shape : null;
+    }
+
+    private static function isLineRange(string $raw): bool
+    {
+        if (preg_match('/^([1-9]\d*)-([1-9]\d*)$/', $raw, $match) !== 1) {
+            return false;
+        }
+
+        return strlen($match[1]) < strlen($match[2])
+            || (strlen($match[1]) === strlen($match[2]) && strcmp($match[1], $match[2]) <= 0);
+    }
+
+    private static function quotedRunEnd(string $text, int $from): int
+    {
+        $quote = $text[$from];
+        $length = strlen($text);
+        for ($i = $from + 1; $i < $length; $i++) {
+            $char = $text[$i];
+            if ($char === "\n") {
+                return -1;
+            }
+            if ($char === '\\') {
+                $i++;
+            } elseif ($char === $quote) {
+                return $i;
+            }
+        }
+
+        return -1;
+    }
+
+    /**
+     * Whether a `}}` follows `$from` on its line, quotes aside: none means no closer.
+     */
+    private static function pairBeforeLineEnd(string $text, int $from): bool
+    {
+        if (self::$pairText !== $text || $from < self::$pairFrom || $from > self::$pairAt) {
+            $pair = strpos($text, '}}', $from);
+            self::$pairText = $text;
+            self::$pairFrom = $from;
+            self::$pairAt = $pair === false ? PHP_INT_MAX : $pair;
+            $newline = $pair === false ? false : strrpos(substr($text, $from, $pair - $from), "\n");
+            self::$pairNewline = $newline === false ? -1 : $from + $newline;
+        }
+
+        return self::$pairAt !== PHP_INT_MAX && self::$pairNewline < $from;
+    }
+
+    /**
+     * Only the two quoted slots open a run (PART 6): the path right after the
+     * padding, in double quotes, and an option value right after `@key:`. A
+     * quote anywhere else is a character of its token.
+     */
+    private static function opensQuotedSlot(string $text, int $from, int $pathAt, int $at): bool
+    {
+        if ($at === $pathAt) {
+            return $pathAt > $from && $text[$at] === '"';
+        }
+        if ($at - 2 < $from || $text[$at - 1] !== ':') {
+            return false;
+        }
+        // Only the key right before the `:` is read, so the walk stays linear.
+        $j = $at - 2;
+        while ($j >= $from && self::isKeyChar($text[$j])) {
+            $j--;
+        }
+        $first = $text[$j + 1];
+
+        return $j >= $from && $text[$j] === '@' && $j + 1 < $at - 1
+            && ($first === '_' || ctype_alpha($first));
+    }
+
+    private static function isKeyChar(string $char): bool
+    {
+        return $char === '_' || $char === '-' || ctype_alnum($char);
+    }
+
+    private static function closerIndex(string $text, int $from): int
+    {
+        // Openers are scanned left to right, so a scan that met no quote also
+        // answers every later opener before its closer: keeps a run of openers linear.
+        if (
+            self::$closerText === $text && $from >= self::$closerFrom
+            && ($from <= self::$closerAt || self::$closerAt === -1 && $from <= self::$closerStop)
+        ) {
+            return self::$closerAt;
+        }
+        if (!self::pairBeforeLineEnd($text, $from)) {
+            return -1;
+        }
+        $length = strlen($text);
+        $pathAt = $from + strspn($text, ' ', $from);
+        $quoted = false;
+        $found = -1;
+        for ($i = $from; $i < $length; $i++) {
+            $char = $text[$i];
+            if ($char === "\n") {
+                break;
+            }
+            if ($char === '"' || $char === "'") {
+                // Any quote keeps the scan out of the cache: a later opener may
+                // read this one at its own path slot.
+                $quoted = true;
+                if (self::opensQuotedSlot($text, $from, $pathAt, $i)) {
+                    $end = self::quotedRunEnd($text, $i);
+                    if ($end !== -1) {
+                        $i = $end;
+                    }
+                }
+            } elseif ($char === '}' && ($text[$i + 1] ?? '') === '}') {
+                $found = $i;
+
+                break;
+            }
+        }
+        if (!$quoted) {
+            self::$closerText = $text;
+            self::$closerFrom = $from;
+            self::$closerAt = $found;
+            self::$closerStop = $i;
+        }
+
+        return $found;
     }
 }

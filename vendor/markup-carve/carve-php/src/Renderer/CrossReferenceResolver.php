@@ -6,17 +6,22 @@ namespace MarkupCarve\Carve\Renderer;
 
 use InvalidArgumentException;
 use MarkupCarve\Carve\Node\Block\Caption;
+use MarkupCarve\Carve\Node\Block\Div;
 use MarkupCarve\Carve\Node\Block\Figure;
 use MarkupCarve\Carve\Node\Block\FigureGroup;
+use MarkupCarve\Carve\Node\Block\Footnote;
 use MarkupCarve\Carve\Node\Block\Heading;
+use MarkupCarve\Carve\Node\Block\Paragraph;
 use MarkupCarve\Carve\Node\Block\Table;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Node\Inline\CaptionNumber;
 use MarkupCarve\Carve\Node\Inline\CellWrap;
 use MarkupCarve\Carve\Node\Inline\Code;
 use MarkupCarve\Carve\Node\Inline\EscapedText;
+use MarkupCarve\Carve\Node\Inline\FootnoteRef;
 use MarkupCarve\Carve\Node\Inline\HardBreak;
 use MarkupCarve\Carve\Node\Inline\HeadingRef;
+use MarkupCarve\Carve\Node\Inline\Image;
 use MarkupCarve\Carve\Node\Inline\InlineFootnote;
 use MarkupCarve\Carve\Node\Inline\InlineNode;
 use MarkupCarve\Carve\Node\Inline\Link;
@@ -32,10 +37,54 @@ use MarkupCarve\Carve\Node\Inline\Symbol;
 use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Inline\UnresolvedReference;
 use MarkupCarve\Carve\Node\Node;
+use MarkupCarve\Carve\Parser\LabelKey;
+use MarkupCarve\Carve\Transform\VisibleFootnotes;
 use ReflectionMethod;
 
 class CrossReferenceResolver
 {
+    /**
+     * @var array<string, true>
+     */
+    private array $visibleFootnotes = [];
+
+    private function isVisible(Node $node): bool
+    {
+        return !$node instanceof Footnote
+            || isset($this->visibleFootnotes[LabelKey::normalize($node->getLabel())]);
+    }
+
+    /**
+     * @return array<\MarkupCarve\Carve\Node\Node>
+     */
+    private function visibleChildren(Node $node, bool $definitionOrder = false): array
+    {
+        if (!$node instanceof Document) {
+            return $node->getChildren();
+        }
+
+        $children = [];
+        foreach ($node->getChildren() as $child) {
+            if (!$child instanceof Footnote) {
+                $children[] = $child;
+            }
+        }
+        $definitions = VisibleFootnotes::definitions($node);
+        if ($definitionOrder) {
+            foreach ($definitions as $label => $definition) {
+                if (isset($this->visibleFootnotes[$label])) {
+                    $children[] = $definition;
+                }
+            }
+        } else {
+            foreach ($this->visibleFootnotes as $label => $_present) {
+                $children[] = $definitions[$label];
+            }
+        }
+
+        return $children;
+    }
+
     /**
      * @var int
      */
@@ -73,6 +122,7 @@ class CrossReferenceResolver
 
     public function resolve(Document $document, HeadingIdTracker $tracker): void
     {
+        $this->visibleFootnotes = VisibleFootnotes::labels($document, VisibleFootnotes::definitions($document));
         if ($this::class === self::class) {
             $headings = [];
             $references = [];
@@ -144,8 +194,12 @@ class CrossReferenceResolver
         if ($depth >= self::MAX_RESOLVE_DEPTH) {
             return;
         }
-        if ($node->hasAttribute('id')) {
-            $tracker->trackId($node->getAttribute('id') ?? '');
+        if ($this->rendersNoId($node)) {
+            return;
+        }
+        $idSlot = $node->getFoldedAttribute('id');
+        if ($idSlot !== null) {
+            $tracker->trackId($idSlot);
         }
         if ($node instanceof Heading && !$insideHeading) {
             $headings[] = $node;
@@ -163,7 +217,12 @@ class CrossReferenceResolver
             $hasNestedLink = true;
         }
         $childInsideLink = $node instanceof InlineFootnote ? false : $insideLink || $node instanceof Link;
-        foreach ($node->getChildren() as $child) {
+        if ($node instanceof Div) {
+            foreach ($node->getHeaderNodes() as $headerNode) {
+                $this->scanForRender($headerNode, $tracker, $headings, $references, $hasNumberedTarget, $hasNestedLink, $depth + 1);
+            }
+        }
+        foreach ($this->visibleChildren($node, definitionOrder: true) as $child) {
             $this->scanForRender(
                 $child,
                 $tracker,
@@ -202,7 +261,7 @@ class CrossReferenceResolver
             return;
         }
 
-        foreach ($node->getChildren() as $child) {
+        foreach ($this->visibleChildren($node) as $child) {
             if ($child instanceof HeadingRef) {
                 $id = $tracker->findId($child->getTargetId());
                 $child->setHref($id === null ? null : '#' . $id);
@@ -230,6 +289,7 @@ class CrossReferenceResolver
      */
     public function resolveCrossReferenceTargets(Document $document, HeadingIdTracker $tracker): void
     {
+        $this->visibleFootnotes = VisibleFootnotes::labels($document, VisibleFootnotes::definitions($document));
         $this->trackIdFromNode($document, $tracker);
         $this->preresolveHeadingIds($document, $tracker);
         $this->resolveNumberedCaptions($document, $tracker);
@@ -282,10 +342,20 @@ class CrossReferenceResolver
             return;
         }
 
+        if ($node instanceof Div && $node->getHeaderNodes() !== []) {
+            $header = new Paragraph();
+            $header->setChildren($node->getHeaderNodes());
+            $this->enforceNoNesting($header, $tracker, false, $depth + 1);
+            $node->setHeaderNodes($header->getChildren());
+        }
+
         $children = array_values($node->getChildren());
         $rewritten = null;
         $replacements = [];
         foreach ($children as $index => $child) {
+            if (!$this->isVisible($child)) {
+                continue;
+            }
             if ($child instanceof Link) {
                 // Recurse the link's own label first (insideLink = true), so a
                 // link buried deeper in the label is unwrapped too.
@@ -361,7 +431,7 @@ class CrossReferenceResolver
             // Any other node (emphasis, strong, span, ins/del, extensions,
             // block containers, footnote definition bodies, …) is recursed with
             // the inside-link flag carried unchanged.
-            if ($child->hasChildren()) {
+            if ($child->hasChildren() || ($child instanceof Div && $child->getHeaderNodes() !== [])) {
                 $this->enforceNoNesting($child, $tracker, $insideLink, $depth + 1);
             }
             if ($rewritten !== null) {
@@ -433,6 +503,18 @@ class CrossReferenceResolver
     }
 
     /**
+     * An unresolved reference renders its source, so no id on it or inside it reaches the page.
+     */
+    private function rendersNoId(Node $node): bool
+    {
+        if ($node instanceof FootnoteRef) {
+            return $node->isUnresolved();
+        }
+
+        return ($node instanceof Link || $node instanceof Image) && UnresolvedReference::sourceOf($node) !== null;
+    }
+
+    /**
      * Track ID usage from non-heading elements (like paragraphs with explicit IDs)
      */
     protected function trackIdFromNode(Node $node, HeadingIdTracker $tracker, int $depth = 0): void
@@ -441,13 +523,16 @@ class CrossReferenceResolver
             return;
         }
 
-        if ($node->hasAttribute('id')) {
-            $idAttr = $node->getAttribute('id');
-            $id = $idAttr ?? '';
-            $tracker->trackId($id);
+        if ($this->rendersNoId($node)) {
+            return;
         }
 
-        foreach ($node->getChildren() as $child) {
+        $idSlot = $node->getFoldedAttribute('id');
+        if ($idSlot !== null) {
+            $tracker->trackId($idSlot);
+        }
+
+        foreach ($this->visibleChildren($node) as $child) {
             $this->trackIdFromNode($child, $tracker, $depth + 1);
         }
     }
@@ -462,7 +547,7 @@ class CrossReferenceResolver
             return;
         }
 
-        foreach ($node->getChildren() as $child) {
+        foreach ($this->visibleChildren($node, definitionOrder: true) as $child) {
             if ($child instanceof Heading) {
                 $tracker->getIdForHeading($child);
             } else {
@@ -503,7 +588,7 @@ class CrossReferenceResolver
             // caption stays literal - so they are skipped below, while stray
             // non-panel content inside the group still numbers normally.
             $this->resolveFigureGroupCaption($node, $tracker, $counters);
-            foreach ($node->getChildren() as $child) {
+            foreach ($this->visibleChildren($node) as $child) {
                 if (FigureGroup::isPanel($child)) {
                     continue;
                 }
@@ -525,7 +610,7 @@ class CrossReferenceResolver
             }
         }
 
-        foreach ($node->getChildren() as $child) {
+        foreach ($this->visibleChildren($node) as $child) {
             if ($child instanceof Caption) {
                 continue;
             }
@@ -565,15 +650,17 @@ class CrossReferenceResolver
         $number = $counters[$label];
         $numberNode->setNumber($number);
 
+        $separator = $this->labelSeparator($caption);
         $id = $group->getAttribute('id') ?? '';
         if ($id !== '') {
-            $tracker->setTextForId($id, $label . ' ' . $number);
+            $tracker->setCaptionLabel($id, $label . $separator . $number, $this->captionLabelNodes($caption, $separator . $number));
         }
 
         foreach ($group->getPanels() as $index => $panel) {
             $panelId = $panel->getAttribute('id') ?? '';
             if ($panelId !== '') {
-                $tracker->setTextForId($panelId, $label . ' ' . $number . self::panelLetter($index));
+                $suffix = $separator . $number . self::panelLetter($index);
+                $tracker->setCaptionLabel($panelId, $label . $suffix, $this->captionLabelNodes($caption, $suffix));
             }
         }
     }
@@ -623,10 +710,58 @@ class CrossReferenceResolver
         $number = $counters[$label];
         $numberNode->setNumber($number);
 
+        $separator = $this->labelSeparator($caption);
         $id = $target->getAttribute('id') ?? '';
         if ($id !== '') {
-            $tracker->setTextForId($id, $label . ' ' . $number);
+            $tracker->setCaptionLabel($id, $label . $separator . $number, $this->captionLabelNodes($caption, $separator . $number));
         }
+    }
+
+    /**
+     * PART 9R R4: a label that renders nothing leaves the number alone, with no separator.
+     * An image label has no text but still shows, so this reads nodes, not plain text.
+     */
+    private function labelSeparator(Node $caption): string
+    {
+        foreach ($caption->getChildren() as $child) {
+            if ($child instanceof CaptionNumber) {
+                return '';
+            }
+            if ($child instanceof Text && trim($child->getContent(), " \t\n\r") === '') {
+                continue;
+            }
+            if ($child instanceof SoftBreak || $child instanceof HardBreak || $child instanceof CellWrap) {
+                continue;
+            }
+
+            return ' ';
+        }
+
+        return ' ';
+    }
+
+    /**
+     * The caption's markup up to its number, then the number (PART 9R R4).
+     *
+     * @return list<\MarkupCarve\Carve\Node\Node>|null Null for a number nested in a span: no prefix of nodes spells that label.
+     */
+    private function captionLabelNodes(Node $caption, string $suffix): ?array
+    {
+        $nodes = [];
+        foreach ($caption->getChildren() as $child) {
+            if ($child instanceof CaptionNumber) {
+                $last = end($nodes);
+                if ($last instanceof Text) {
+                    $last->setContent(rtrim($last->getContent(), " \t\n\r"));
+                }
+                $nodes[] = new Text($suffix);
+
+                return $nodes;
+            }
+            $nodes[] = clone $child;
+        }
+
+        return null;
     }
 
     /**

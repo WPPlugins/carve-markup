@@ -18,6 +18,7 @@ use MarkupCarve\Carve\Exception\RenderLossException;
 use MarkupCarve\Carve\Extension\BeforeRenderContext;
 use MarkupCarve\Carve\Extension\BeforeRenderExtensionInterface;
 use MarkupCarve\Carve\Extension\ExtensionInterface;
+use MarkupCarve\Carve\Extension\FinalRenderDocumentObserverInterface;
 use MarkupCarve\Carve\Extension\FrontmatterExtension;
 use MarkupCarve\Carve\Extension\HeadingReferenceExtension;
 use MarkupCarve\Carve\Extension\MentionsExtension;
@@ -27,8 +28,10 @@ use MarkupCarve\Carve\Extension\StaticRenderExtensionInterface;
 use MarkupCarve\Carve\Extension\WikilinksExtension;
 use MarkupCarve\Carve\Filter\ProfileFilter;
 use MarkupCarve\Carve\Lint\SourceLinter;
+use MarkupCarve\Carve\Node\Block\Comment;
 use MarkupCarve\Carve\Node\Document;
 use MarkupCarve\Carve\Parser\BlockParser;
+use MarkupCarve\Carve\Parser\TransparentPlacement;
 use MarkupCarve\Carve\Performance\BorrowedExtensionPlan;
 use MarkupCarve\Carve\Performance\BorrowedHtmlLayout;
 use MarkupCarve\Carve\Performance\HtmlOutput;
@@ -54,6 +57,7 @@ use MarkupCarve\Carve\Renderer\StaticRenderExtensionsInterface;
 use MarkupCarve\Carve\Transform\RenderAwareTransformerInterface;
 use MarkupCarve\Carve\Transform\TransformerInterface;
 use MarkupCarve\Carve\Util\CycleCollection;
+use MarkupCarve\Carve\Util\StringUtil;
 use RuntimeException;
 use WeakMap;
 
@@ -84,7 +88,7 @@ class CarveConverter
      *
      * @var string
      */
-    public const LIB_VERSION = '0.1.16';
+    public const LIB_VERSION = '0.1.17';
 
     protected BlockParser $parser;
 
@@ -196,7 +200,44 @@ class CarveConverter
             $renderer->setAlignTables($alignTables);
         }
 
-        return $renderer->render($converter->parse($source));
+        $document = $converter->parse($source);
+        $written = $renderer->render($document);
+        if (TransparentPlacement::hasErasedLines($document) && !self::readsBackErased($source, $written)) {
+            // No spelling the writer found keeps what the erased lines meant: keep the author's (carve#5012).
+            $authored = str_replace(["\r\n", "\r", "\0"], ["\n", "\n", "\u{FFFD}"], StringUtil::toValidUtf8($source));
+            if (str_starts_with($authored, "\u{FEFF}")) {
+                $authored = substr($authored, 3);
+            }
+
+            return str_ends_with($authored, "\n") ? $authored : $authored . "\n";
+        }
+
+        return $written;
+    }
+
+    /**
+     * Whether the written source renders the same and keeps the same comments as the authored one.
+     */
+    private static function readsBackErased(string $source, string $written): bool
+    {
+        $html = self::create();
+        $comments = static function (string $carve): array {
+            $found = [];
+            $stack = [(new BlockParser())->parse($carve)];
+            while ($stack !== []) {
+                $node = array_pop($stack);
+                if ($node instanceof Comment) {
+                    $found[] = $node->getContent();
+                }
+                foreach (array_reverse($node->getChildren()) as $child) {
+                    $stack[] = $child;
+                }
+            }
+
+            return $found;
+        };
+
+        return $html->convert($source) === $html->convert($written) && $comments($source) === $comments($written);
     }
 
     /**
@@ -506,16 +547,23 @@ class CarveConverter
             if ($attempt !== null) {
                 BorrowedExtensionPlan::commit($this->extensions, $attempt['headings']);
 
-                return $attempt['html'];
+                return $this->withoutHtmlDocumentTerminator($attempt['html']);
             }
         }
 
         $this->conversionSource = $djot;
         try {
-            return $this->render($this->parse($djot));
+            return $this->withoutHtmlDocumentTerminator($this->render($this->parse($djot)));
         } finally {
             $this->conversionSource = null;
         }
+    }
+
+    private function withoutHtmlDocumentTerminator(string $html): string
+    {
+        return $this->renderer instanceof HtmlRenderer && str_ends_with($html, "\n")
+            ? substr($html, 0, -1)
+            : $html;
     }
 
     /**
@@ -562,6 +610,10 @@ class CarveConverter
         $dangling = $this->renderer instanceof MarkdownRenderer && !$this->renderer->isRoundTripMode()
             ? $this->parser->getUnattachedBlockAttributes() : [];
         $rendered = $this->renderWithReport($document, false, $maxRenderLosses);
+        $value = $this->withoutHtmlDocumentTerminator($rendered->value);
+        if ($value !== $rendered->value) {
+            $rendered = new RenderResult($value, $rendered->losses, $rendered->totalLosses, $rendered->truncated, $rendered->lossCounts);
+        }
         if ($dangling === []) {
             if ($strictLosses && $rendered->totalLosses > 0) {
                 throw new RenderLossException($rendered);
@@ -795,6 +847,11 @@ class CarveConverter
         foreach ($this->extensions as $extension) {
             if ($extension instanceof BeforeRenderExtensionInterface) {
                 $document = $extension->beforeRender($document, $context);
+            }
+        }
+        foreach ($this->extensions as $extension) {
+            if ($extension instanceof FinalRenderDocumentObserverInterface) {
+                $extension->observeFinalRenderDocument($document);
             }
         }
 

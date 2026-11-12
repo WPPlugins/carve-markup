@@ -20,6 +20,7 @@ class ReferenceDefinition
      *   no definition line to reproduce, so the authored `[text][]` form is the
      *   only record of what the author wrote.
      * @param string|null $rawLabel authored label spelling for canonical output
+     * @param array<string, string> $lastSpellings lowercase name => spelling written last
      */
     public function __construct(
         /**
@@ -46,6 +47,10 @@ class ReferenceDefinition
          * @readonly
          */
         public ?string $rawLabel = null,
+        /**
+         * @readonly
+         */
+        public array $lastSpellings = [],
     ) {
     }
 }

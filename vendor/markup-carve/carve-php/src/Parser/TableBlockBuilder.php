@@ -219,14 +219,15 @@ final class TableBlockBuilder
             $continuationLines = 0;
             $baseChunkCounts = array_map(\Closure::fromCallable('count'), $cellSourceChunks);
             $baseCells = $mergedCells;
+            $rowWidth = count($baseCells);
+            /** @var array<int, array{int, \MarkupCarve\Carve\Ast\SourceSpan|null}> $appendedCells continuation line, pipe */
+            $appendedCells = [];
             // Check for continuation rows (lines starting with +)
             while ($i < $count && str_starts_with($lines[$i], '+') && ($this->getTableParser)()->isContinuationRow($lines[$i])) {
                 $cellAccumulator ??= new TableCellAccumulator(($this->getTableParser)(), $mergedCells);
                 $openRuns = $cellAccumulator->openDelimiters();
                 $continuationCells = ($this->getTableParser)()->parseContinuationCells($lines[$i], $openRuns);
-                // A continuation joins the row above by column. A cell past
-                // that row's width has no column to join and cannot add one.
-                $continuationCells = array_slice($continuationCells, 0, count($baseCells));
+                $continuationCells = $this->appendContinuationSlots($continuationCells, $rowWidth, $appendedCells, $i, $lines[$i], $openRuns, $continuationLines + 1);
                 foreach ($this->continuationCellSourceChunks($i, $lines[$i], $openRuns) as $idx => $chunks) {
                     if ($chunks === []) {
                         continue;
@@ -305,8 +306,8 @@ final class TableBlockBuilder
             // recorded here so it stays invisible to the header-row check and
             // to column-origin tracking below, exactly as it was before it had
             // a cell of its own.
-            $resolved = $this->callResolveRowSpans($mergedCellsWithAttrs, $columnOrigin);
-            $processedCells = $resolved['cells'];
+            $resolved = $this->callResolveRowSpans(array_diff_key($mergedCellsWithAttrs, $appendedCells), $columnOrigin);
+            $processedCells = array_merge($resolved['cells'], self::appendedCellData(array_intersect_key($mergedCellsWithAttrs, $appendedCells)));
             $consumedRowspanColumns = $resolved['consumedRowspanColumns'];
             $consumedColspanColumns = $resolved['consumedColspanColumns'];
             $consumedColumnSet = array_flip(array_merge($consumedRowspanColumns, $consumedColspanColumns));
@@ -325,8 +326,9 @@ final class TableBlockBuilder
             // WAS empty and this defaulted correctly. `$examinedAny` restores
             // that: no examined cell means this is never a Carve header row.
             $examinedAny = false;
+            $sawHeader = false;
             foreach ($processedCells as $cellData) {
-                if (isset($consumedColumnSet[$cellData['gridColumn']])) {
+                if (isset($consumedColumnSet[$cellData['gridColumn']]) || isset($appendedCells[$cellData['gridColumn']])) {
                     // A placeholder consumed by another cell's span was never
                     // its own entry before it got a cell of its own; it still
                     // is not examined here (carve-js parity).
@@ -334,15 +336,21 @@ final class TableBlockBuilder
                 }
                 $examinedAny = true;
                 $content = $cellData['content'];
-                // An empty span cell (a `<`/`^` that became its own slot) is
-                // never a `|=` header cell. A cell carrying an attribute block
-                // now can be: PART 9 §5 T10 puts the block AFTER the marker
-                // run, so `|={.total} Total |` is a header cell and the row it
-                // sits in is a Carve all-header row. The marker the split
-                // already stripped is what decides it.
+                // T9: an orphan placeholder takes its row's kind, and a
+                // header-kind one (`|= ^ |`) is a header cell itself.
+                if ($cellData['isEmpty']) {
+                    $sawHeader = $sawHeader || str_starts_with($cellData['marker'], '=');
+
+                    continue;
+                }
+                $sawHeader = true;
+                // A cell carrying an attribute block can be a header cell:
+                // PART 9 §5 T10 puts the block AFTER the marker run, so
+                // `|={.total} Total |` is a header cell and the row it sits in
+                // is a Carve all-header row. The marker the split already
+                // stripped is what decides it.
                 if (
-                    $cellData['isEmpty']
-                    || ($cellData['attributes'] !== ''
+                    ($cellData['attributes'] !== '' || $cellData['marker'] !== ''
                         ? !str_starts_with($cellData['marker'], '=')
                         : !(str_starts_with($content, '=')
                             && ($this->getTableParser)()->cellMarkerRunLength($content) > 0))
@@ -352,9 +360,14 @@ final class TableBlockBuilder
                     break;
                 }
             }
-            if (!$examinedAny) {
+            if (!$examinedAny || !$sawHeader) {
                 $isHeaderRow = false;
             }
+            // A cell a `+` line appends takes the kind every cell of the row
+            // line has, a `<` read as the cell it extends (T5, T6); a data one
+            // keeps the row out of the head-row run (T9).
+            $appendedHeader = $appendedCells === [] || $this->rowLineIsAllHeaders($processedCells, $appendedCells);
+            $isHeaderRow = $isHeaderRow && $appendedHeader;
 
             // Parse regular row
             $row = new TableRow($isHeaderRow);
@@ -392,14 +405,7 @@ final class TableBlockBuilder
                     // column's alignment -- the Carve header marker first, then the
                     // GFM separator alignment -- so an empty span cell lines up with
                     // the real cells in its column (carve-js parity).
-                    $alignment = $columnAligns[$col]
-                        ?? $alignments[$col]
-                        ?? TableCell::ALIGN_DEFAULT;
-                    // The alignment here is the COLUMN's, taken so the empty
-                    // cell lines up; the cell carries no marker of its own, so
-                    // it is not explicit.
-                    $cell = new TableCell(false, $alignment, 1, $colspan, null, false);
-                    $cell->setSpanMarker($cellData['spanMarker']);
+                    $cell = $this->placeholderCell($cellData, $isHeaderRow, $colspan, $columnAligns, $columnValigns, $alignments);
                     // The marker character occupies a real slice of this line,
                     // so the cell gets a position the same way an ordinary cell
                     // does (carve-php#510).
@@ -423,6 +429,14 @@ final class TableBlockBuilder
                     continue;
                 }
 
+                if (isset($appendedCells[$col])) {
+                    $cell = $this->appendedCell($cellData, $appendedCells[$col], $appendedHeader, $columnAligns[$col] ?? $alignments[$col] ?? TableCell::ALIGN_DEFAULT, $baseLineForRow, $cellWraps[$col] ?? []);
+                    $row->appendChild($cell);
+                    $rowCellData[] = ['cell' => $cell, 'colPosition' => $col];
+
+                    continue;
+                }
+
                 // Parse the tight alignment/header marker. A header row fixes
                 // per-column alignment; a cell's own marker overrides it; a djot
                 // separator row is the final fallback.
@@ -432,7 +446,7 @@ final class TableBlockBuilder
                 // block (PART 9 §5 T10), never from what follows it: everything
                 // after the block is content, which is what keeps the `<` in
                 // `|{#x}< content |` literal and the `=` in `|{#x}=R|` text.
-                $attributed = $cellData['attributes'] !== '';
+                $attributed = $cellData['attributes'] !== '' || $cellData['marker'] !== '';
                 $marker = $this->callParseTableCellMarker($attributed ? $cellData['marker'] : $cellData['content'], $attributed);
                 if ($attributed) {
                     $marker['content'] = $cellData['content'];
@@ -626,6 +640,77 @@ final class TableBlockBuilder
     }
 
     /**
+     * A placeholder cell. An alignment-only block (`|{<} < |`) is its own and,
+     * in a head row, sets its column's default.
+     *
+     * @param array{marker: string, gridColumn: int, spanMarker: string|null} $cellData
+     * @param bool $isHeaderRow
+     * @param int<1, max>|int $colspan
+     * @param array<int, string|null> $columnAligns
+     * @param array<int, string|null> $columnValigns
+     * @param array<int, string> $alignments
+     */
+    private function placeholderCell(
+        array $cellData,
+        bool $isHeaderRow,
+        int $colspan,
+        array &$columnAligns,
+        array &$columnValigns,
+        array $alignments,
+    ): TableCell {
+        $col = $cellData['gridColumn'];
+        $own = $this->callParseTableCellMarker($cellData['marker'], true);
+        if ($isHeaderRow && $own['align'] !== null) {
+            $columnAligns[$col] = $own['align'];
+        }
+        if ($isHeaderRow && $own['valign'] !== null) {
+            $columnValigns[$col] = $own['valign'];
+        }
+        $alignment = $own['align'] ?? $columnAligns[$col] ?? $alignments[$col] ?? TableCell::ALIGN_DEFAULT;
+        $cell = new TableCell($own['header'], $alignment, 1, $colspan, null, $own['align'] !== null);
+        if ($own['valign'] !== null) {
+            $cell->setVerticalAlignment($own['valign']);
+        } elseif (isset($columnValigns[$col])) {
+            $cell->setVerticalAlignment($columnValigns[$col], false);
+        }
+        $cell->setSpanMarker($cellData['spanMarker']);
+
+        return $cell;
+    }
+
+    /**
+     * Whether every cell of the row line is a header cell, a `<` read as the
+     * cell it extends (T5): the kind a cell a `+` line appends takes (T6).
+     *
+     * @param array<array{content: string, attributes: string, marker: string, gridColumn: int, spanMarker: string|null}> $processedCells
+     * @param array<int, mixed> $appendedCells
+     */
+    private function rowLineIsAllHeaders(array $processedCells, array $appendedCells): bool
+    {
+        $previous = false;
+        foreach ($processedCells as $cellData) {
+            if (isset($appendedCells[$cellData['gridColumn']])) {
+                continue;
+            }
+            if ($cellData['spanMarker'] !== null) {
+                $previous = $cellData['spanMarker'] === '<' && $cellData['gridColumn'] > 0
+                    ? $previous
+                    : str_starts_with($cellData['marker'], '=');
+            } else {
+                $content = $cellData['content'];
+                $previous = $cellData['attributes'] !== '' || $cellData['marker'] !== ''
+                    ? str_starts_with($cellData['marker'], '=')
+                    : str_starts_with($content, '=') && ($this->getTableParser)()->cellMarkerRunLength($content) > 0;
+            }
+            if (!$previous) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * @param \MarkupCarve\Carve\Node\Block\Table $table
      * @param array<int, string> $delimiterAlignments
      */
@@ -650,7 +735,7 @@ final class TableBlockBuilder
                 continue;
             }
             foreach ($row->getChildren() as $column => $cell) {
-                if (!$cell instanceof TableCell || !$cell->isHeader()) {
+                if (!$cell instanceof TableCell || (!$cell->isHeader() && $cell->getSpanMarker() === null)) {
                     continue;
                 }
                 if ($cell->hasExplicitAlignment()) {
@@ -678,6 +763,87 @@ final class TableBlockBuilder
                 }
             }
         }
+    }
+
+    /**
+     * Text past the row's last column is a new cell of the row, and a skipped
+     * slot before it an empty one; a trailing empty slot adds nothing (T6).
+     *
+     * @param array<string> $continuationCells
+     * @param int $rowWidth Grows to cover the appended cells.
+     * @param array<int, array{int, \MarkupCarve\Carve\Ast\SourceSpan|null}> $appendedCells Continuation line and pipe, by column.
+     * @param int $index
+     * @param string $line
+     * @param array<int, int> $openRuns
+     * @param int $continuationLine
+     *
+     * @return array<string>
+     */
+    private function appendContinuationSlots(
+        array $continuationCells,
+        int &$rowWidth,
+        array &$appendedCells,
+        int $index,
+        string $line,
+        array $openRuns,
+        int $continuationLine,
+    ): array {
+        $lastSlot = $rowWidth - 1;
+        foreach ($continuationCells as $idx => $continuationCell) {
+            if ($idx > $lastSlot && trim($continuationCell, ' ') !== '') {
+                $lastSlot = $idx;
+            }
+        }
+        if ($lastSlot >= $rowWidth) {
+            $pipes = $this->source->continuationSlotPipeSpans($index, $line, $openRuns);
+            for ($idx = $rowWidth; $idx <= $lastSlot; $idx++) {
+                $appendedCells[$idx] = [$continuationLine, $pipes[$idx] ?? null];
+            }
+            $rowWidth = $lastSlot + 1;
+        }
+
+        return array_slice($continuationCells, 0, $lastSlot + 1);
+    }
+
+    /**
+     * An appended cell is text, never a span or alignment marker.
+     *
+     * @param array<int, array{content: string, attributes: string, marker: string, offset: int|null, cellOffset: int|null, rawLength: int|null, raw: string|null, verbatim: bool, sourceChunks: list<array{int, int, string}>}> $cells
+     *
+     * @return list<array{content: string, attributes: string, marker: string, colspan: int<1, max>, gridColumn: int, isEmpty: bool, spanMarker: string|null, offset: int|null, cellOffset: int|null, rawLength: int|null, raw: string|null, verbatim: bool, sourceChunks: list<array{int, int, string}>}>
+     */
+    private static function appendedCellData(array $cells): array
+    {
+        $data = [];
+        foreach ($cells as $col => $cell) {
+            $data[] = array_merge($cell, ['colspan' => 1, 'gridColumn' => $col, 'isEmpty' => false, 'spanMarker' => null, 'verbatim' => false]);
+        }
+
+        return $data;
+    }
+
+    /**
+     * A cell a `+` line appended: literal text that opens with the cell_wrap of its line.
+     *
+     * @param array{content: string, attributes: string, marker: string, colspan: int<1, max>, gridColumn: int, isEmpty: bool, spanMarker: string|null, offset: int|null, cellOffset?: int|null, rawLength: int|null, raw: string|null, verbatim: bool, sourceChunks: list<array{int, int, string}>} $cellData
+     * @param array{int, \MarkupCarve\Carve\Ast\SourceSpan|null} $appended
+     * @param bool $header
+     * @param string $alignment
+     * @param int $baseLineForRow
+     * @param array<int, int> $wraps
+     */
+    private function appendedCell(array $cellData, array $appended, bool $header, string $alignment, int $baseLineForRow, array $wraps): TableCell
+    {
+        $cell = new TableCell($header, $alignment, 1, 1, null, false);
+        $trimmedContent = trim($cellData['content'], ' ');
+        $this->fillCellContent($cell, $cellData, $baseLineForRow, $trimmedContent, $this->contentWraps($cellData['content'], $trimmedContent, $wraps));
+        $wrap = new CellWrap($appended[0]);
+        $wrap->setPos($appended[1]);
+        $cell->prependChild($wrap);
+        $cell->setPos(null);
+        $this->state->session->unplaceableNodeIds[spl_object_id($cell)] = true;
+
+        return $cell;
     }
 
     /**
@@ -741,7 +907,7 @@ final class TableBlockBuilder
         $cellTextSpan = $this->cellContentSpan($baseLineForRow, $cellData, $trimmedContent);
         if ($wraps !== []) {
             ($this->getInlineParser)()->parseTableCell($cell, $trimmedContent, $baseLineForRow, $cellMap, $wraps);
-            $this->placeCellWraps($cell, $cellData['sourceChunks']);
+            $this->placeCellWraps($cell, $cellData['sourceChunks'], $baseSourceLine);
             $cell->setPos($joined ? null : ($cellSpan ?? ($cellMap?->spanFor(0, $trimmedContent))));
 
             return;
@@ -756,7 +922,7 @@ final class TableBlockBuilder
             $text->setPos($cellMap?->spanFor(0, $trimmedContent) ?? $cellTextSpan);
             $cell->appendChild($text);
         } else {
-            ($this->getInlineParser)()->parse($cell, $trimmedContent, $baseLineForRow, sourceMap: $cellMap);
+            ($this->getInlineParser)()->parseTableCell($cell, $trimmedContent, $baseLineForRow, $cellMap);
         }
         // Prefer the measured extent: it covers the cell even when its
         // text was rewritten (an escaped pipe), where a text lookup
@@ -770,8 +936,9 @@ final class TableBlockBuilder
      *
      * @param \MarkupCarve\Carve\Node\Block\TableCell $cell
      * @param list<array{int, int, string}> $chunks
+     * @param int $baseSourceLine
      */
-    private function placeCellWraps(TableCell $cell, array $chunks): void
+    private function placeCellWraps(TableCell $cell, array $chunks, int $baseSourceLine): void
     {
         $wraps = [];
         $walk = static function (Node $node) use (&$walk, &$wraps): void {
@@ -783,12 +950,32 @@ final class TableBlockBuilder
             }
         };
         $walk($cell);
-        if ($wraps === [] || count($wraps) !== count($chunks) - 1) {
+        if ($wraps === [] || count($chunks) < 2) {
             return;
         }
-        foreach ($wraps as $k => $wrap) {
-            [$line, $column] = $chunks[$k + 1];
-            $wrap->setPos($this->source->cellWrapSpan($line, $column, $chunks[$k][0] === $line));
+        if (count($wraps) === count($chunks) - 1) {
+            foreach ($wraps as $k => $wrap) {
+                [$line, $column] = $chunks[$k + 1];
+                $wrap->setPos($this->source->cellWrapSpan($line, $column, $chunks[$k][0] === $line));
+            }
+
+            return;
+        }
+        $next = 1;
+        foreach ($wraps as $wrap) {
+            // An intervening join may have become code-span metadata rather
+            // than an inline wrap. Match the surviving wrap's continuation
+            // line instead of requiring one node for every source chunk.
+            $wantedLine = $baseSourceLine + $wrap->getLine();
+            while (isset($chunks[$next]) && $chunks[$next][0] < $wantedLine) {
+                $next++;
+            }
+            if (!isset($chunks[$next]) || $chunks[$next][0] !== $wantedLine) {
+                continue;
+            }
+            [$line, $column] = $chunks[$next];
+            $wrap->setPos($this->source->cellWrapSpan($line, $column, $chunks[$next - 1][0] === $line));
+            $next++;
         }
     }
 
@@ -843,7 +1030,7 @@ final class TableBlockBuilder
             $cells[] = [
                 'content' => $isEmpty ? '' : $cellData['content'],
                 'attributes' => $isEmpty ? '' : $cellData['attributes'],
-                'marker' => $isEmpty ? '' : $cellData['marker'],
+                'marker' => $cellData['marker'],
                 'colspan' => max(1, $width),
                 'gridColumn' => $col,
                 'isEmpty' => $isEmpty,

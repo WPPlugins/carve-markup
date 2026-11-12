@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\ProseMirror;
 
+use Closure;
 use MarkupCarve\Carve\Extension\Frontmatter;
 use MarkupCarve\Carve\Node\Block\AbbreviationDefinition;
 use MarkupCarve\Carve\Node\Block\BlockExtension;
@@ -21,6 +22,7 @@ use MarkupCarve\Carve\Node\Block\Heading;
 use MarkupCarve\Carve\Node\Block\LinkReferenceDefinition;
 use MarkupCarve\Carve\Node\Block\ListBlock;
 use MarkupCarve\Carve\Node\Block\ListItem;
+use MarkupCarve\Carve\Node\Block\Paragraph;
 use MarkupCarve\Carve\Node\Block\RawBlock;
 use MarkupCarve\Carve\Node\Block\Table;
 use MarkupCarve\Carve\Node\Block\TableCell;
@@ -56,6 +58,7 @@ use MarkupCarve\Carve\Node\Inline\Symbol;
 use MarkupCarve\Carve\Node\Inline\Text;
 use MarkupCarve\Carve\Node\Inline\UnresolvedReference;
 use MarkupCarve\Carve\Node\Node;
+use MarkupCarve\Carve\Renderer\HtmlRenderer;
 use MarkupCarve\Carve\Renderer\TableSpanGrid;
 use MarkupCarve\Carve\Renderer\Utility\QuotedSlotEscaper;
 
@@ -107,6 +110,45 @@ class ProseMirrorRenderer
      */
     protected array $degraded = [];
 
+    private bool $sourcePositions = false;
+
+    /**
+     * Write each block's source position as `carvePos`. Off by default, as in
+     * carve-grammars; turn it on when the document goes back through the Carve
+     * writer, which places collected definitions by these positions.
+     */
+    public function withSourcePositions(bool $enabled = true): static
+    {
+        $this->sourcePositions = $enabled;
+
+        return $this;
+    }
+
+    /**
+     * @var array<int, array{0: \Closure(\MarkupCarve\Carve\Node\Node): bool, 1: \Closure(\MarkupCarve\Carve\Node\Node, \Closure(): array<int, array<string, mixed>>): (array<string, mixed>|null)}>
+     */
+    private array $factories = [];
+
+    /**
+     * Render an application's own nodes, the counterpart of
+     * `ProseMirrorToCarve::register()`.
+     *
+     * `$matches` picks the node, usually by class and attributes, because an
+     * application node arrives as an ordinary span, div or paragraph. `$render`
+     * returns the ProseMirror node, or null to leave it out; its second argument
+     * renders the node's children. The first matching registration wins, and a
+     * matched node is never reported in `droppedTypes()` or `degradedTypes()`.
+     *
+     * @param \Closure(\MarkupCarve\Carve\Node\Node): bool $matches
+     * @param \Closure(\MarkupCarve\Carve\Node\Node, \Closure(): array<int, array<string, mixed>>): (array<string, mixed>|null) $render
+     */
+    public function register(Closure $matches, Closure $render): static
+    {
+        $this->factories[] = [$matches, $render];
+
+        return $this;
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -118,7 +160,7 @@ class ProseMirrorRenderer
         $this->referenceDefinitionAttributes = [];
         foreach ($document->getChildren() as $child) {
             if ($child instanceof LinkReferenceDefinition && $child->getAttributes() !== []) {
-                $line = '[' . $child->getLabel() . ']: ' . $child->getHref();
+                $line = '[' . $child->getLabel() . ']: ' . $this->blankDenied($child->getHref());
                 if ($child->getTitle() !== null) {
                     $line .= ' "' . $child->getTitle() . '"';
                 }
@@ -166,6 +208,39 @@ class ProseMirrorRenderer
     }
 
     /**
+     * @return \Closure(\MarkupCarve\Carve\Node\Node, \Closure(): array<int, array<string, mixed>>): (array<string, mixed>|null)|null
+     */
+    private function factoryFor(Node $node): ?Closure
+    {
+        foreach ($this->factories as [$matches, $render]) {
+            if ($matches($node)) {
+                return $render;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * A registered node's children: blocks when it holds blocks, inline
+     * content otherwise.
+     *
+     * @param \MarkupCarve\Carve\Node\Node $node
+     * @param array<int, array<string, mixed>> $marks
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function renderChildren(Node $node, array $marks): array
+    {
+        $children = $node->getChildren();
+        if ($children !== [] && $children[0] instanceof BlockNode) {
+            return array_values($this->renderBlocks($children));
+        }
+
+        return array_values($this->renderInlines($children, $marks));
+    }
+
+    /**
      * @param array<\MarkupCarve\Carve\Node\Node> $nodes
      *
      * @return array<int, array<string, mixed>>
@@ -188,6 +263,11 @@ class ProseMirrorRenderer
      */
     protected function renderBlock(Node $node): ?array
     {
+        $factory = $this->factoryFor($node);
+        if ($factory !== null) {
+            return $factory($node, fn (): array => $this->renderChildren($node, []));
+        }
+
         $type = $node->getType();
         $this->noteUnrepresentableState($node);
 
@@ -199,7 +279,7 @@ class ProseMirrorRenderer
                 return null;
             }
             $section = ['type' => 'carveSection', 'content' => $children];
-            if ($node->getPos() !== null) {
+            if ($this->sourcePositions && $node->getPos() !== null) {
                 $section['attrs'] = ['carvePos' => $node->getPos()->toWireArray()];
             }
             if ($node->getAttributes() !== []) {
@@ -207,6 +287,24 @@ class ProseMirrorRenderer
             }
 
             return $section;
+        }
+
+        // A promoted image's attribute line crosses on a paragraph around it,
+        // the shape of the AST (CARVE-P12-043).
+        if ($node instanceof Image && $node->getBlockAttributeSplit() !== null) {
+            $split = $node->getBlockAttributeSplit();
+            $line = new Paragraph();
+            $line->setAttributesWithOrder($split['block'], $split['blockOrder']);
+            $image = clone $node;
+            foreach (array_keys($image->getAttributeEntries()) as $key) {
+                $image->removeAttribute((string)$key);
+            }
+            $image->setAttributeOrder([]);
+            $image->setAttributesWithOrder($split['own'], $split['ownOrder']);
+            $wrapper = ['type' => 'paragraph', 'attrs' => $this->attributesFor($line)];
+            $wrapper['content'] = $this->renderInlines([$image], []);
+
+            return $wrapper;
         }
 
         $name = $this->proseMirrorName($node);
@@ -445,6 +543,16 @@ class ProseMirrorRenderer
                 continue;
             }
 
+            $factory = $this->factoryFor($node);
+            if ($factory !== null) {
+                $rendered = $factory($node, fn (): array => $this->renderChildren($node, $marks));
+                if ($rendered !== null) {
+                    $out[] = $rendered;
+                }
+
+                continue;
+            }
+
             $type = $node->getType();
             $this->noteUnrepresentableState($node);
 
@@ -651,6 +759,11 @@ class ProseMirrorRenderer
     {
         $previous = null;
         foreach ($nodes as $node) {
+            if ($this->factoryFor($node) !== null) {
+                $previous = null;
+
+                continue;
+            }
             if (
                 $previous !== null
                 && SchemaMap::isMark($node->getType())
@@ -767,7 +880,7 @@ class ProseMirrorRenderer
     {
         $attrs = [];
 
-        if ($node instanceof BlockNode && $node->getPos() !== null) {
+        if ($this->sourcePositions && $node instanceof BlockNode && $node->getPos() !== null) {
             $attrs['carvePos'] = $node->getPos()->toWireArray();
         }
 
@@ -839,7 +952,7 @@ class ProseMirrorRenderer
                 $attrs['verticalAlignment'] = $node->getVerticalAlignment();
             }
         } elseif ($node instanceof Image) {
-            $attrs['src'] = $node->getSource();
+            $attrs['src'] = $this->blankDenied($node->getSource());
             $attrs['alt'] = $node->getAlt();
             // An empty title is not the same as no title - corpus 108 pins that
             // `[x](u "")` keeps `title=""`.
@@ -859,7 +972,7 @@ class ProseMirrorRenderer
         } elseif ($node instanceof Mention) {
             // Mention extends Link, so this must come first or the Link branch
             // swallows it and the css class never reaches the editor.
-            $attrs['href'] = $node->getDestination();
+            $attrs['href'] = $this->blankDenied($node->getDestination());
             $attrs['cssClass'] = $node->getCssClass();
         } elseif ($node instanceof Link) {
             $this->appendLinkAttributes($node, $attrs);
@@ -903,7 +1016,7 @@ class ProseMirrorRenderer
             // against, so carrying it is what lets that reference keep its
             // spelling (see the Link branch above).
             $attrs['label'] = $node->getLabel();
-            $attrs['href'] = $node->getHref();
+            $attrs['href'] = $this->blankDenied($node->getHref());
             if ($node->getTitle() !== null) {
                 $attrs['title'] = $node->getTitle();
             }
@@ -1040,7 +1153,7 @@ class ProseMirrorRenderer
      */
     private function appendLinkAttributes(Link $node, array &$attrs): void
     {
-        $attrs['href'] = $node->getDestination();
+        $attrs['href'] = $this->blankDenied($node->getDestination());
         if ($node->getTitle() !== null) {
             $attrs['title'] = $node->getTitle();
         }
@@ -1164,6 +1277,28 @@ class ProseMirrorRenderer
     }
 
     /**
+     * Blank a denied destination with the HTML target's own probe: the editor
+     * resolves this URL when it renders the mark (PART 9 section 25).
+     */
+    private function blankDenied(?string $url): ?string
+    {
+        if ($url === null) {
+            return null;
+        }
+        $blanked = HtmlRenderer::blankDangerousScheme($url);
+        if ($blanked !== $url) {
+            $this->recordDestinationDenied();
+        }
+
+        return $blanked;
+    }
+
+    private function recordDestinationDenied(): void
+    {
+        $this->dropped['destination-denied'] = 'a denied URL scheme is blanked, as the HTML target blanks it';
+    }
+
+    /**
      * @return array<string, mixed>
      */
     private function authoredAttributesFor(Node $node): array
@@ -1184,6 +1319,9 @@ class ProseMirrorRenderer
                 $attrs['title'] = $value;
             } elseif ($key === 'id' || $key === 'class') {
                 $attrs[$key] = $key === 'class' ? $node->getClassEntries() : $value;
+            } elseif (HtmlRenderer::attributeValueHasDeniedScheme((string)$key, $value)) {
+                $keyValues[$key] = '';
+                $this->recordDestinationDenied();
             } else {
                 $keyValues[$key] = $value;
             }
@@ -1288,6 +1426,10 @@ class ProseMirrorRenderer
                         : 'class="' . QuotedSlotEscaper::escape($class) . '"';
                 }
             } else {
+                if (HtmlRenderer::attributeValueHasDeniedScheme((string)$key, (string)$value)) {
+                    $value = '';
+                    $this->recordDestinationDenied();
+                }
                 $parts[] = preg_match('/^[A-Za-z0-9_-]+$/', (string)$value) === 1
                     ? $key . '=' . $value
                     : $key . '="' . QuotedSlotEscaper::escape((string)$value) . '"';

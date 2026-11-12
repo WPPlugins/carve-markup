@@ -7,6 +7,7 @@ namespace MarkupCarve\Carve\Converter\Markdown;
 use DOMDocument;
 use DOMNode;
 use MarkupCarve\Carve\CarveConverter;
+use MarkupCarve\Carve\Converter\HtmlAstBuilder;
 use MarkupCarve\Carve\Converter\MarkdownToCarve;
 use MarkupCarve\Carve\Converter\MigrationDiagnostic;
 use Throwable;
@@ -19,6 +20,11 @@ final class Assessment
     private array $diagnostics = [];
 
     private bool $complete = true;
+
+    /**
+     * Inline content read as image alt text: raw HTML stays literal.
+     */
+    private bool $plainText = false;
 
     /**
      * @var list<string>
@@ -81,6 +87,14 @@ final class Assessment
         return DestinationEncoding::href($destination);
     }
 
+    /**
+     * Whether the import drops this destination (carve#6010), read as Markdown reads it: escapes and entities decoded.
+     */
+    private static function denied(string $destination): bool
+    {
+        return HtmlAstBuilder::hasDeniedScheme(html_entity_decode($destination, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    }
+
     private static function decodeDestination(string $destination): string
     {
         return preg_replace('/\\\\([!"#$%&\'()*+,\\-.\/:;<=>?@\[\]\\\\^_`{|}~])/', '$1', $destination) ?? $destination;
@@ -130,10 +144,53 @@ final class Assessment
         return $cells;
     }
 
-    private function emit(string $construct, int $line, string $fidelity = 'preserved', ?string $code = null): void
+    /**
+     * Whether `$line` is a lazy continuation of the paragraph that ends `$body`.
+     * Conservative: a line that could open a block, or a body holding a fence,
+     * ends the quote here.
+     *
+     * @param array<string> $body
+     * @param string $line
+     */
+    private static function continuesLazily(array $body, string $line): bool
     {
-        $message = $construct === 'ordered-task' ? MarkdownToCarve::ORDERED_TASK_ITEM_UNSPELLABLE : 'Assessed Markdown ' . $construct . '.';
+        $blockStart = static fn (string $text): bool => preg_match('/^(?: {0,3}(?:[#>`~<]|[-+*][ \t]|\d+[.)][ \t]|\[[^\]]+\]:|[-*_=]+[ \t]*$|[-*_](?:[ \t]*[-*_]){2,}[ \t]*$)| {4}|\t)/', $text) === 1;
+        $last = $body === [] ? '' : $body[count($body) - 1];
+        if (trim($line) === '' || trim($last) === '' || $blockStart($line) || $blockStart($last)) {
+            return false;
+        }
+
+        return array_filter($body, static fn (string $text): bool => preg_match('/^ {0,3}(?:`{3,}|~{3,})/', $text) === 1) === [];
+    }
+
+    private function emit(string $construct, int $line, string $fidelity = 'preserved', ?string $code = null, ?string $message = null): void
+    {
+        $message ??= $construct === 'ordered-task' ? MarkdownToCarve::ORDERED_TASK_ITEM_UNSPELLABLE : 'Assessed Markdown ' . $construct . '.';
         $this->diagnostics[] = new MigrationDiagnostic($code ?? 'markdown-' . $construct, $message, $fidelity === 'dropped' ? 'warning' : 'info', $fidelity, 'exact', 'line:' . $line);
+    }
+
+    private function droppedSince(int $before): bool
+    {
+        foreach (array_slice($this->diagnostics, $before) as $row) {
+            if ($row->code === 'attribute-dropped') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * A dropped image keeps its alt as the import writes it: plain text, with no construct rows.
+     */
+    private function plainAlt(string $alt, int $line): string
+    {
+        [$diagnostics, $complete] = [$this->diagnostics, $this->complete];
+        $this->plainText = true;
+        $text = $this->inline($alt, $line, true);
+        [$this->diagnostics, $this->complete, $this->plainText] = [$diagnostics, $complete, false];
+
+        return self::escape(html_entity_decode(strip_tags($text), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
     }
 
     /**
@@ -191,6 +248,14 @@ final class Assessment
             } elseif (self::match('/^(!?)\[([^\]\n]*)\]\((<(?:\\\\.|[^<>\\\\\n])*>|(?:\\\\.|[^ ()\n]|\((?:\\\\.|[^()\n])*\))+)(?:[ \t]+"([^"\n]*)")?\)/', $text, $i, $m)) {
                 $rawDestination = str_starts_with($m[3], '<') ? substr($m[3], 1, -1) : $m[3];
                 $decodedDestination = self::decodeDestination($rawDestination);
+                // carve#6010: the import keeps only the content of a denied destination.
+                if (self::denied($decodedDestination)) {
+                    $this->emit('', $line, 'dropped', 'attribute-dropped', $m[1] === '!' ? DeniedDestinations::IMAGE : DeniedDestinations::LINK);
+                    $result .= $m[1] === '!' ? $this->plainAlt($m[2], $line) : $this->inline($m[2], $line, true, $tableCell);
+                    $i += strlen($m[0]);
+
+                    continue;
+                }
                 if (!preg_match('~^(https?://|mailto:|[./#])~', $decodedDestination) && preg_match('/^[A-Za-z][\w+.-]*:/', $decodedDestination)) {
                     $this->complete = false;
                 }
@@ -200,6 +265,13 @@ final class Assessment
                 $result .= $m[1] === '!' ? '<img src="' . self::escape($destination) . '" alt="' . self::escape($m[2]) . '"' . $title . '>' : '<a href="' . self::escape($destination) . '"' . $title . '>' . $this->inline($m[2], $line, true, $tableCell) . '</a>';
             } elseif (self::match('/^(!?)\[([^\]\n]+)\](?:\[([^\]\n]*)\])?/', $text, $i, $m) && isset($this->definitions[self::label(($m[3] ?? '') ?: $m[2])])) {
                 $definition = $this->definitions[self::label(($m[3] ?? '') ?: $m[2])];
+                if (self::denied($definition['destination'])) {
+                    // The definition's row covers every link that uses it.
+                    $result .= $m[1] === '!' ? $this->plainAlt($m[2], $line) : $this->inline($m[2], $line, true, $tableCell);
+                    $i += strlen($m[0]);
+
+                    continue;
+                }
                 $this->emit('reference-link', $line, 'normalized');
                 $destination = DestinationEncoding::href($definition['destination'], $tableCell);
                 $title = $definition['title'] === null ? '' : ' title="' . self::escape($definition['title']) . '"';
@@ -216,7 +288,14 @@ final class Assessment
                 $kind = $m[1] === '~~' ? 'strikethrough' : (strlen($m[1]) === 2 ? 'strong' : 'emphasis');
                 $this->emit($kind, $line);
                 $tag = $kind === 'strong' ? 'strong' : ($kind === 'emphasis' ? 'em' : 's');
-                $result .= '<' . $tag . '>' . $this->inline($m[2], $line, $linkLabel, $tableCell) . '</' . $tag . '>';
+                $before = count($this->diagnostics);
+                $body = $this->inline($m[2], $line, $linkLabel, $tableCell);
+                if ($body === '' && $this->droppedSince($before)) {
+                    // The import writes no wrapper a dropped destination emptied.
+                    array_splice($this->diagnostics, $before - 1, 1);
+                } else {
+                    $result .= '<' . $tag . '>' . $body . '</' . $tag . '>';
+                }
             } elseif (self::match('/^(?: {2,}|\\\\)\n/', $text, $i, $m)) {
                 $this->emit('hard-break', $line, 'normalized');
                 $result .= "<br>\n";
@@ -232,12 +311,12 @@ final class Assessment
                     $this->complete = false;
                 }
                 $this->emit('raw-html', $line, 'degraded', 'raw-preserved');
-                $result .= $m[0];
+                $result .= $this->plainText ? self::escape($m[0]) : $m[0];
             } elseif ($text[$i] === '[' && (strpos($text, ']', $i + 1) === false || self::match('~^\[[^\[\]\n]*<https?://[^<>\s]*\][^<>\s]*>~', $text, $i, $m))) {
                 $m = ['['];
                 $result .= '[';
             } else {
-                if (str_contains('*_`[\\<', $text[$i]) || self::match('~^(?:\~\~|www\.)~', $text, $i, $m) || (!$linkLabel && ($i === 0 || !preg_match('/[A-Za-z]/', $text[$i - 1])) && self::match('~^(?i:https?|ftp)://~', $text, $i, $m)) || (($i === 0 || !preg_match('/[\w.+-]/', $text[$i - 1])) && self::match('/^[\w.+-]+@[\w.-]+\.[A-Za-z]/', $text, $i, $m))) {
+                if (str_contains('*_`\\<', $text[$i]) || self::match('~^(?:\~\~|www\.)~', $text, $i, $m) || (!$linkLabel && ($i === 0 || !preg_match('/[A-Za-z]/', $text[$i - 1])) && self::match('~^(?i:https?|ftp)://~', $text, $i, $m)) || (($i === 0 || !preg_match('/[\w.+-]/', $text[$i - 1])) && self::match('/^[\w.+-]+@[\w.-]+\.[A-Za-z]/', $text, $i, $m))) {
                     $this->complete = false;
 
                     return $result . self::escape(substr($text, $i));
@@ -274,8 +353,9 @@ final class Assessment
      * @param list<string> $lines
      * @param int $depth
      * @param int $first
+     * @param bool $tightItem
      */
-    private function blocks(array $lines, int $first, int $depth = 0): string
+    private function blocks(array $lines, int $first, int $depth = 0, bool $tightItem = false): string
     {
         if ($depth > 64) {
             $this->complete = false;
@@ -291,8 +371,12 @@ final class Assessment
 
                 continue;
             }
-            if (preg_match('/^ {0,3}\[[^\]\n]+\]:[ \t]+(?:<(?:\\\\.|[^<>\\\\\n])*>|\S+)(?:[ \t]+"[^"\n]*")?[ \t]*$/', $line)) {
-                $this->emit('reference-definition', $n, 'normalized');
+            if (preg_match('/^ {0,3}\[([^\]\n]+)\]:[ \t]+(?:<(?:\\\\.|[^<>\\\\\n])*>|\S+)(?:[ \t]+"[^"\n]*")?[ \t]*$/', $line, $m)) {
+                if (self::denied($this->definitions[self::label($m[1])]['destination'] ?? '')) {
+                    $this->emit('', $n, 'dropped', 'attribute-dropped', DeniedDestinations::REFERENCE);
+                } else {
+                    $this->emit('reference-definition', $n, 'normalized');
+                }
                 $i++;
 
                 continue;
@@ -313,7 +397,7 @@ final class Assessment
                 if ($info !== '' && !preg_match('~^[A-Za-z0-9_+./-]+$~', $info)) {
                     $this->complete = false;
                 }
-                $html .= '<pre><code' . ($info === '' ? '' : ' class="language-' . self::escape($info) . '"') . '>' . self::escape(implode("\n", $body) . ($body === [] ? '' : "\n")) . "</code></pre>\n";
+                $html .= '<pre><code' . ($info === '' ? '' : ' class="' . (str_starts_with($info, 'language-') ? '' : 'language-') . self::escape($info) . '"') . '>' . self::escape(implode("\n", $body) . ($body === [] ? '' : "\n")) . "</code></pre>\n";
 
                 continue;
             }
@@ -334,7 +418,9 @@ final class Assessment
                 $body = trim(preg_replace('/[ \t]+#+[ \t]*$/', '', $m[2] ?? '') ?? '');
                 $this->emit('atx-heading', $n);
                 $level = strlen($m[1]);
-                $html .= '<h' . $level . '>' . $this->inline($body, $n) . '</h' . $level . ">\n";
+                $before = count($this->diagnostics);
+                $inline = $this->inline($body, $n);
+                $html .= '<h' . $level . '>' . ($this->droppedSince($before) ? trim($inline) : $inline) . '</h' . $level . ">\n";
                 $i++;
 
                 continue;
@@ -399,10 +485,24 @@ final class Assessment
             if (preg_match('/^ {0,3}>/', $line)) {
                 $body = [];
                 $start = $i;
-                while (
-                    $i < $count && preg_match('/^ {0,3}>/', $lines[$i])
-                ) {
-                    $body[] = preg_replace('/^ {0,3}> ?/', '', $lines[$i++]) ?? '';
+                while ($i < $count) {
+                    if (preg_match('/^ {0,3}>/', $lines[$i])) {
+                        $body[] = preg_replace('/^ {0,3}> ?/', '', $lines[$i++]) ?? '';
+                    } elseif (self::continuesLazily($body, $lines[$i])) {
+                        $body[] = $lines[$i++];
+                    } else {
+                        break;
+                    }
+                }
+                // The label may follow the marker after up to three spaces.
+                $labelLine = preg_replace('/^ {0,3}(?=\S)/', '', $body[0]) ?? $body[0];
+                $alert = $depth === 0 && !str_ends_with($body[0], '  ') && preg_match(GithubAlerts::LABEL, rtrim($labelLine), $label) === 1;
+                $kind = $alert && array_filter(array_slice($body, 1), static fn (string $text): bool => trim($text) !== '') !== [] ? GithubAlerts::KINDS[$label[1]] : null;
+                if ($kind !== null) {
+                    $this->emit('github-alert', $n, 'normalized');
+                    $html .= '<aside class="admonition ' . $kind . '" aria-label="' . ucfirst($kind) . "\">\n" . $this->blocks(array_slice($body, 1), $first + $start + 1, $depth + 1) . "</aside>\n";
+
+                    continue;
                 }
                 $this->emit('block-quote', $n);
                 $html .= "<blockquote>\n" . $this->blocks($body, $first + $start, $depth + 1) . "</blockquote>\n";
@@ -414,13 +514,66 @@ final class Assessment
                 $tag = $ordered ? 'ol' : 'ul';
                 $this->emit($ordered ? 'ordered-list' : 'bullet-list', $n);
                 $taskList = !$ordered && preg_match('/^\[([ xX])\][ \t]+/', $m[2]) === 1;
-                $html .= '<' . $tag . ($taskList ? ' class="task-list"' : '') . ($ordered && (int)$m[1] !== 1 ? ' start="' . (int)$m[1] . '"' : '') . ">\n";
+                $html .= '<' . $tag . ($taskList ? ' class="task-list"' : '') . ($ordered && (int)$m[1] !== 1 ? ' start="' . (int)$m[1] . '"' : '') . ($ordered && str_ends_with($m[1], ')') ? ' data-delim=")"' : '') . ">\n";
+                $items = [];
+                $loose = false;
+                $blankBefore = false;
+                $delimiter = '';
                 while (
-                    $i < $count && preg_match('/^ {0,3}([-+*]|\d{1,9}[.)])[ \t]+(.*)$/', $lines[$i], $m) && ctype_digit($m[1][0]) === $ordered
-                    && ($ordered || (preg_match('/^\[([ xX])\][ \t]+/', $m[2]) === 1) === $taskList)
+                    $i < $count && preg_match('/^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/', $lines[$i], $m) && ctype_digit($m[2][0]) === $ordered
+                    && ($items === [] || substr($m[2], -1) === $delimiter)
+                    && ($ordered || (preg_match('/^\[([ xX])\][ \t]+/', $m[4]) === 1) === $taskList)
                 ) {
-                    $this->emit('list-item', $first + $i);
-                    $body = $m[2];
+                    if (str_contains($m[3], "\t") || strlen($m[3]) > 4) {
+                        $this->complete = false;
+                    }
+                    $delimiter = substr($m[2], -1);
+                    $column = strlen($m[1] . $m[2] . $m[3]);
+                    $start = $i;
+                    $body = [$m[4]];
+                    for ($i++; $i < $count; $i++) {
+                        if (trim($lines[$i]) === '') {
+                            $body[] = '';
+                        } elseif (strspn($lines[$i], ' ') >= $column) {
+                            $body[] = substr($lines[$i], $column);
+                        } elseif (self::continuesLazily($body, $lines[$i])) {
+                            $body[] = $lines[$i];
+                        } else {
+                            break;
+                        }
+                    }
+                    $blank = false;
+                    // The marker line stays: an item may open with only spaces after its marker.
+                    while (isset($body[1]) && end($body) === '') {
+                        array_pop($body);
+                        $blank = true;
+                    }
+                    if (in_array('', $body, true)) {
+                        $loose = true;
+                    }
+                    $loose = $loose || $items !== [] && $blankBefore;
+                    $items[] = [$start, $body];
+                    $blankBefore = $blank;
+                }
+                $end = $i;
+                foreach ($items as [$start, $itemLines]) {
+                    $this->emit('list-item', $first + $start);
+                    if ($loose && !$taskList) {
+                        $html .= '<li>' . $this->blocks($itemLines, $first + $start, $depth + 1) . "</li>\n";
+
+                        continue;
+                    }
+                    if (count($itemLines) > 1 && !$taskList) {
+                        $html .= '<li>' . rtrim($this->blocks($itemLines, $first + $start, $depth + 1, true), "\n") . "</li>\n";
+
+                        continue;
+                    }
+                    if (count($itemLines) > 1 || $loose) {
+                        // A loose task item is not modeled.
+                        $this->complete = false;
+                    }
+                    $i = $start;
+                    $body = $itemLines[0];
                     if (preg_match('/^\[([ xX])\][ \t]+(.*)$/', $body, $task)) {
                         if ($ordered) {
                             if (preg_match('/^[ \t]*\d{1,9}[.)][ \t]+\[[ xX]\](?=[ \t])/', $this->sourceLines[$first + $i - 1] ?? '')) {
@@ -434,8 +587,8 @@ final class Assessment
                     } else {
                         $html .= '<li>' . $this->inline($body, $first + $i) . "</li>\n";
                     }
-                    $i++;
                 }
+                $i = $end;
                 if (!$ordered && $i < $count && preg_match('/^ {0,3}([-+*])[ \t]+(.*)$/', $lines[$i], $next) && (preg_match('/^\[([ xX])\][ \t]+/', $next[2]) === 1) !== $taskList) {
                     $this->complete = false;
                 }
@@ -444,6 +597,10 @@ final class Assessment
                 continue;
             }
             if (preg_match('/^ {0,3}<(?:div|table|script|style|pre|!--)(?:[\s>]|$)/i', $line)) {
+                if ($tightItem) {
+                    // Raw HTML block boundaries inside a tight item are not modeled.
+                    $this->complete = false;
+                }
                 $body = [];
                 while ($i < $count && trim($lines[$i]) !== '') {
                     $body[] = $lines[$i++];
@@ -462,15 +619,21 @@ final class Assessment
                 $body[] = $lines[$i++];
             }
             $this->emit('paragraph', $n);
-            foreach ($body as $text) {
-                if (str_contains($text, "\t")) {
-                    $this->complete = false;
-                }
-            }
             $before = count($this->diagnostics);
             $inline = $this->inline(trim(implode("\n", $body)), $n);
+            if ($this->droppedSince($before)) {
+                // The import trims what a dropped destination leaves at the edges, and writes no paragraph it emptied.
+                $inline = trim($inline);
+                // A surviving trailing hard break keeps its newline.
+                $inline .= str_ends_with($inline, '<br>') ? "\n" : '';
+                if ($inline === '') {
+                    array_splice($this->diagnostics, $before - 1, 1);
+
+                    continue;
+                }
+            }
             $image = array_filter(array_slice($this->diagnostics, $before), static fn (MigrationDiagnostic $row): bool => in_array($row->code, ['markdown-image', 'markdown-reference-link'], true)) !== [];
-            $html .= $image && preg_match('/^<img\s[^>]*>$/', $inline) === 1 ? $inline . "\n" : '<p>' . $inline . "</p>\n";
+            $html .= $image && preg_match('/^<img\s[^>]*>$/', $inline) === 1 ? $inline . "\n" : ($tightItem ? $inline . "\n" : '<p>' . $inline . "</p>\n");
         }
 
         return $html;
@@ -495,7 +658,12 @@ final class Assessment
         }
         $visit = function (DOMNode $node) use (&$visit): array {
             if ($node->nodeType === XML_TEXT_NODE) {
-                return [$node->nodeValue];
+                $value = $node->nodeValue ?? '';
+                if ($node->parentNode?->nodeName === 'li' && in_array($node->nextSibling?->nodeName, ['blockquote', 'ul', 'ol'], true)) {
+                    $value = preg_replace('/\n[ \t]+$/', "\n", $value) ?? $value;
+                }
+
+                return [$value];
             }
             if ($node->nodeType === XML_COMMENT_NODE) {
                 return [['comment', $node->nodeValue]];
@@ -519,7 +687,7 @@ final class Assessment
                 $attributes[] = [$attribute->name, $attribute->value];
             }
             sort($attributes);
-            if (preg_match('/^(root|ul|ol|li|blockquote|table|thead|tbody|tr)$/', $tag)) {
+            if (preg_match('/^(root|ul|ol|li|blockquote|aside|table|thead|tbody|tr)$/', $tag)) {
                 $children = array_values(array_filter($children, static fn (mixed $child): bool => !$layout($child)));
             }
 

@@ -17,6 +17,8 @@ final class Emphasis
      * @param array<string> $protectedSpans
      * @param bool $plainText
      * @param bool $strikethrough
+     * @param array<string> $spanSources
+     * @param bool $escapeBare escape every `_` and `*` no pair claims
      */
     public static function convert(
         string $source,
@@ -25,8 +27,10 @@ final class Emphasis
         array $protectedSpans = [],
         bool $plainText = false,
         bool $strikethrough = false,
+        array $spanSources = [],
+        bool $escapeBare = false,
     ): string {
-        $neighbor = static function (int $offset, bool $left) use ($source, $protectedSpans): string {
+        $neighbor = static function (int $offset, bool $left) use ($source, $protectedSpans, $spanSources): string {
             $index = $left ? $offset - 1 : $offset;
             if (($source[$index] ?? '') === "\x00" && $index >= 0) {
                 $other = $left ? $index - 1 : $index + 1;
@@ -36,6 +40,10 @@ final class Emphasis
                 }
                 if ($other >= 0 && $other < $length && preg_match('/^\x00P(\d+)\x00$/', substr($source, min($index, $other), abs($index - $other) + 1), $match)) {
                     $value = $protectedSpans[(int)$match[1]] ?? '';
+                    // A character reference flanks as its `&` and `;`, not as the character it decodes to.
+                    if (preg_match('/^&[#A-Za-z][0-9A-Za-z]*;$/', $spanSources[(int)$match[1]] ?? '') === 1) {
+                        $value = $spanSources[(int)$match[1]];
+                    }
 
                     return $left ? self::before($value, strlen($value)) : self::after($value, 0);
                 }
@@ -61,11 +69,22 @@ final class Emphasis
         foreach ($runs as $run) {
             $neighbors = self::before($source, $run->start) . self::after($source, $run->end);
             $partiallyClaimed = isset($claimed[$run->start]) || isset($claimed[$run->end - 1]);
-            if ($partiallyClaimed || ($run->char === '_' && preg_match('/[^\x00-\x7f]/u', $neighbors)) || str_contains($neighbors, "\u{00a0}")) {
+            if ($partiallyClaimed || ($escapeBare && $run->char !== '~') || ($run->char === '_' && preg_match('/[^\x00-\x7f]/u', $neighbors)) || str_contains($neighbors, "\u{00a0}")) {
                 for ($i = $run->start; $i < $run->end; $i++) {
                     if (!isset($claimed[$i])) {
                         $literalEscapes[$i] = true;
                     }
+                }
+            }
+        }
+        // A literal `*` inside a strong span would close a bare one, since strong is written `*`.
+        $holdsLiteralStar = [];
+        foreach ($pairs as $open => $pair) {
+            for ($i = $open + $pair['width']; $pair['kind'] === '*' && $i < $pair['close']; $i++) {
+                if ($source[$i] === '*' && !isset($claimed[$i]) && preg_match('/[\s\\\\]/', $source[$i - 1]) !== 1) {
+                    $holdsLiteralStar[$open] = true;
+
+                    break;
                 }
             }
         }
@@ -137,7 +156,7 @@ final class Emphasis
                         'kind' => $pair['kind'],
                         'parent' => $frame['kind'],
                         'scope' => $pair['scope'],
-                        'force' => $frame['scope'] !== $pair['scope'] && $frame['kind'] === $pair['kind'],
+                        'force' => ($frame['scope'] !== $pair['scope'] && $frame['kind'] === $pair['kind']) || isset($holdsLiteralStar[$pair['open']]),
                         'slot' => count($output),
                         'first' => '',
                         'last' => '',
@@ -180,7 +199,7 @@ final class Emphasis
             if ($frame['keep']) {
                 $content = implode('', array_slice($output, $frame['slot'] + 1));
                 $previous = $frame['slot'] > 0 ? substr($output[$frame['slot'] - 1], -1) : '';
-                if ($previous === "\x00" && $pair['scope'] !== -1) {
+                if ($previous === "\x00") {
                     $previous = $neighbor($pair['open'], true);
                 }
                 $followingOffset = $pair['close'] + $pair['width'];
@@ -309,7 +328,8 @@ final class Emphasis
             }
             while ($runs[$c]->remaining() > 0) {
                 $closer = $runs[$c];
-                $key = $closer->char . ':' . (int)$closer->open . ':' . ($closer->remaining() % 3);
+                // Rules 9 and 10 measure whole runs, not what is left of them (CommonMark 6.2).
+                $key = $closer->char . ':' . (int)$closer->open . ':' . (($closer->end - $closer->start) % 3);
                 $bottom = $bottoms[$key] ?? -1;
                 for ($o = $closer->previous; $o > $bottom; $o = $runs[$o]->previous) {
                     $onStep?->__invoke();
@@ -321,9 +341,9 @@ final class Emphasis
                     if ($opener->scope !== $closer->scope) {
                         continue;
                     }
-                    $a = $opener->remaining();
-                    $b = $closer->remaining();
-                    if ($closer->char === '~' && $a !== $b) {
+                    $a = $opener->end - $opener->start;
+                    $b = $closer->end - $closer->start;
+                    if ($closer->char === '~' && $opener->remaining() !== $closer->remaining()) {
                         continue;
                     }
                     if ($closer->char !== '~' && ($opener->close || $closer->open) && ($a + $b) % 3 === 0 && ($a % 3 !== 0 || $b % 3 !== 0)) {

@@ -12,6 +12,7 @@ use MarkupCarve\Carve\Node\Inline\HardBreak;
 use MarkupCarve\Carve\Node\Inline\SoftBreak;
 use MarkupCarve\Carve\Node\Node;
 use MarkupCarve\Carve\Parser\Block\FencedBlockParser;
+use MarkupCarve\Carve\Parser\Utility\AttributeParser;
 use MarkupCarve\Carve\Parser\Utility\ContainerLabelParser;
 use MarkupCarve\Carve\Parser\Utility\IndentationHelper;
 
@@ -165,6 +166,7 @@ trait BlockColonMethods
                 $node->setAttribute($name, $value);
             }
         }
+        $node->inheritLastSpellings(AttributeParser::lastSpellings($this->state->session->pendingAttributeOrder));
     }
 
     /**
@@ -346,11 +348,32 @@ trait BlockColonMethods
     {
         $index = null;
         $base = $this->state->frame->colonFenceBase;
-        $openingSource = $this->state->source->sourceLines[$this->sourceLineFor($start)] ?? '';
-        $openingSource = preg_replace('/^(?:[ \t]*>[ \t]?)+/', '', $openingSource) ?? $openingSource;
-        $hostedContinuation = $this->state->frame->listHostedColonFences
-            && $this->listParser->parseListItemMarker(ltrim($openingSource, " \t")) === null;
-        if ($nestingAware && !$hostedContinuation && $this::class === self::class && $this->fencedBlockParser::class === FencedBlockParser::class) {
+        $hostedContinuation = $this->opensHostedContinuation($start);
+        $sharedIndex = $nestingAware && $this::class === self::class && $this->fencedBlockParser::class === FencedBlockParser::class;
+        // A nested hosted div re-read its body at every depth (carve-php#3602),
+        // so its own boundary is shared too when no per-opener column decides it.
+        $hostedIndex = null;
+        $hostedBase = $this->state->frame->hostedColonFenceBase;
+        if ($sharedIndex && $hostedContinuation && !$this->state->frame->noteHostedColonFences) {
+            $hostedIndex = $this->state->frame->hostedColonFenceIndex ??= new ColonFenceIndex();
+            $end = $hostedIndex->ends[$hostedBase + $start] ?? null;
+            if ($end !== null && $end - $hostedBase <= count($lines) && $end - $hostedBase > $start) {
+                $localEnd = $end - $hostedBase;
+                $closed = $localEnd < count($lines);
+                $lineMap = [];
+                for ($k = $start + 1; $k < $localEnd; $k++) {
+                    $lineMap[] = $this->sourceLineFor($k);
+                }
+
+                return [
+                    'lines' => array_values(array_slice($lines, $start + 1, $localEnd - $start - 1)),
+                    'lineMap' => $lineMap,
+                    'consumed' => $localEnd - $start + (int)$closed,
+                    'closed' => $closed,
+                ];
+            }
+        }
+        if ($sharedIndex && !$hostedContinuation) {
             $index = $this->state->frame->colonFenceIndex ??= new ColonFenceIndex();
             $end = $index->ends[$base + $start] ?? null;
             if ($end !== null && $end - $base <= count($lines) && $end - $base > $start) {
@@ -368,10 +391,14 @@ trait BlockColonMethods
             }
         }
         $openings = [$start];
+        $recordable = [true];
         $innerLines = [];
         $innerLineMap = [];
         $stack = [$fenceLength];
         $columns = [IndentationHelper::getLeadingColumns($lines[$start])];
+        $openingAuthoredColumn = $this->state->frame->listHostedColonFences
+            && $this->state->frame->noteHostedColonFences
+            ? $this->authoredColumnOf($start, $lines[$start]) : null;
         $literal = [!$nestingAware];
         $i = $start + 1;
         $count = count($lines);
@@ -411,64 +438,7 @@ trait BlockColonMethods
                     }
                 }
             }
-            $codeIndent = 0;
-            $unclosedCode = $nestingAware ? $this->fencedBlockParser->parseCodeFenceOpener($lines[$i]) : null;
-            // A plain line before a fence-shaped line in a closed line block
-            // leaves that later run to the box. Probe the shifted run only in
-            // this shape, so ordinary indented runs keep their paragraph read.
-            $plainLead = $nestingAware && $unclosedCode === null
-                && preg_match('/^[ \t]+(?:`{3,}|~{3,})/', $lines[$i]) === 1
-                && $this->closedNestedLiteralBeforeFence($innerLines, true);
-            if ($plainLead) {
-                $codeIndent = IndentationHelper::getLeadingColumns($lines[$i]);
-                if ($codeIndent > 0) {
-                    $unclosedCode = $this->fencedBlockParser->parseCodeFenceOpener(
-                        IndentationHelper::stripLeadingColumns($lines[$i], $codeIndent),
-                    );
-                }
-            }
-            $boxColumn = $unclosedCode === null ? null : $this->authoredColumnOf($start, $lines[$start]);
-            $nextColumn = $unclosedCode === null || !isset($lines[$i + 1])
-                ? null : $this->authoredColumnOf($i + 1, $lines[$i + 1]);
-            if (
-                $nestingAware && $unclosedCode !== null
-                && $boxColumn !== null && $nextColumn !== null
-                && (
-                    $nextColumn > $boxColumn
-                    || ($nextColumn === $boxColumn
-                        && $this->fencedBlockParser->isDivFenceCloser($lines[$i + 1], $fenceLength))
-                )
-                && (($codeIndent === 0 && ($this->closedNestedLiteralBeforeFence($innerLines)
-                    || ($innerLines === [] && $boxColumn > 0)))
-                    || $codeIndent > 0)
-                && !$this->hasCodeFenceCloserAhead($lines, $i, $unclosedCode['char'], $unclosedCode['length'])
-            ) {
-                for (; $i < $count; $i++) {
-                    $authoredColumn = $this->authoredColumnOf($i, $lines[$i]);
-                    if (
-                        $authoredColumn !== null
-                        && !IndentationHelper::isBlankLine($lines[$i])
-                        && (
-                            $authoredColumn < $boxColumn
-                            || ($authoredColumn === $boxColumn
-                                && $this->fencedBlockParser->isDivFenceCloser($lines[$i], $fenceLength))
-                        )
-                    ) {
-                        break;
-                    }
-                    $innerLines[] = IndentationHelper::stripLeadingColumns($lines[$i], $codeIndent);
-                    $innerLineMap[] = $this->sourceLineFor($i);
-                }
-                if (
-                    $i < $count && $this->fencedBlockParser->isDivFenceCloser($lines[$i], $fenceLength)
-                    && $this->authoredColumnOf($i, $lines[$i]) === $boxColumn
-                ) {
-                    continue;
-                }
-
-                break;
-            }
-            $skippedTo = $this->appendOpaqueColonFenceSpan($lines, $i, $innerLines, $innerLineMap)
+            $skippedTo = $this->appendOpaqueColonFenceSpan($lines, $i, $innerLines, $innerLineMap, (bool)end($literal))
                 ?? (end($literal) ? $this->appendIndentedLiteralRunSpan($lines, $i, $innerLines, $innerLineMap) : null);
             if ($skippedTo !== null) {
                 $i = $skippedTo;
@@ -476,27 +446,26 @@ trait BlockColonMethods
 
                 continue;
             }
-            if ($nestingAware && !end($literal) && !$paragraphOpen) {
-                $skippedTo = $this->appendUnclosedFenceToHostCloser($lines, $i, (int)end($stack), (int)end($columns), $innerLines, $innerLineMap);
-                if ($skippedTo !== null) {
-                    $i = $skippedTo;
-
-                    continue;
-                }
-            }
-
             $currentLine = $lines[$i];
             $paragraphOpen = $this->opensColonBodyParagraph($currentLine, $paragraphOpen);
             $bare = $this->isBareColonFence($currentLine, $colonLength);
             $column = $bare ? IndentationHelper::getLeadingColumns($currentLine, (int)end($columns) + 1) : 0;
             $atBase = !$this->state->frame->hostedColonFences || $column === 0 || $column === end($columns);
-            if ($bare && $colonLength === end($stack) && $atBase) {
+            $authoredLength = null;
+            $authoredCloser = $openingAuthoredColumn !== null
+                && $this->isBareColonFence(ltrim($currentLine, " \t"), $authoredLength)
+                && $authoredLength === end($stack)
+                && ($this->authoredColumnOf($i, $currentLine) ?? -1) >= $openingAuthoredColumn;
+            if (($bare && $colonLength === end($stack) && $atBase) || $authoredCloser) {
                 array_pop($stack);
                 array_pop($columns);
                 array_pop($literal);
                 $opening = array_pop($openings);
                 if ($index !== null && $opening !== null) {
                     $index->ends[$base + $opening] = $base + $i;
+                }
+                if (array_pop($recordable) && $hostedIndex !== null && $opening !== null) {
+                    $hostedIndex->ends[$hostedBase + $opening] = $hostedBase + $i;
                 }
                 if ($stack === []) {
                     $i++;
@@ -519,6 +488,11 @@ trait BlockColonMethods
                     $literal[] = $opener['className'] === '|';
                     $stack[] = $opener['length'];
                     $openings[] = $i;
+                    // Only a body whose own scan would start from this state may reuse it.
+                    $recordable[] = $hostedIndex !== null
+                        && $opener['className'] !== '|'
+                        && !$this->hasOpenShiftedLiteral($innerLines, $shiftedLiteralState)
+                        && $this->opensHostedContinuation($i);
                 }
             }
 
@@ -532,6 +506,13 @@ trait BlockColonMethods
                 $index->ends[$base + $opening] = $base + $i;
             }
         }
+        if ($hostedIndex !== null && !$closed) {
+            foreach ($openings as $depth => $opening) {
+                if ($recordable[$depth]) {
+                    $hostedIndex->ends[$hostedBase + $opening] = $hostedBase + $i;
+                }
+            }
+        }
 
         return [
             'lines' => $innerLines,
@@ -539,49 +520,6 @@ trait BlockColonMethods
             'consumed' => $i - $start,
             'closed' => $closed,
         ];
-    }
-
-    /**
-     * @param list<string> $innerLines
-     * @param bool $plainLead
-     */
-    private function closedNestedLiteralBeforeFence(array $innerLines, bool $plainLead = false): bool
-    {
-        $last = $innerLines[count($innerLines) - 1] ?? '';
-        $column = IndentationHelper::getLeadingColumns($last);
-        if ($column === 0) {
-            return false;
-        }
-        for ($i = count($innerLines) - 2; $i >= 0; $i--) {
-            $line = $innerLines[$i];
-            if (IndentationHelper::getLeadingColumns($line) >= $column) {
-                continue;
-            }
-            $trimmed = ltrim($line, " \t");
-            $marker = $this->listParser->parseListItemMarker($trimmed);
-            $offset = $marker === null ? null : $this->listParser->markerContentOffset($trimmed);
-            $literal = $marker === null ? null : $this->fencedBlockParser->parseDivFenceOpener($marker['content']);
-
-            $closed = $offset !== null && $literal !== null && $literal['className'] === '|'
-                && IndentationHelper::getLeadingColumns($line) + $offset === $column
-                && $this->fencedBlockParser->isDivFenceCloser(
-                    IndentationHelper::stripLeadingColumns($last, $column),
-                    $literal['length'],
-                );
-            if (!$closed || !$plainLead) {
-                return $closed;
-            }
-            $first = ltrim($innerLines[$i + 1] ?? '', " \t");
-
-            // A closer, comment or fence is not a plain payload lead.
-            return $first !== ''
-                && !str_starts_with($first, '%%')
-                && !$this->fencedBlockParser->isDivFenceCloser($first, $literal['length'])
-                && $this->fencedBlockParser->parseCodeFenceOpener($first) === null
-                && $this->fencedBlockParser->parseRawBlockOpener($first) === null;
-        }
-
-        return false;
     }
 
     /**
@@ -593,6 +531,45 @@ trait BlockColonMethods
      */
     private function parseColonBlocks(Node $parent, array $lines, array $lineMap, int $start, int $lineMapBase = 0): void
     {
+        $hostedReusable = true;
+        $inert = null;
+        if (
+            $this->state->frame->listHostedColonFences
+            && $parent instanceof Div
+            && $this->state->source->hasTableDelimiter
+        ) {
+            $base = PHP_INT_MAX;
+            foreach ($lines as $line) {
+                if (!IndentationHelper::isBlankLine($line)) {
+                    $base = min($base, IndentationHelper::getLeadingColumns($line));
+                }
+            }
+            $listContentColumn = null;
+            $tableRowsToRebase = [];
+            foreach ($lines as $index => $line) {
+                $lineColumn = IndentationHelper::getLeadingColumns($line);
+                $content = ltrim($line, " \t");
+                $marker = $lineColumn === $base ? $this->listParser->parseListItemMarker($content) : null;
+                if ($marker !== null) {
+                    $listContentColumn = $base + strlen($content) - strlen($marker['content']);
+                } elseif (
+                    $listContentColumn !== null
+                    && $lineColumn >= $base
+                    && $lineColumn < $listContentColumn
+                    && $this->tableParser->isTableRow($content)
+                ) {
+                    $tableRowsToRebase[] = $index;
+                }
+            }
+            if ($base > 0 && $base < PHP_INT_MAX && $tableRowsToRebase !== []) {
+                $hostedReusable = false;
+                foreach ($tableRowsToRebase as $index) {
+                    $line = $lines[$index];
+                    $lines[$index] = IndentationHelper::stripLeadingColumns($line, IndentationHelper::getLeadingColumns($line) - $base);
+                }
+                $lines = array_map(static fn (string $line): string => IndentationHelper::stripLeadingColumns($line, $base), $lines);
+            }
+        }
         $source = $this->state->source->sourceLines[$this->sourceLineFor($start)] ?? '';
         $unquoted = preg_replace('/^(?:[ \t]*>[ \t]?)+/', '', $source) ?? $source;
         // The first item continuation and its nested divs own this rebase.
@@ -607,18 +584,33 @@ trait BlockColonMethods
             $boxColumn = IndentationHelper::getLeadingColumns($unquoted);
             preg_match('/^((?:[ \t]*>[ \t]?)+)/', $source, $quotePrefix);
             $quoteDepth = substr_count($quotePrefix[1] ?? '', '>');
-            $eligible = [];
-            foreach ($lines as $index => $line) {
-                $sourceIndex = $lineMap[$lineMapBase + $index] ?? $lineMap[$index] ?? -1;
-                $authored = $this->state->source->sourceLines[$sourceIndex] ?? '';
-                for ($depth = 0; $depth < $quoteDepth; $depth++) {
-                    $authored = preg_replace('/^[ \t]*>[ \t]?/', '', $authored, 1) ?? $authored;
+            // A nested body is a subset of the lines an inert rebase already
+            // cleared, so it would run again at every depth for nothing.
+            $parentInert = $this->state->frame->inertItemRebase;
+            if ($hostedReusable && $parentInert !== null && $parentInert['quotes'] === $quoteDepth && $boxColumn >= $parentInert['column']) {
+                $inert = $parentInert;
+            } else {
+                $eligible = [];
+                foreach ($lines as $index => $line) {
+                    $sourceIndex = $lineMap[$lineMapBase + $index] ?? $lineMap[$index] ?? -1;
+                    $authored = $this->state->source->sourceLines[$sourceIndex] ?? '';
+                    for ($depth = 0; $depth < $quoteDepth; $depth++) {
+                        $authored = preg_replace('/^[ \t]*>[ \t]?/', '', $authored, 1) ?? $authored;
+                    }
+                    if (IndentationHelper::getLeadingColumns($authored) > $boxColumn) {
+                        $eligible[$index] = true;
+                    }
                 }
-                if (IndentationHelper::getLeadingColumns($authored) > $boxColumn) {
-                    $eligible[$index] = true;
+                if ($eligible === [] && $this->listsBuilder()->walksNoIneligibleLine($lines)) {
+                    $inert = ['column' => $boxColumn, 'quotes' => $quoteDepth];
+                } else {
+                    $rebased = $this->listsBuilder()->rebaseOverindentedItemBlocks($lines, $eligible, skipBareColonOpeners: true);
+                    $hostedReusable = $hostedReusable && $rebased === $lines;
+                    $lines = $rebased;
                 }
             }
-            $lines = $this->listsBuilder()->rebaseOverindentedItemBlocks($lines, $eligible, skipBareColonOpeners: true);
+        } elseif ($hostedReusable) {
+            $inert = $this->state->frame->inertItemRebase;
         }
         if ($lineMapBase !== 0 && $this->nestingDepth >= self::MAX_NESTING_DEPTH) {
             $lineMap = array_map(static fn (int $index): int => $lineMap[$lineMapBase + $index] ?? -1, array_keys($lines));
@@ -631,10 +623,18 @@ trait BlockColonMethods
             'base' => $this->state->frame->colonFenceBase + $start + 1,
             'lineMapBase' => $lineMapBase,
         ];
+        $savedHosted = $this->pendingHostedColonView;
+        $hostedIndex = $this->state->frame->hostedColonFenceIndex;
+        $this->pendingHostedColonView = $hostedReusable && ($hostedIndex !== null || $inert !== null) ? [
+            'index' => $hostedIndex,
+            'base' => $this->state->frame->hostedColonFenceBase + $start + 1,
+            'inert' => $inert,
+        ] : null;
         try {
             $this->parseBlocks($parent, $lines, 0, $lineMap);
         } finally {
             $this->pendingColonView = $saved;
+            $this->pendingHostedColonView = $savedHosted;
         }
     }
 
@@ -643,18 +643,21 @@ trait BlockColonMethods
      * @param int $start
      * @param list<string> $innerLines
      * @param list<int> $innerLineMap
+     * @param bool $literal
      */
-    protected function appendOpaqueColonFenceSpan(array $lines, int $start, array &$innerLines, array &$innerLineMap): ?int
+    protected function appendOpaqueColonFenceSpan(array $lines, int $start, array &$innerLines, array &$innerLineMap, bool $literal = false): ?int
     {
         $line = $lines[$start];
         $count = count($lines);
         $fenceChar = null;
         $fenceLength = 0;
+        // A span in a line block pairs wherever its closer starts (carve-php#3137).
+        $anyColumn = $literal && !$this->state->frame->hostedColonFences;
 
         $rawFenceInfo = $this->fencedBlockParser->parseRawBlockOpener($line);
         if (
             $rawFenceInfo !== null
-            && $this->hasCodeFenceCloserAhead($lines, $start, $rawFenceInfo['fence'][0], $rawFenceInfo['length'])
+            && (!$literal || $this->hasCodeFenceCloserAhead($lines, $start, $rawFenceInfo['fence'][0], $rawFenceInfo['length'], $anyColumn))
         ) {
             $fenceChar = $rawFenceInfo['fence'][0];
             $fenceLength = $rawFenceInfo['length'];
@@ -662,7 +665,7 @@ trait BlockColonMethods
             $codeFenceInfo = $this->fencedBlockParser->parseCodeFenceOpener($line);
             if (
                 $codeFenceInfo !== null
-                && $this->hasCodeFenceCloserAhead($lines, $start, $codeFenceInfo['char'], $codeFenceInfo['length'])
+                && (!$literal || $this->hasCodeFenceCloserAhead($lines, $start, $codeFenceInfo['char'], $codeFenceInfo['length'], $anyColumn))
             ) {
                 $fenceChar = $codeFenceInfo['char'];
                 $fenceLength = $codeFenceInfo['length'];
@@ -673,7 +676,7 @@ trait BlockColonMethods
             for ($i = $start; $i < $count; $i++) {
                 $innerLines[] = $lines[$i];
                 $innerLineMap[] = $this->sourceLineFor($i);
-                if ($i > $start && $this->fencedBlockParser->isCodeFenceCloser($lines[$i], $fenceChar, $fenceLength)) {
+                if ($i > $start && $this->fencedBlockParser->isCodeFenceCloser($anyColumn ? ltrim($lines[$i], " \t") : $lines[$i], $fenceChar, $fenceLength)) {
                     return $i + 1;
                 }
             }
@@ -681,59 +684,32 @@ trait BlockColonMethods
             return $count;
         }
 
-        $commentInfo = $this->fencedBlockParser->parseFencedCommentOpener($line);
-        if ($commentInfo === null || !$this->hasClosingCommentFenceAhead($line, $lines, $start)) {
+        $commentInfo = !$literal || IndentationHelper::getLeadingColumns($line) <= 3
+            ? $this->fencedBlockParser->parseFencedCommentOpenerAnyColumn($line)
+            : $this->fencedBlockParser->parseFencedCommentOpener($line);
+        if (
+            $commentInfo === null || !$this->hasClosingCommentFenceAhead($line, $lines, $start)
+            // The closer of a span opened on a marker line above opens nothing (carve#5298).
+            || isset($this->state->source->commentCloserLines[$this->sourceLineFor($start)])
+        ) {
             return null;
         }
 
+        $opener = $this->sourceLineFor($start);
         for ($i = $start; $i < $count; $i++) {
+            // A lazy line missed the span's owner, so S1 ends the span before it (carve#4956).
+            if ($i > $start && (str_starts_with($lines[$i], BlockGrammar::LAZY_FRAME) || isset($this->state->session->blockQuoteLazySourceLines[$this->sourceLineFor($i)]))) {
+                return $i;
+            }
+            // So does a line the walk ended this span on, such as the container's own closer (carve#5298).
+            if ($i > $start && ($this->state->source->commentEndLines[$this->sourceLineFor($i)][0] ?? null) === $opener) {
+                return $i;
+            }
             $innerLines[] = $lines[$i];
             $innerLineMap[] = $this->sourceLineFor($i);
             if ($i > $start && $this->fencedBlockParser->isFencedCommentCloserAnyColumn($lines[$i], $commentInfo['length'])) {
                 return $i + 1;
             }
-        }
-
-        return $count;
-    }
-
-    /**
-     * An unclosed code or raw fence runs to the innermost container's own
-     * closer, which stays structural. Every other colon line before it, of any
-     * width, is fence content (A CLOSER IS REQUIRED, markup-carve/carve#3201).
-     *
-     * @param array<string> $lines
-     * @param int $start
-     * @param int $hostLength
-     * @param int $hostColumn
-     * @param list<string> $innerLines
-     * @param list<int> $innerLineMap
-     */
-    private function appendUnclosedFenceToHostCloser(
-        array $lines,
-        int $start,
-        int $hostLength,
-        int $hostColumn,
-        array &$innerLines,
-        array &$innerLineMap,
-    ): ?int {
-        $raw = $this->fencedBlockParser->parseRawBlockOpener($lines[$start]);
-        $code = $raw === null ? $this->fencedBlockParser->parseCodeFenceOpener($lines[$start]) : null;
-        $char = $raw !== null ? $raw['fence'][0] : ($code['char'] ?? null);
-        $length = $raw['length'] ?? $code['length'] ?? 0;
-        if ($char === null || $this->hasCodeFenceCloserAhead($lines, $start, $char, $length)) {
-            return null;
-        }
-        $count = count($lines);
-        for ($i = $start; $i < $count; $i++) {
-            if ($i > $start && $this->isBareColonFence($lines[$i], $colonLength) && $colonLength === $hostLength) {
-                $column = IndentationHelper::getLeadingColumns($lines[$i], $hostColumn + 1);
-                if (!$this->state->frame->hostedColonFences || $column === 0 || $column === $hostColumn) {
-                    return $i;
-                }
-            }
-            $innerLines[] = $lines[$i];
-            $innerLineMap[] = $this->sourceLineFor($i);
         }
 
         return $count;
@@ -768,7 +744,7 @@ trait BlockColonMethods
             || $this->tableParser->isTableRow($block)
             || $this->isReferenceDefinitionLine($block)
             || preg_match('/^#{1,6}(?:[ \t]|$)/', $trimmed) === 1
-            || preg_match('/^([-*_])\1{2,}[ \t]*$/', $trimmed) === 1
+            || preg_match('/^(?:([-*_])\1{2,}|-(?: -){2,}|\*(?: \*){2,})[ \t]*$/', $trimmed) === 1
         ) {
             return null;
         }
@@ -806,6 +782,17 @@ trait BlockColonMethods
         return 'p';
     }
 
+    private function opensHostedContinuation(int $index): bool
+    {
+        if (!$this->state->frame->listHostedColonFences) {
+            return false;
+        }
+        $source = $this->state->source->sourceLines[$this->sourceLineFor($index)] ?? '';
+        $source = preg_replace('/^(?:[ \t]*>[ \t]?)+/', '', $source) ?? $source;
+
+        return $this->listParser->parseListItemMarker(ltrim($source, " \t")) === null;
+    }
+
     /**
      * @param list<string> $lines
      * @param array{count: int, open: array<int, bool>} $state
@@ -837,27 +824,56 @@ trait BlockColonMethods
 
     private function nearestItemMarkerOpensDiv(int $sourceLine): bool
     {
-        for ($line = $sourceLine - 1; $line >= 0; $line--) {
-            $source = $this->state->source->sourceLines[$line] ?? '';
-            $source = preg_replace('/^(?:[ \t]*>[ \t]?)+/', '', $source) ?? $source;
-            $source = ltrim($source, " \t");
-            if ($this->listParser->parseListItemMarker($source) !== null) {
-                if (preg_match('/^(?:[-+*]|\d+[.)])[ \t]+:{3,}(?:[ \t]|$)/', $source) !== 1) {
-                    return false;
+        $source = $this->state->source;
+        if ($source->itemMarkerLineIndex === null) {
+            $index = [];
+            $nearest = -1;
+            $last = $source->sourceLines === [] ? -1 : max(array_keys($source->sourceLines));
+            for ($line = 0; $line <= $last; $line++) {
+                if ($this->listParser->parseListItemMarker($this->unquotedSourceLine($line, true)) !== null) {
+                    $nearest = $line;
                 }
-                for ($next = $line + 1; $next <= $sourceLine; $next++) {
-                    $body = $this->state->source->sourceLines[$next] ?? '';
-                    $body = preg_replace('/^(?:[ \t]*>[ \t]?)+/', '', $body) ?? $body;
-                    if (trim($body) !== '') {
-                        return ($this->fencedBlockParser->parseDivFenceOpener(ltrim($body, " \t"))['className'] ?? null) !== '|';
-                    }
-                }
-
-                return true;
+                $index[$line] = $nearest;
             }
+            $source->itemMarkerLineIndex = $index;
+        }
+        if ($sourceLine <= 0) {
+            return false;
+        }
+        $index = $source->itemMarkerLineIndex;
+        $line = $index === [] ? -1 : $index[min($sourceLine - 1, count($index) - 1)];
+        if ($line < 0) {
+            return false;
+        }
+        if (preg_match('/^(?:[-+*]|\d+[.)])[ \t]+:{3,}(?:[ \t]|$)/', $this->unquotedSourceLine($line, true)) !== 1) {
+            return false;
+        }
+        if (!array_key_exists($line, $source->firstBodyLineAfterMarker)) {
+            $body = PHP_INT_MAX;
+            $count = count($index);
+            for ($next = $line + 1; $next < $count; $next++) {
+                if (trim($this->unquotedSourceLine($next, false)) !== '') {
+                    $body = $next;
+
+                    break;
+                }
+            }
+            $source->firstBodyLineAfterMarker[$line] = $body;
+        }
+        $body = $source->firstBodyLineAfterMarker[$line];
+        if ($body > $sourceLine) {
+            return true;
         }
 
-        return false;
+        return ($this->fencedBlockParser->parseDivFenceOpener(ltrim($this->unquotedSourceLine($body, false), " \t"))['className'] ?? null) !== '|';
+    }
+
+    private function unquotedSourceLine(int $line, bool $trimmed): string
+    {
+        $text = $this->state->source->sourceLines[$line] ?? '';
+        $text = preg_replace('/^(?:[ \t]*>[ \t]?)+/', '', $text) ?? $text;
+
+        return $trimmed ? ltrim($text, " \t") : $text;
     }
 
     /**
@@ -918,20 +934,21 @@ trait BlockColonMethods
      * @param int $openIndex
      * @param string $fenceChar
      * @param int $fenceLength
+     * @param bool $anyColumn
      */
-    protected function hasCodeFenceCloserAhead(array $lines, int $openIndex, string $fenceChar, int $fenceLength): bool
+    protected function hasCodeFenceCloserAhead(array $lines, int $openIndex, string $fenceChar, int $fenceLength, bool $anyColumn = false): bool
     {
         if (
             $this->fencedBlockParser::class === FencedBlockParser::class
             && ($fenceChar === '`' || $fenceChar === '~')
             && $fenceLength >= 3
         ) {
-            return $this->codeCloserPossible($this->fenceCloserIndex($lines, true)['code'], $fenceChar, $fenceLength, $openIndex);
+            return $this->codeCloserPossible($this->fenceCloserIndex($lines, !$anyColumn)['code'], $fenceChar, $fenceLength, $openIndex);
         }
 
         $count = count($lines);
         for ($j = $openIndex + 1; $j < $count; $j++) {
-            if ($this->fencedBlockParser->isCodeFenceCloser($lines[$j], $fenceChar, $fenceLength)) {
+            if ($this->fencedBlockParser->isCodeFenceCloser($anyColumn ? ltrim($lines[$j], " \t") : $lines[$j], $fenceChar, $fenceLength)) {
                 return true;
             }
         }

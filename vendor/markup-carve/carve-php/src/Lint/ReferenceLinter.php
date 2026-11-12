@@ -35,6 +35,7 @@ use MarkupCarve\Carve\Parser\Utility\AttributeParser;
 use MarkupCarve\Carve\Parser\Utility\BracketScanner;
 use MarkupCarve\Carve\Renderer\CrossReferenceResolver;
 use MarkupCarve\Carve\Renderer\HeadingIdTracker;
+use MarkupCarve\Carve\Transform\VisibleFootnotes;
 use MarkupCarve\Carve\Util\StringUtil;
 
 class ReferenceLinter
@@ -51,8 +52,10 @@ class ReferenceLinter
         $targets = $this->labelTargets($document, $nodes);
         $map = SourceOffsets::map($source);
         $length = strlen($source);
+        $sourceRows = preg_split('/\r\n|\r|\n/', $source, flags: PREG_SPLIT_OFFSET_CAPTURE) ?: [];
         $warnings = [];
         $definitions = [];
+        $linkDefinitions = [];
         $referenced = [];
         $usedIds = [];
         $idKinds = [];
@@ -84,6 +87,9 @@ class ReferenceLinter
             if ($node instanceof LinkReferenceDefinition && $node->getHref() === '') {
                 $warnings[] = $this->warning($node, 'empty-reference-definition', 'Bare empty reference definition may remove intended body text.', $map, $length);
             }
+            if ($node instanceof LinkReferenceDefinition) {
+                $linkDefinitions[LabelKey::normalize($node->getLabel())] ??= $node;
+            }
             if (!$node instanceof Heading) {
                 continue;
             }
@@ -99,7 +105,24 @@ class ReferenceLinter
                 $usedIds[$explicit] = true;
             }
         }
+        $literalReferenceSpans = [];
         foreach ($nodes as $node) {
+            if ($node instanceof Link && strpbrk($node->getReferenceLabel() ?? '', "\r\n") !== false && UnresolvedReference::sourceOf($node) !== null && $node->getPos() !== null) {
+                $literalReferenceSpans[] = $node->getPos();
+            }
+        }
+        foreach ($nodes as $node) {
+            $nodePos = $node->getPos();
+            if ($nodePos !== null) {
+                foreach ($literalReferenceSpans as $span) {
+                    if (
+                        $nodePos->startOffset >= $span->startOffset && $nodePos->endOffset <= $span->endOffset
+                        && ($nodePos->startOffset !== $span->startOffset || $nodePos->endOffset !== $span->endOffset)
+                    ) {
+                        continue 2;
+                    }
+                }
+            }
             if ($node instanceof HeadingRef && $node->getHref() === null) {
                 $target = $node->getTargetId();
                 $caseOnly = $tracker->idsDifferingOnlyInCase($target);
@@ -188,6 +211,36 @@ class ReferenceLinter
                 } else {
                     $warnings[] = $this->warning($node, 'unused-footnote-definition', $message, $map, $length);
                 }
+            }
+        }
+        $usedLinks = [];
+        $visibleFootnotes = VisibleFootnotes::labels($document, VisibleFootnotes::definitions($document));
+        $pending = [$document];
+        while ($pending !== []) {
+            $node = array_pop($pending);
+            if ($node instanceof Footnote && !isset($visibleFootnotes[LabelKey::normalize($node->getLabel())])) {
+                continue;
+            }
+            if (
+                ($node instanceof Link || $node instanceof Image) && $node->getReferenceLabel() !== null
+                && !($node instanceof Link && $node->isFromHeadingReference())
+                && UnresolvedReference::sourceOf($node) === null
+            ) {
+                $usedLinks[LabelKey::normalize($node->getReferenceLabel())] = true;
+            }
+            foreach ($node->getChildren() as $child) {
+                $pending[] = $child;
+            }
+        }
+        foreach ($linkDefinitions as $key => $node) {
+            if (!isset($usedLinks[$key])) {
+                $warnings[] = $this->unusedLinkDefinitionWarning(
+                    $node,
+                    'Link reference definition [' . $node->getLabel() . '] is never used by a rendered reference link or image.',
+                    $sourceRows,
+                    $map,
+                    $length,
+                );
             }
         }
         foreach ($this->brokenFragmentLinks($source, $fragmentLinks, $options['extensions'] ?? []) as [$node, $message]) {
@@ -440,7 +493,7 @@ class ReferenceLinter
         if (!str_starts_with($span, '![')) {
             return null;
         }
-        $at = BracketScanner::balancedBracketEnd($span, 1);
+        $at = BracketScanner::balancedBracketEnd($span, 1, false);
         if ($at === null) {
             return null;
         }
@@ -651,6 +704,46 @@ class ReferenceLinter
     private function foldId(string $id): string
     {
         return (string)preg_replace_callback('/./us', static fn (array $m): string => mb_strtolower($m[0], 'UTF-8'), $id);
+    }
+
+    /**
+     * @param \MarkupCarve\Carve\Node\Block\LinkReferenceDefinition $node
+     * @param string $message
+     * @param array<int, array{string, int}> $sourceRows
+     * @param array<int, int>|null $map
+     * @param int $length
+     */
+    private function unusedLinkDefinitionWarning(
+        LinkReferenceDefinition $node,
+        string $message,
+        array $sourceRows,
+        ?array $map,
+        int $length,
+    ): LintWarning {
+        $pos = $node->getPos();
+        if ($pos === null || !isset($sourceRows[$pos->startLine - 1])) {
+            return $this->warning($node, 'unused-link-reference-definition', $message, $map, $length);
+        }
+
+        [$row, $rowByte] = $sourceRows[$pos->startLine - 1];
+        $bracket = strpos($row, '[' . $node->getLabel() . ']:');
+        if ($bracket === false && preg_match('/\[[^\]]*\]:/', $row, $match, PREG_OFFSET_CAPTURE) === 1) {
+            $bracket = $match[0][1];
+        }
+        if ($bracket === false) {
+            return $this->warning($node, 'unused-link-reference-definition', $message, $map, $length);
+        }
+
+        $start = $rowByte + $bracket;
+
+        return new LintWarning(
+            $pos->startLine,
+            mb_strlen(substr($row, 0, $bracket), 'UTF-8') + 1,
+            'unused-link-reference-definition',
+            $message,
+            $start,
+            max($start + 1, SourceOffsets::toByte($pos->endOffset, $map, $length)),
+        );
     }
 
     /**

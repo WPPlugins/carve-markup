@@ -64,7 +64,7 @@ class TableParser
     {
         $line = $this->stripRowAttributes(rtrim($line, " \t"));
         foreach ($this->parseTableCellsWithAttributes($line) as $cell) {
-            if ($cell['attributes'] !== '') {
+            if ($cell['attributes'] !== '' || ($cell['marker'] !== '' && $cell['marker'] !== '=')) {
                 return false;
             }
             $runLength = $this->cellMarkerRunLength($cell['content']);
@@ -87,26 +87,7 @@ class TableParser
      */
     public function stripRowAttributes(string $line): string
     {
-        // Row attributes require a literal `}`; skip the greedy backtracking
-        // regex on the common row that has none.
-        if (!str_contains($line, '}')) {
-            return $line;
-        }
-
-        // Row attributes appear after final pipe: |...|{.class}. The payload
-        // must be a valid attribute block (§14): an unrecognized name -- a
-        // colon-bearing, digit-first or otherwise non-`identifier` one -- makes
-        // the whole `{...}` literal content, so the line no longer ends with
-        // `|` and is not a table row at all. carve-js and carve-rs leave such a
-        // line a paragraph; without this gate the block was stripped whatever
-        // it held and the row was built anyway.
-        if (preg_match('/^(.*\|)\{((?:[^}"\']|"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"|\'[^\'\\\\]*(?:\\\\.[^\'\\\\]*)*\')+)\}[ \t]*$/', $line, $matches)) {
-            if (AttributeParser::isValidInlinePayload($matches[2])) {
-                return $matches[1];
-            }
-        }
-
-        return $line;
+        return $this->matchRowAttributes($line)[0] ?? $line;
     }
 
     /**
@@ -118,27 +99,29 @@ class TableParser
      */
     public function extractRowAttributes(string $line): array
     {
+        $match = $this->matchRowAttributes($line);
+
+        return $match === null ? [] : AttributeParser::parse($match[1]);
+    }
+
+    /**
+     * Split a row into its part through the final pipe and the payload of its
+     * row attribute block. The greedy prefix takes the LAST `|{`, so a cell
+     * starting with `{` (`| a |{~|{.c}`) stays a cell. An invalid payload (§14)
+     * is literal content, so the line no longer ends with `|` and is no row.
+     *
+     * @return array{0: string, 1: string}|null
+     */
+    private function matchRowAttributes(string $line): ?array
+    {
         if (!str_contains($line, '}')) {
-            return [];
+            return null;
+        }
+        if (!preg_match('/^(.*\|)\{((?:[^}"\']|"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"|\'[^\'\\\\]*(?:\\\\.[^\'\\\\]*)*\')+)\}[ \t]*$/', $line, $matches)) {
+            return null;
         }
 
-        if (preg_match('/\|\{((?:[^}"\']|"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"|\'[^\'\\\\]*(?:\\\\.[^\'\\\\]*)*\')+)\}[ \t]*$/', $line, $matches)) {
-            // Same §14 gate as stripRowAttributes: an invalid payload is not a
-            // row-attribute block, so it contributes no attributes either.
-            //
-            // THE PAIR IS WHAT DECIDES. `stripRowAttributes` runs first, and a
-            // payload it refuses leaves the line not ending in `|` - so the
-            // line is not a row at all and this never runs. Mutating either
-            // gate alone therefore survives; mutating both fails. The pairing
-            // is the rule, and it is stated here so the survivor is explained.
-            if (!AttributeParser::isValidInlinePayload($matches[1])) {
-                return [];
-            }
-
-            return AttributeParser::parse($matches[1]);
-        }
-
-        return [];
+        return AttributeParser::isValidInlinePayload($matches[2]) ? [$matches[1], $matches[2]] : null;
     }
 
     /**
@@ -519,13 +502,27 @@ class TableParser
             // quote-aware (so a quoted `}` in a value is kept), and the WHOLE
             // payload must be valid attribute syntax (§15) -- otherwise the `{`
             // stays literal content.
+            $braced = $this->bracedAlignment($cellContent);
             $markerLength = $this->cellMarkerRunLength($cellContent);
             $blockEnd = $this->cellAttrBlockEnd($cellContent, $markerLength);
-            // PART 9 §5 T11: the block is part of the marker run, and the run
-            // ends at a space. Glued to the content it is not a block at all,
-            // so the braces reach the output - which is also what
-            // `cellMarkerRunLength()` decided about the markers ahead of it.
-            if ($blockEnd !== null && ($cellContent[$blockEnd] ?? '') === ' ') {
+            if (preg_match('/^=( +)[<^] *$/', $cellContent, $headerSpan) === 1) {
+                // A header-kind placeholder (`|= ^ |`, PART 9 §5 T4).
+                $marker = '=';
+                $content = substr($cellContent, 1 + strlen($headerSpan[1]));
+                $cellOffset += 1 + strlen($headerSpan[1]);
+            } elseif ($braced !== null) {
+                // D3: the alignment symbols lead the block; `marker` carries
+                // them as the 0.1.13 prefix did, so both spellings build one tree.
+                $attributes = $braced['attributes'];
+                $marker = $braced['marker'];
+                $rest = substr($cellContent, $braced['end']);
+                $content = ltrim($rest, ' ');
+                $cellOffset += $braced['end'] + (strlen($rest) - strlen($content));
+            } elseif ($blockEnd !== null && ($cellContent[$blockEnd] ?? '') === ' ') {
+                // PART 9 §5 T11: the block is part of the marker run, and the run
+                // ends at a space. Glued to the content it is not a block at all,
+                // so the braces reach the output - which is also what
+                // `cellMarkerRunLength()` decided about the markers ahead of it.
                 $attributes = substr($cellContent, $markerLength + 1, $blockEnd - $markerLength - 2);
                 $marker = substr($cellContent, 0, $markerLength);
                 $rest = substr($cellContent, $blockEnd);
@@ -573,9 +570,31 @@ class TableParser
      */
     public function cellMarkerRunLength(string $cell): int
     {
+        $scan = $this->scanCellMarkerRun($cell);
+        if ($scan === null) {
+            return 0;
+        }
+
+        return $scan['terminated'] ? $scan['runEnd'] : 0;
+    }
+
+    /**
+     * The marker run at the start of a cell, measured before PART 9 §5 T11
+     * decides whether it survives: `kind` is whether it opens with `=`,
+     * `glyphEnd` where the contiguous alignment glyphs stop, `runEnd` where the
+     * VALID run stops (equal to `glyphEnd` unless the glyphs are not a run),
+     * `blockEnd` the end of a glued attribute block, and `terminated` whether a
+     * space follows. Null for a bare span glyph and for a cell with no marker
+     * and no block. Lint reads this to report a run whose only fault is the
+     * missing space.
+     *
+     * @return array{kind: bool, glyphEnd: int, runEnd: int, blockEnd: int|null, terminated: bool}|null
+     */
+    public function scanCellMarkerRun(string $cell): ?array
+    {
         // A bare span glyph takes precedence over an empty alignment run.
         if (trim($cell, ' ') === '<' || trim($cell, ' ') === '^') {
-            return 0;
+            return null;
         }
         $length = ($cell[0] ?? '') === '=' ? 1 : 0;
         $start = $length;
@@ -637,16 +656,60 @@ class TableParser
         // cell holding `hot=`. The closing pipe is not a terminator (`|= |` is
         // the empty header cell) and neither is a tab, which PART 7 gives no
         // padding role inline.
-        $afterBlock = $this->cellAttrBlockEnd($cell, $runEnd) ?? $runEnd;
+        $blockEnd = $this->cellAttrBlockEnd($cell, $runEnd);
+        $afterBlock = $blockEnd ?? $runEnd;
         if ($afterBlock === 0) {
             // No marker and no block: the unpadded cell is unchanged.
-            return 0;
-        }
-        if (($cell[$afterBlock] ?? '') !== ' ') {
-            return 0;
+            return null;
         }
 
-        return $runEnd;
+        return [
+            'kind' => $start === 1,
+            'glyphEnd' => $length,
+            'runEnd' => $runEnd,
+            'blockEnd' => $blockEnd,
+            'terminated' => ($cell[$afterBlock] ?? '') === ' ',
+        ];
+    }
+
+    /**
+     * The D3 alignment block at the start of a cell (`{>^}`, `={~ .x}`): its
+     * symbols as a marker run, the ordinary attributes after them, and where
+     * the block ends. Null when the cell has none, or when the block is not
+     * followed by the space that ends a prefix (T11), unless `$terminated` is
+     * false, which lint uses to find a block that lacks only that space.
+     *
+     * @return array{marker: string, attributes: string, end: int}|null
+     */
+    public function bracedAlignment(string $cell, bool $terminated = true): ?array
+    {
+        $kind = ($cell[0] ?? '') === '=' ? 1 : 0;
+        if (($cell[$kind] ?? '') !== '{') {
+            return null;
+        }
+        $close = $this->findCellAttrEnd(substr($cell, $kind));
+        if ($close === null) {
+            return null;
+        }
+        $end = $kind + $close + 1;
+        $payload = substr($cell, $kind + 1, $close - 1);
+        if (($terminated && ($cell[$end] ?? '') !== ' ') || preg_match('/^([<>~?])([\^~v])?(?= |$)/', $payload, $match) !== 1) {
+            return null;
+        }
+        $symbols = $match[0];
+        if ($symbols === '?') {
+            return null;
+        }
+        $tail = ltrim(substr($payload, strlen($symbols)), ' ');
+        if (
+            preg_match('/^[^\S ]/', $tail) === 1
+            || preg_match('/^[<>~?^v](?: |$)/', $tail) === 1
+            || ($tail !== '' && !AttributeParser::isValidInlinePayload($tail))
+        ) {
+            return null;
+        }
+
+        return ['marker' => substr($cell, 0, $kind) . $symbols, 'attributes' => $tail, 'end' => $end];
     }
 
     /**

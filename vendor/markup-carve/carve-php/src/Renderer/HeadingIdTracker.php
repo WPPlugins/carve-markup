@@ -21,6 +21,7 @@ use MarkupCarve\Carve\Node\Inline\InlineFootnote;
 use MarkupCarve\Carve\Node\Inline\Link;
 use MarkupCarve\Carve\Node\Inline\LiteralInline;
 use MarkupCarve\Carve\Node\Inline\Math;
+use MarkupCarve\Carve\Node\Inline\Mention;
 use MarkupCarve\Carve\Node\Inline\NonBreakingSpace;
 use MarkupCarve\Carve\Node\Inline\RawInline;
 use MarkupCarve\Carve\Node\Inline\Ruby;
@@ -103,6 +104,13 @@ class HeadingIdTracker
      * @var array<string, array<string>>
      */
     protected array $idsByFoldedId = [];
+
+    /**
+     * First registered id per NFC key (PART 9R R4 matches keys NFC-normalized).
+     *
+     * @var array<string, string>
+     */
+    protected array $idsByNfc = [];
 
     /**
      * Optional transform applied to the base slug (e.g. ASCII
@@ -248,6 +256,21 @@ class HeadingIdTracker
     }
 
     /**
+     * Register a numbered caption's label, as markup where the caption allows it.
+     *
+     * @param string $id
+     * @param string $text
+     * @param list<\MarkupCarve\Carve\Node\Node>|null $nodes
+     */
+    public function setCaptionLabel(string $id, string $text, ?array $nodes): void
+    {
+        if ($id !== '' && !isset($this->textById[$id]) && $nodes !== null) {
+            $this->nodesById[$id] = $nodes;
+        }
+        $this->setTextForId($id, $text);
+    }
+
+    /**
      * Track an explicit ID from a non-heading element
      *
      * This prevents auto-generated heading IDs from conflicting
@@ -313,6 +336,10 @@ class HeadingIdTracker
      */
     protected function foldCase(string $text): string
     {
+        if (!preg_match('/[\x80-\xFF]/', $text)) {
+            return strtolower($text);
+        }
+
         return (string)preg_replace_callback(
             '/./us',
             static fn (array $m): string => mb_strtolower($m[0], 'UTF-8'),
@@ -326,7 +353,7 @@ class HeadingIdTracker
      */
     public function findId(string $target): ?string
     {
-        return isset($this->textById[$target]) ? $target : null;
+        return $this->idsByNfc[StringUtil::normalizeNfc($target)] ?? null;
     }
 
     /**
@@ -345,6 +372,7 @@ class HeadingIdTracker
     protected function registerFoldedId(string $id): void
     {
         $this->idsByFoldedId[$this->foldCase($id)][] = $id;
+        $this->idsByNfc[StringUtil::normalizeNfc($id)] ??= $id;
     }
 
     /**
@@ -369,24 +397,30 @@ class HeadingIdTracker
     protected function deTypography(string $text): string
     {
         return strtr($text, [
-            '↔' => '<->',
+            '↔' => '<-->',
             '™' => '(tm)',
             '…' => '...',
-            '→' => '->',
-            '←' => '<-',
-            '⇒' => '=>',
+            '→' => '-->',
+            '←' => '<--',
+            '⇒' => '==>',
+            '⇐' => '<==',
+            '⇔' => '<=>',
             '≤' => '<=',
             '≥' => '>=',
             '≠' => '!=',
             '±' => '+-',
-            '©' => '(c)',
-            '®' => '(r)',
             '–' => '-',
             '—' => '-',
             '‘' => "'",
             '’' => "'",
+            '‚' => "'",
+            '‛' => "'",
             '“' => '"',
             '”' => '"',
+            '„' => '"',
+            '‟' => '"',
+            '«' => '"',
+            '»' => '"',
         ]);
     }
 
@@ -636,8 +670,9 @@ class HeadingIdTracker
      * @param bool $insideLink
      * @param list<\MarkupCarve\Carve\Node\Node> $nodes
      * @param int $depth
+     * @param bool $expandReferences
      */
-    protected function collectDisplayNodes(array $children, bool $insideLink, array &$nodes, int $depth): void
+    protected function collectDisplayNodes(array $children, bool $insideLink, array &$nodes, int $depth, bool $expandReferences = true): void
     {
         if ($depth >= self::MAX_DISPLAY_DEPTH) {
             return;
@@ -653,16 +688,26 @@ class HeadingIdTracker
                 continue;
             }
 
-            // Resolution is ONE LEVEL (R4): a cloned label is never re-expanded,
-            // so a `</#id>` inside the heading contributes nothing rather than
-            // resolving again. Corpus
-            // `118-cyclic-cross-reference-resolves-to-one-level` pins
-            // `<a href="#B">B </a>` for a heading that itself holds one.
+            // A reference contributes its target's inline text without a nested
+            // link. References in that target do not expand again (PART 9R R4).
             if ($child instanceof HeadingRef) {
+                if ($expandReferences) {
+                    $target = $child->getTargetId();
+                    $id = $this->findId($target);
+                    if ($id !== null && isset($this->nodesById[$id])) {
+                        $this->collectDisplayNodes($this->nodesById[$id], $insideLink, $nodes, $depth + 1, false);
+                    } else {
+                        // A caption has a composed label but no heading nodes;
+                        // an unresolved reference displays its literal source.
+                        $label = $id === null ? null : $this->getTextForId($id);
+                        $nodes[] = new Text($label ?? '</#' . $target . '>');
+                    }
+                }
+
                 continue;
             }
             if ($child instanceof Ruby) {
-                $this->collectDisplayNodes($child->flattenedInlines(), $insideLink, $nodes, $depth + 1);
+                $this->collectDisplayNodes($child->flattenedInlines(), $insideLink, $nodes, $depth + 1, $expandReferences);
 
                 continue;
             }
@@ -683,6 +728,7 @@ class HeadingIdTracker
                     $insideLink,
                     $nodes,
                     $depth + 1,
+                    $expandReferences,
                 );
 
                 continue;
@@ -690,12 +736,11 @@ class HeadingIdTracker
 
             // LINKS NEVER NEST (PART 12 section 3a). A derived label rendered
             // inside an anchor may not carry one, so a link unwraps to its
-            // display content - and a Mention is a Link, so a mention and a tag
-            // unwrap here too, which is the answer this engine already gives for
-            // `[see @bob](/u)`. An UNRESOLVED reference is not a link the reader
-            // ever sees: it is literal source, so it keeps that source rather
-            // than printing its label.
-            if ($insideLink && $child instanceof Link) {
+            // display content. A mention or tag with no destination renders as
+            // an inert span (19 section 8), not a link, so it stays (carve-php#4944).
+            // An UNRESOLVED reference is not a link the reader ever sees: it is
+            // literal source, so it keeps that source rather than printing its label.
+            if ($insideLink && $child instanceof Link && !self::isInertMention($child)) {
                 if ($this->isUnresolvedReferenceLink($child)) {
                     $nodes[] = new Text($child->getRawReferenceLabel() ?? '');
 
@@ -707,12 +752,15 @@ class HeadingIdTracker
                     true,
                     $nodes,
                     $depth + 1,
+                    $expandReferences,
                 );
 
                 continue;
             }
 
             $clone = clone $child;
+            // A clone drops every id, so none appears twice (carve#4554).
+            $clone->removeAttribute('id');
             if ($clone->hasChildren()) {
                 $inner = [];
                 $this->collectDisplayNodes(
@@ -720,11 +768,17 @@ class HeadingIdTracker
                     $insideLink || $clone instanceof Link,
                     $inner,
                     $depth + 1,
+                    $expandReferences,
                 );
                 $clone->setChildren($inner);
             }
             $nodes[] = $clone;
         }
+    }
+
+    private static function isInertMention(Link $node): bool
+    {
+        return $node instanceof Mention && ($node->getDestination() ?? '') === '';
     }
 
     /**
@@ -781,6 +835,7 @@ class HeadingIdTracker
         $this->textById = [];
         $this->nodesById = [];
         $this->idsByFoldedId = [];
+        $this->idsByNfc = [];
     }
 
     /**
@@ -789,9 +844,9 @@ class HeadingIdTracker
     protected function generateId(Heading $node): string
     {
         // If heading has explicit id attribute, use it
-        if ($node->hasAttribute('id')) {
-            $idAttr = $node->getAttribute('id');
-            $id = $idAttr ?? '';
+        $idAttr = $node->getFoldedAttribute('id');
+        if ($idAttr !== null) {
+            $id = $idAttr;
             // Track explicit IDs so auto-generated IDs don't conflict
             if (!isset($this->usedIds[$id])) {
                 $this->usedIds[$id] = 1;

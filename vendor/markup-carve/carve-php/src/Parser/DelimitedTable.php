@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Parser;
 
+use Closure;
 use MarkupCarve\Carve\Node\Block\CodeBlock;
 use MarkupCarve\Carve\Node\Block\Table;
 use MarkupCarve\Carve\Node\Block\TableCell;
@@ -112,7 +113,12 @@ final class DelimitedTable
         return $rows;
     }
 
-    public static function fromCode(CodeBlock $code, ?SourceMap $sourceMap = null): ?Table
+    /**
+     * @param \MarkupCarve\Carve\Node\Block\CodeBlock $code
+     * @param \MarkupCarve\Carve\Parser\SourceMap|null $sourceMap
+     * @param \Closure(string): bool|null $skipRecord Drops a record by its raw source text.
+     */
+    public static function fromCode(CodeBlock $code, ?SourceMap $sourceMap = null, ?Closure $skipRecord = null): ?Table
     {
         $format = $code->getLanguage();
         if (($format !== 'csv' && $format !== 'tsv') || $code->getAttribute('table') !== '') {
@@ -138,8 +144,19 @@ final class DelimitedTable
         if ($data === null) {
             return null;
         }
+        if ($skipRecord !== null) {
+            foreach ($rowRanges as $index => [$start, $end]) {
+                if ($skipRecord(substr($code->getContent(), $start, $end - $start))) {
+                    unset($data[$index], $fieldRanges[$index], $rowRanges[$index]);
+                }
+            }
+            $data = array_values($data);
+            $fieldRanges = array_values($fieldRanges);
+            $rowRanges = array_values($rowRanges);
+        }
         $table = new Table();
         $table->setAttributesWithOrder($code->getAttributeEntries(), $code->getAttributeOrder());
+        $table->inheritLastSpellings($code->getLastSpellings());
         $table->removeAttribute('table');
         $table->setAttributeOrder(array_values(array_filter($table->getAttributeOrder(), static fn (string $key): bool => $key !== 'table')));
         $table->setSourceFormat($format);
@@ -150,8 +167,7 @@ final class DelimitedTable
             $width = max($width, count($fields));
         }
         $footer = self::rowCount($table->getAttribute('footer-rows')) ?? 0;
-        $headers = self::rowCount($table->getAttribute('header-rows'));
-        $headers ??= min(1, max(0, count($data) - $footer));
+        $headers = self::headerRows($table->getAttribute('header-rows'), $table->getAttribute('footer-rows'), count($data));
         foreach ($data as $index => $fields) {
             $header = $index < $headers;
             $row = new TableRow($header);
@@ -187,8 +203,14 @@ final class DelimitedTable
         }
         if ($hasGroups) {
             $metadata = clone $table;
-            if ($metadata->getAttribute('header-rows') === null) {
+            // A value that states no count is absent for delimited layout. Keep
+            // the authored attribute on the table, but give row grouping the
+            // effective counts used to classify its rows (CARVE-P12-034).
+            if (self::rowCount($metadata->getAttribute('header-rows')) === null) {
                 $metadata->setAttribute('header-rows', (string)$headers);
+            }
+            if (self::rowCount($metadata->getAttribute('footer-rows')) === null) {
+                $metadata->setAttribute('footer-rows', (string)$footer);
             }
             $table->setRowGroups($metadata->statedRowGroups());
         }
@@ -196,15 +218,40 @@ final class DelimitedTable
         return $table;
     }
 
+    /**
+     * How many leading records are header cells. An explicit header and footer that
+     * overlap mark none; a lone oversized count still marks every row (carve#4640).
+     */
+    public static function headerRows(?string $header, ?string $footer, int $rows): int
+    {
+        $headers = self::rowCount($header);
+        $footers = self::rowCount($footer);
+        if ($headers !== null && $footers !== null && $headers + $footers > $rows) {
+            return 0;
+        }
+
+        return $headers ?? min(1, max(0, $rows - ($footers ?? 0)));
+    }
+
     public static function rowCount(?string $raw): ?int
     {
         if ($raw === null) {
             return null;
         }
-        if ($raw === '') {
+        $value = trim($raw);
+        if ($value === '') {
             return 1;
         }
 
-        return ctype_digit($raw) ? min((int)$raw, PHP_INT_MAX) : null;
+        if (preg_match('/^\d+$/D', $value) !== 1) {
+            return null;
+        }
+        $digits = ltrim($value, '0');
+        $maximum = '9007199254740991';
+        if (strlen($digits) > strlen($maximum) || (strlen($digits) === strlen($maximum) && strcmp($digits, $maximum) > 0)) {
+            return null;
+        }
+
+        return (int)$value;
     }
 }

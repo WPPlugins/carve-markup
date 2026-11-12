@@ -231,16 +231,20 @@ class ListParser
             return $this->markerTokens;
         }
 
-        $gap = ' +[ \t]*';
+        // The marker separator is spaces only. A following tab starts content,
+        // provided some nonblank content follows it on this line.
+        $gap = ' +(?=[ \t]*' . StringUtil::NON_WHITESPACE_CLASS . ')';
         $bullet = '[' . ($bulletClass ?? $this->bulletMarkerClass) . ']';
 
+        // A letter `.` marker needs two spaces before its content, so `J. R.` is text (carve#4811).
+        $oneSpaceAfterDot = '(?!\.(?:\{(?:[^{}"\']|"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\')*\})? (?! ))';
         $tokens = [
             'task' => ['(' . $bullet . ')', ' +\[([ xX_>?\/!-])\]' . $gap],
             'bullet' => ['(' . $bullet . ')', $gap],
             'ordered' => ['(\d+)([.)])', $gap],
             'bare' => ['\.', $gap],
-            'roman' => ['(?P<roman>[ivxlcdmIVXLCDM]+)([.)])', $gap],
-            'alpha' => ['([a-zA-Z])([.)])', $gap],
+            'roman' => ['(?P<roman>[ivxlcdmIVXLCDM]+)' . $oneSpaceAfterDot . '([.)])', $gap],
+            'alpha' => ['([a-zA-Z])' . $oneSpaceAfterDot . '([.)])', $gap],
         ];
 
         if ($bulletClass !== null) {
@@ -343,7 +347,7 @@ class ListParser
 
         $patterns = [];
         foreach ($this->markerHeads() as $name => $head) {
-            $patterns[$name] = '/^' . $head . '(' . StringUtil::NON_WHITESPACE_CLASS . '.*)$/';
+            $patterns[$name] = '/^' . $head . '([^ ].*)$/';
         }
 
         return $this->capturePatterns = $patterns;
@@ -380,13 +384,9 @@ class ListParser
         // editor export carries a quote in reaches this pattern.
         $block = '(?P<attrs>\{(?:[^{}"\']|"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\')*\})';
         // THE STRIP'S OWN TAIL, asserted where it sits. `parseListItemMarker()`
-        // only strips a block that is followed by ` +NON_WHITESPACE`, and then
-        // hands the base parser the marker spliced onto that tail - so a TAB
-        // after the spaces means no strip at all, where the head's own
-        // ` +[ \t]*` gap would have accepted one. Without this the two forms
-        // disagreed on `-{.k} <tab>x`, which a 44,100-document sweep caught and
-        // the single-marker matrix did not.
-        $strippable = '(?= +' . StringUtil::NON_WHITESPACE_CLASS . ')';
+        // strips a block only when the remaining gap has a leading space and
+        // nonempty content. Tabs within that gap are content indentation.
+        $strippable = '(?= +[ \t]*' . StringUtil::NON_WHITESPACE_CLASS . ')';
         // The parser's abutting-attribute pre-step reads the live bullet class,
         // so this offset-only spelling must do the same. Otherwise the parser
         // accepts `+{.k} x` with PlusBulletExtension while the marker walk
@@ -395,7 +395,7 @@ class ListParser
         $patterns = [];
         foreach ($this->markerTokens() as $name => [$token, $rest]) {
             $patterns[$name] = '/' . $token . $block . $strippable . $rest
-                . '(?=' . StringUtil::NON_WHITESPACE_CLASS . ')/A';
+                . '(?=[^ ])/A';
         }
 
         return $this->attributedOffsetPatterns = $patterns;
@@ -414,7 +414,7 @@ class ListParser
 
         $patterns = [];
         foreach ($this->markerHeads() as $name => $head) {
-            $patterns[$name] = '/' . $head . '(?=' . StringUtil::NON_WHITESPACE_CLASS . ')/A';
+            $patterns[$name] = '/' . $head . '(?=[^ ])/A';
         }
 
         return $this->offsetPatterns = $patterns;
@@ -619,6 +619,10 @@ class ListParser
         if ($first !== '-' && $first !== '*' && $first !== '.' && !$this->markerTokenCanStartAt($line, 0)) {
             return null;
         }
+        // The thematic break is tested before a list marker on every line (carve#4814).
+        if (preg_match('/^(?:-(?: -){2,}|\*(?: \*){2,})[ \t]*$/', $line) === 1) {
+            return null;
+        }
 
         // A `{...}` attribute block ABUTTING the marker (no space before `{`)
         // attaches its attributes to the <li> (Carve addition, grammar
@@ -635,7 +639,7 @@ class ListParser
         $bullet = '[' . $this->bulletMarkerClass . ']';
         if (
             preg_match(
-                '/^(' . $bullet . '|\.|[0-9]+[.)]|[a-zA-Z]+[.)])(\{(?:[^{}"\']|"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\')*\})( +' . StringUtil::NON_WHITESPACE_CLASS . '.*)$/',
+                '/^(' . $bullet . '|\.|[0-9]+[.)]|[a-zA-Z]+[.)])(\{(?:[^{}"\']|"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\')*\})( +[ \t]*' . StringUtil::NON_WHITESPACE_CLASS . '.*)$/',
                 $line,
                 $am,
             )

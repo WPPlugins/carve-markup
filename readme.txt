@@ -4,7 +4,7 @@ Tags: carve, markup, markdown, djot, editor
 Requires at least: 6.3
 Tested up to: 7.1
 Requires PHP: 8.2
-Stable tag: 0.1.12
+Stable tag: 0.1.13
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
@@ -13,6 +13,10 @@ Write posts, pages and comments in Carve markup: a visual editor, live preview, 
 == Description ==
 
 Carve is a lightweight markup language for documents and the web. This plugin renders Carve to HTML in WordPress, powered by the markup-carve/carve-php engine.
+
+Watch the WordPress demo:
+
+https://www.youtube.com/watch?v=FT_IMW8ABng
 
 Features: per-post "Render as Carve" mode, a [carve] shortcode, a Gutenberg block with a visual (WYSIWYG) editor, comment support, content profiles, table of contents, heading permalinks, smart quotes, Mermaid, and WP-CLI migration.
 
@@ -39,6 +43,22 @@ Installing from source (GitHub) instead? Run `composer install --no-dev`, option
 4. The Carve Markup settings screen.
 
 == Changelog ==
+
+= 0.1.13 =
+* Breaking: a `---` on the first line with no closer is frontmatter to the end of the post; write `***` for a thematic break.
+* Breaking: letter and roman list markers with a dot need two spaces (`a.  item`), so initials such as `J. R. R.` stay prose.
+* Breaking: migration reads only `data-carve-*` carriers, and lint suppression accepts only `heading-level-skip`, not `a11y/heading-jump`.
+* Changed: the server renderer, preview and editors use the carve 0.1.14 engines (carve-php 0.1.17, carve 0.1.17, carve-grammars 0.1.24), so some documents render differently.
+* Rendering, preview, highlighting and the visual editor follow the carve 0.1.14 spec, including braced table cell alignment (`|={>}`).
+* `wp carve lint` honors `%% carve-lint-disable` suppression comments.
+* CSV and TSV table includes can select rows and columns, and Markdown migration turns GitHub alerts into admonitions.
+* The Divider button inserts `***`.
+* Captioned diff fences get diff rows, and editor highlighting colors captions.
+* Carve blocks save fallback HTML, keeping published content visible when the plugin is inactive.
+* Deactivation can convert Carve blocks to standard WordPress blocks; WP-CLI can run the same conversion.
+* The profile guide lists measured capabilities for each content profile.
+* Untrusted Carve renders have configurable budgets on the Advanced settings tab.
+* The editor, published code fences and Torchlight share one light and dark Carve color palette.
 
 = 0.1.12 =
 * Carve source is highlighted in every Carve editor field, and Enter, Tab and Shift+Tab continue, nest and outdent list items.

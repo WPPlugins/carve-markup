@@ -627,6 +627,64 @@ final class HtmlAstBuilder
                 $this->session->footnoteTargets[substr($href, 1)] = true;
             }
         }
+        // A marked reference identifies its definition by fragment, even when
+        // the definition is not inside a generated endnotes section.
+        $externalFragments = [];
+        foreach ($footnoteAnchors as $anchor) {
+            if (strtolower($anchor->getAttribute('role')) !== 'doc-noteref') {
+                continue;
+            }
+            $href = $anchor->getAttribute('href');
+            $fragment = str_starts_with($href, '#') ? substr($href, 1) : '';
+            if ($fragment !== '' && !isset($this->session->endnoteItems[$fragment])) {
+                $externalFragments[$fragment] = true;
+            }
+        }
+        $targetsById = [];
+        if ($externalFragments !== []) {
+            foreach ($root->getElementsByTagName('*') as $element) {
+                $id = $element->getAttribute('id');
+                if (isset($externalFragments[$id]) && !isset($targetsById[$id])) {
+                    $targetsById[$id] = $element;
+                }
+            }
+        }
+        $externalItems = [];
+        foreach ($footnoteAnchors as $anchor) {
+            if (strtolower($anchor->getAttribute('role')) !== 'doc-noteref') {
+                continue;
+            }
+            $href = $anchor->getAttribute('href');
+            $fragment = str_starts_with($href, '#') ? substr($href, 1) : '';
+            $target = isset($targetsById[$fragment]) ? $this->externalFootnoteBlock($targetsById[$fragment]) : null;
+            if ($target === null || (isset($this->session->endnoteItems[$fragment]) && !isset($this->session->externalFootnoteItems[$target]))) {
+                if (isset($targetsById[$fragment]) && !isset($this->session->endnoteItems[$fragment])) {
+                    $this->session->unpairedExternalFootnoteReferences[$anchor] = true;
+                }
+
+                continue;
+            }
+            $insideTarget = false;
+            for ($parent = $anchor; $parent instanceof DOMElement; $parent = $parent->parentNode) {
+                if ($parent === $target) {
+                    $insideTarget = true;
+
+                    break;
+                }
+            }
+            if ($insideTarget) {
+                $this->session->unpairedExternalFootnoteReferences[$anchor] = true;
+
+                continue;
+            }
+            $this->session->externalFootnoteReferences[$anchor] = true;
+            if (isset($this->session->externalFootnoteItems[$target])) {
+                continue;
+            }
+            $this->session->endnoteItems[$fragment] = $target;
+            $this->session->externalFootnoteItems[$target] = true;
+            $externalItems[] = $target;
+        }
         $reservedLabels = [];
         foreach ($allEndnoteItems as $item) {
             $label = CarrierNames::consumeAttribute($item, 'data-carve-footnote-label');
@@ -699,11 +757,21 @@ final class HtmlAstBuilder
                 $this->session->endnoteLabels[$id] = $this->session->endnoteItemLabels[$item];
             }
         }
+        foreach ($externalItems as $item) {
+            while (isset($reservedLabels['label:' . $nextLabel])) {
+                $nextLabel++;
+            }
+            $label = (string)$nextLabel++;
+            $this->session->endnoteItemLabels[$item] = $label;
+            $reservedLabels['label:' . $label] = true;
+            $this->session->endnoteLabels[$item->getAttribute('id')] = $label;
+        }
         foreach ($targetItems as $target => $item) {
             if (isset($this->session->endnoteItemLabels[$item])) {
                 $this->session->endnoteLabels[$target] = $this->session->endnoteItemLabels[$item];
             }
         }
+        $authoredAbbreviations = [];
         foreach ($root->getElementsByTagName('template') as $template) {
             if (!CarrierNames::consumePresence($template, 'data-carve-abbreviations')) {
                 continue;
@@ -712,15 +780,18 @@ final class HtmlAstBuilder
                 continue;
             }
             foreach ($matches as $match) {
-                $this->session->abbreviationDefinitions[$match[1]] ??= $match[2];
+                $abbr = (string)$match[1];
+                $expansion = $match[2];
+                $authoredAbbreviations[] = ['abbr' => $abbr, 'expansion' => $expansion];
+                $this->session->abbreviationDefinitions[$abbr] = $expansion;
             }
         }
         $children = $this->blocks($this->children($root));
-        foreach (array_reverse($this->session->abbreviationDefinitions, true) as $abbr => $expansion) {
+        foreach (array_reverse($authoredAbbreviations) as $definition) {
             $definition = [
                 'type' => 'abbreviation_def',
-                'abbr' => (string)$abbr,
-                'expansion' => $expansion,
+                'abbr' => $definition['abbr'],
+                'expansion' => $definition['expansion'],
             ];
             $this->addHint($definition, "\0carve-compact-definition");
             array_unshift($children, $definition);
@@ -864,15 +935,12 @@ final class HtmlAstBuilder
     /**
      * @param list<\DOMNode> $nodes
      *
-     * @throws \LogicException
-     *
      * @return list<ImportedNode>
      */
     private function blocks(array $nodes): array
     {
         $blocks = [];
         $pending = [];
-        $validatedDefinitionList = null;
         $flush = function () use (&$blocks, &$pending): void {
             $children = $this->hoistedRun($pending);
             $this->normalizeInlineBoundaries($children);
@@ -936,34 +1004,7 @@ final class HtmlAstBuilder
             }
             if ($this->isBlock($node)) {
                 $flush();
-                $produced = $this->block($node);
-                $last = array_key_last($blocks);
-                // Carve source has no boundary between two definition lists, so
-                // an attribute-less one following another joins it (carve#2369).
-                if (
-                    $last !== null
-                    && $node instanceof DOMElement
-                    && ($blocks[$last]['type'] ?? null) === 'definition_list'
-                    && ($produced[0]['type'] ?? null) === 'definition_list'
-                    && self::attrsValue($produced[0]['attrs'] ?? null) === []
-                ) {
-                    $next = array_shift($produced);
-                    if ($validatedDefinitionList !== $last) {
-                        $blocks[$last]['items'] = self::nodeList($blocks[$last]['items'] ?? null);
-                        $validatedDefinitionList = $last;
-                    }
-                    if (!is_array($blocks[$last]['items'])) {
-                        throw new LogicException('Definition list items must be a node list.');
-                    }
-                    foreach (self::nodeList($next['items'] ?? null) as $item) {
-                        $blocks[$last]['items'][] = $item;
-                    }
-                    if (($next['loose'] ?? false) === true) {
-                        $blocks[$last]['loose'] = true;
-                    }
-                    $this->session->mergedDefinitionLists[$node] = null;
-                }
-                foreach ($produced as $block) {
+                foreach ($this->block($node) as $block) {
                     $blocks[] = $block;
                 }
 
@@ -1061,6 +1102,11 @@ final class HtmlAstBuilder
         if (!$node instanceof DOMElement) {
             return [];
         }
+        if (isset($this->session->externalFootnoteItems[$node])) {
+            $this->collectExternalFootnote($node);
+
+            return [];
+        }
         $tag = strtolower(DomLoader::elementName($node));
         if (in_array($tag, ['script', 'style', 'template', 'noscript'], true)) {
             return [];
@@ -1145,8 +1191,11 @@ final class HtmlAstBuilder
                 $break['marker'] = $node->getAttribute('data-char');
             }
             $this->attachAttrs($break, $node, ['data-char']);
+            if (in_array($node->getAttribute('data-char'), ['-', '*', '_'], true)) {
+                $this->addHint($break, "\0carve-recorded-break-marker");
+            }
 
-            return [$break];
+            return [['type' => 'thematic_break'] + $break];
         }
         if ($tag === 'blockquote') {
             $quote = ['type' => 'block_quote', 'children' => $this->blocks($this->children($node))];
@@ -1230,7 +1279,7 @@ final class HtmlAstBuilder
             return $this->container($node);
         }
         if (in_array($tag, ['article', 'main', 'header', 'footer', 'nav', 'aside'], true)) {
-            return $this->blocks($this->children($node));
+            return $this->withExternalFootnotePlacement($node, $this->blocks($this->children($node)));
         }
         if ($tag === 'div') {
             return $this->container($node);
@@ -1276,7 +1325,7 @@ final class HtmlAstBuilder
      */
     private function section(DOMElement $node): array
     {
-        $blocks = $this->blocks($this->children($node));
+        $blocks = $this->withExternalFootnotePlacement($node, $this->blocks($this->children($node)));
         if ($node->hasAttribute('id')) {
             CarrierNames::consumeAttribute($node, 'data-carve-explicit-id');
         }
@@ -2345,6 +2394,11 @@ final class HtmlAstBuilder
             if (!$child instanceof DOMElement || strtolower(DomLoader::elementName($child)) !== 'li') {
                 continue;
             }
+            if (isset($this->session->externalFootnoteItems[$child])) {
+                $this->collectExternalFootnote($child);
+
+                continue;
+            }
             $task = $this->taskCheckbox($child);
             $taskState = $child->getAttribute('data-task-state');
             $checkboxChecked = $task !== null && (
@@ -2395,6 +2449,9 @@ final class HtmlAstBuilder
         $tight = true;
         foreach ($node->childNodes as $itemElement) {
             if (!$itemElement instanceof DOMElement || strtolower(DomLoader::elementName($itemElement)) !== 'li') {
+                continue;
+            }
+            if (isset($this->session->externalFootnoteItems[$itemElement])) {
                 continue;
             }
             if ($this->holdsAParagraph($itemElement)) {
@@ -2476,7 +2533,68 @@ final class HtmlAstBuilder
             $blocks[] = $list;
         }
 
-        return $blocks;
+        return $this->withExternalFootnotePlacement($node, $blocks);
+    }
+
+    /**
+     * Keep a consumed definition's position when its wrapper has no other blocks.
+     *
+     * @param \DOMElement $node
+     * @param list<ImportedNode> $blocks
+     *
+     * @return list<ImportedNode>
+     */
+    private function withExternalFootnotePlacement(DOMElement $node, array $blocks): array
+    {
+        if ($blocks !== []) {
+            return $blocks;
+        }
+        foreach ($node->getElementsByTagName('*') as $descendant) {
+            if (isset($this->session->externalFootnoteItems[$descendant]) && $this->hasFollowingContent($node)) {
+                return [$this->namedContainer('footnotes', [])];
+            }
+        }
+
+        return [];
+    }
+
+    /**
+     * Collect a marked definition at its original block position.
+     */
+    private function collectExternalFootnote(DOMElement $item): void
+    {
+        $previous = $this->session->inFootnoteDefinition;
+        $this->session->inFootnoteDefinition = true;
+        try {
+            $children = $this->blocks($this->children($item));
+        } finally {
+            $this->session->inFootnoteDefinition = $previous;
+        }
+        $definition = [
+            'type' => 'footnote',
+            'label' => $this->session->endnoteItemLabels[$item],
+            'children' => $children,
+        ];
+        $this->addHint($definition, "\0carve-compact-definition");
+        $this->session->footnoteDefinitions[] = self::importedNode($definition);
+    }
+
+    /**
+     * A fragment on inline content identifies the block that contains it.
+     */
+    private function externalFootnoteBlock(DOMElement $target): ?DOMElement
+    {
+        for ($block = $target; $block instanceof DOMElement; $block = $block->parentNode) {
+            $tag = strtolower(DomLoader::elementName($block));
+            if (in_array($tag, ['code', 'pre', 'template', 'td', 'th', 'table'], true)) {
+                return null;
+            }
+            if (in_array($tag, ['li', 'div', 'section', 'aside', 'p', 'blockquote'], true)) {
+                return $block;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -2655,15 +2773,6 @@ final class HtmlAstBuilder
         }
         $list = ['type' => 'definition_list', 'items' => $items];
         $this->attachAttrs($list, $node);
-        // A leading <dd> can end in a definition list, which this one would
-        // join on re-read; merge it the way a sibling <dl> is (carve#2369).
-        $last = array_key_last($before);
-        if ($last !== null && $before[$last]['type'] === 'definition_list' && $this->attrs($node, []) === []) {
-            $before[$last]['items'] = array_merge(self::nodeList($before[$last]['items'] ?? null), $items);
-            $this->session->mergedDefinitionLists[$node] = null;
-
-            return $before;
-        }
         $before[] = $list;
 
         return $before;
@@ -3740,6 +3849,7 @@ final class HtmlAstBuilder
         if ($bareTransport) {
             return $this->blocks($this->children($node));
         }
+        $children = $this->withExternalFootnotePlacement($node, $children);
         $skipAttrs = [];
         if ($this->derivedAriaLabel($node) === $node->getAttribute('aria-label')) {
             $skipAttrs[] = 'aria-label';
@@ -3759,7 +3869,8 @@ final class HtmlAstBuilder
         // never from `class="line-block"` alone, which the admonition renders too.
         $carriedLineBlock = $tag === 'div' && CarrierNames::consumePresence($node, 'data-carve-line-block');
         $carriedDiv = $tag === 'div' && !$carriedLineBlock && CarrierNames::consumePresence($node, 'data-carve-div');
-        $kindIndex = $tag === 'aside' && ($classes[0] ?? null) === 'admonition' && isset($classes[1]) ? 1 : 0;
+        $kindIndex = ($tag === 'aside' || ($structuralKind !== '' && ($classes[1] ?? null) === $structuralKind))
+            && ($classes[0] ?? null) === 'admonition' && isset($classes[1]) ? 1 : 0;
         $lineBlockIndex = $carriedLineBlock ? array_search('line-block', $classes, true) : false;
         if ($lineBlockIndex !== false) {
             $kindIndex = $lineBlockIndex;
@@ -3776,7 +3887,7 @@ final class HtmlAstBuilder
             if ($classKind !== '') {
                 unset($classes[$kindIndex]);
             }
-            if ($tag === 'aside' && ($classes[0] ?? null) === 'admonition') {
+            if (($tag === 'aside' || $structuralKind !== '') && ($classes[0] ?? null) === 'admonition') {
                 unset($classes[0]);
             }
             $classes = array_values($classes);
@@ -3873,7 +3984,7 @@ final class HtmlAstBuilder
     private function carriedSubstitution(DOMElement $node): ?array
     {
         foreach ($node->attributes as $attribute) {
-            if (CarrierNames::canonicalName(DomLoader::attributeName($attribute)) !== 'data-carve-substitution') {
+            if (strtolower(DomLoader::attributeName($attribute)) !== 'data-carve-substitution') {
                 return null;
             }
         }
@@ -4461,7 +4572,7 @@ final class HtmlAstBuilder
         if ($tag === 'span' && CarrierNames::peekPresence($node, 'data-carve-caption-number')) {
             $bare = true;
             foreach ($node->attributes as $attribute) {
-                $bare = $bare && CarrierNames::canonicalName($attribute->name) === 'data-carve-caption-number';
+                $bare = $bare && strtolower($attribute->name) === 'data-carve-caption-number';
             }
             foreach ($node->childNodes as $child) {
                 $bare = $bare && $child instanceof DOMText;
@@ -5158,7 +5269,7 @@ final class HtmlAstBuilder
         if ($endnote !== null && self::isValidFootnoteCarrierLabel(CarrierNames::consumeAttribute($endnote, 'data-carve-footnote-label'))) {
             return [['type' => 'footnote_ref', 'label' => $this->session->endnoteLabels[$fragment]]];
         }
-        if ($href !== '' && strtolower($node->getAttribute('role')) === 'doc-noteref') {
+        if ($href !== '' && strtolower($node->getAttribute('role')) === 'doc-noteref' && !isset($this->session->unpairedExternalFootnoteReferences[$node])) {
             $href = $node->getAttribute('href');
             $fragment = str_starts_with($href, '#') ? substr($href, 1) : trim($node->textContent);
 
@@ -5715,10 +5826,8 @@ final class HtmlAstBuilder
             return true;
         }
         $tag = strtolower(DomLoader::elementName($parent));
-        if (in_array($tag, ['em', 'i', 'strong', 'b', 'u', 's', 'strike', 'mark', 'ins', 'del', 'sup', 'sub'], true)) {
-            return true;
-        }
-        if (in_array($tag, ['a', 'q', 'abbr', 'time', 'samp', 'var', 'kbd', 'cite', 'dfn'], true)) {
+        // An enclosing span's closer does not end the run (carve#3973 X5).
+        if (in_array($tag, ['em', 'i', 'strong', 'b', 'u', 's', 'strike', 'mark', 'ins', 'del', 'sup', 'sub', 'a', 'q', 'abbr', 'time', 'samp', 'var', 'kbd', 'cite', 'dfn'], true)) {
             return false;
         }
         if ($tag === 'span' && $this->attrs($parent, []) !== []) {

@@ -144,6 +144,7 @@ final class BorrowedHtmlLayout
             && !str_contains($source, '[@')
             && !str_contains($source, '</#')
             && !str_contains($source, '%%')
+            && !str_contains($source, '{%')
             && !str_contains($source, ':::')
             && preg_match('/(?:^|\n)[ \t]*(?:>[ \t]*)*(?:(?:[-*]|\d+[.)]|:|\[\^[^\]]+\]:)[ \t]+(?:\[(?: |x|X)\][ \t]+)?)*\+[ \t]*(?:\n|$)/', $source) === 0
             && preg_match('/(?:^|\n)( *)([-*]) [^\n]*\n\n(?:\n)*\1\2 /', $source) === 0;
@@ -258,6 +259,21 @@ final class BorrowedHtmlLayout
         }
 
         return $definitions;
+    }
+
+    /**
+     * A definition after a list may sit between its siblings (carve#4716): the full parser decides.
+     *
+     * @param list<string> $lines
+     * @param int $at
+     */
+    private function definitionFollows(array $lines, int $at): bool
+    {
+        while (isset($lines[$at]) && trim($lines[$at]) === '') {
+            $at++;
+        }
+
+        return isset($lines[$at]) && $lines[$at][0] === '[' && preg_match('/^\[[^\]]+\]:/', $lines[$at]) === 1;
     }
 
     /**
@@ -386,7 +402,7 @@ final class BorrowedHtmlLayout
             }
             if (str_starts_with($line, '- ') || str_starts_with($line, '* ')) {
                 $rendered = $this->renderList($lines, $i, 0, $depth, $definitions, $stats);
-                if ($rendered === null) {
+                if ($rendered === null || $this->definitionFollows($lines, $rendered['next'])) {
                     return null;
                 }
                 $i = $rendered['next'];
@@ -404,7 +420,7 @@ final class BorrowedHtmlLayout
             }
             if ($this->decimalListItem($line) !== null) {
                 $rendered = $this->renderOrderedList($lines, $i, $depth, $definitions, $stats);
-                if ($rendered === null) {
+                if ($rendered === null || $this->definitionFollows($lines, $rendered['next'])) {
                     return null;
                 }
                 $i = $rendered['next'];
@@ -521,8 +537,9 @@ final class BorrowedHtmlLayout
                     || ctype_space($text[$close - 1])
                     // `bare_opener` (CARVE-P3-013) refuses a marker preceded by
                     // the same marker, so the second run of `/x//y/` is text.
-                    || ($i > 0 && (ctype_alnum($text[$i - 1]) || $text[$i - 1] === $delimiter))
-                    || (isset($text[$close + 1]) && ctype_alnum($text[$close + 1]))
+                    // A non-ASCII flank may be a word character: the full parser reads it.
+                    || ($i > 0 && (ctype_alnum($text[$i - 1]) || $text[$i - 1] === $delimiter || ord($text[$i - 1]) >= 0x80))
+                    || (isset($text[$close + 1]) && (ctype_alnum($text[$close + 1]) || ord($text[$close + 1]) >= 0x80))
                 ) {
                     return null;
                 }
@@ -787,7 +804,7 @@ final class BorrowedHtmlLayout
         $this->accept($stats, 'tableRows', $start, $start + 2);
         $i = $start + 2;
         $rows = 0;
-        while (isset($lines[$i]) && str_starts_with(ltrim($lines[$i]), '|')) {
+        while (isset($lines[$i]) && str_starts_with($lines[$i], '|')) {
             $row = $this->cells($lines[$i]);
             if ($row === null || count($row) !== count($heads)) {
                 return null;
@@ -876,7 +893,7 @@ final class BorrowedHtmlLayout
             return false;
         }
 
-        return preg_match('/^(?:-{3,}|\*{3,}|_{3,})$/', $line) === 1;
+        return preg_match('/^(?:-{3,}|\*{3,}|_{3,}|-(?: -){2,}|\*(?: \*){2,})$/', $line) === 1;
     }
 
     /**

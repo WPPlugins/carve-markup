@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace MarkupCarve\Carve\Lint;
 
-use MarkupCarve\Carve\CarveConverter;
 use MarkupCarve\Carve\Node\Block\ListBlock;
 use MarkupCarve\Carve\Node\Block\ListItem;
 use MarkupCarve\Carve\Node\Block\Paragraph;
@@ -13,6 +12,11 @@ use MarkupCarve\Carve\Node\Node;
 
 final class ListColumnLinter
 {
+    /**
+     * @var array<int, int>
+     */
+    private array $itemContentById = [];
+
     /**
      * @var string
      */
@@ -23,13 +27,23 @@ final class ListColumnLinter
      */
     public function lint(string $source): array
     {
-        $converter = new CarveConverter();
-        $converter->getParser()->enablePositionTracking();
-        $document = $converter->parse($source);
+        $this->itemContentById = [];
+        $document = LintParse::parse($source)[1];
         $rows = preg_split('/\r\n|\r|\n/', $source, flags: PREG_SPLIT_OFFSET_CAPTURE) ?: [];
         $items = [];
         $warnings = [];
         $this->collect($document, $rows, $items, $warnings);
+        $siblings = $this->siblings($items);
+        $byFirst = [];
+        $byLast = [];
+        $byParagraphLine = [];
+        foreach ($items as $index => $item) {
+            $byFirst[$item['first']][] = $index;
+            $byLast[$item['last']][] = $index;
+            foreach ($item['paragraphs'] as $ln => $_) {
+                $byParagraphLine[$ln][] = $index;
+            }
+        }
 
         foreach ($rows as $index => [$line, $lineOffset]) {
             $lineNumber = $index + 1;
@@ -43,13 +57,22 @@ final class ListColumnLinter
             }
             $column = mb_strlen(substr($line, 0, $at), 'UTF-8') + 1;
             $visual = $this->visual(substr($line, 0, $at));
-            $detached = $this->detached($items, $rows, $lineNumber, $at, $visual, $column, $lineOffset, $marker[0]);
+            if (isset($siblings[$lineNumber])) {
+                $host = $siblings[$lineNumber];
+                $where = $this->blank($rows[$index - 1][0] ?? '') ? ' after a blank line' : '';
+                $message = "This list marker starts at column {$visual}{$where}, below the content column {$host['content']} of an earlier item in its list, so it is a sibling item, not a nested one. Indent it to column {$host['content']} to nest it under that item, or start it at column {$host['base']} to align it with that item.";
+                $warnings[] = new LintWarning($lineNumber, $column, 'list-marker-below-content-column', $message, $lineOffset + $at, $lineOffset + $at + strlen($marker[0]));
+
+                continue;
+            }
+            $detached = $this->detached($items, $byFirst, $byLast, $rows, $lineNumber, $at, $visual, $column, $lineOffset, $marker[0]);
             if ($detached !== null) {
                 $warnings[] = $detached;
 
                 continue;
             }
-            foreach (array_reverse($items) as $item) {
+            foreach (array_reverse($byParagraphLine[$lineNumber] ?? []) as $candidate) {
+                $item = $items[$candidate];
                 if ($lineNumber <= $item['first'] || $lineNumber > $item['last'] || !isset($item['paragraphs'][$lineNumber]) || !isset($item['textStarts'][$lineNumber . ':' . $column])) {
                     continue;
                 }
@@ -77,9 +100,39 @@ final class ListColumnLinter
     }
 
     /**
-     * A marker after a blank line, below the content column of the item above, starts a separate list.
+     * A marker past an earlier item's marker column and below its content column, in that item's list.
      *
-     * @param list<array{first: int, last: int, base: int, content: int, quote: int, paragraphs: array<int, true>, textStarts: array<string, true>}> $items
+     * @param list<array{first: int, last: int, base: int, content: int, quote: int, list: int, paragraphs: array<int, true>, textStarts: array<string, true>}> $items
+     *
+     * @return array<int, array{base: int, content: int}>
+     */
+    private function siblings(array $items): array
+    {
+        // Latest earlier item per list and (base, content) pair: the pair decides the match and the message.
+        $earlier = [];
+        $siblings = [];
+        foreach ($items as $index => $item) {
+            $latest = null;
+            foreach ($earlier[$item['list']] ?? [] as [$at, $base, $content]) {
+                if ($base < $item['base'] && $item['base'] < $content && ($latest === null || $at > $latest[0])) {
+                    $latest = [$at, $base, $content];
+                }
+            }
+            if ($latest !== null) {
+                $siblings[$item['first']] = ['base' => $latest[1], 'content' => $latest[2]];
+            }
+            $earlier[$item['list']][$item['base'] . ':' . $item['content']] = [$index, $item['base'], $item['content']];
+        }
+
+        return $siblings;
+    }
+
+    /**
+     * A marker below the content column of the item above, with only blank lines between, starts a separate list.
+     *
+     * @param list<array{first: int, last: int, base: int, content: int, quote: int, list: int, paragraphs: array<int, true>, textStarts: array<string, true>}> $items
+     * @param array<int, list<int>> $byFirst
+     * @param array<int, list<int>> $byLast
      * @param array<int, array{0: string, 1: int}> $rows
      * @param int $lineNumber
      * @param int $at
@@ -90,31 +143,46 @@ final class ListColumnLinter
      *
      * @return \MarkupCarve\Carve\Lint\LintWarning|null
      */
-    private function detached(array $items, array $rows, int $lineNumber, int $at, int $visual, int $column, int $lineOffset, string $marker): ?LintWarning
-    {
-        if ($lineNumber < 2 || !$this->blank($rows[$lineNumber - 2][0] ?? '')) {
+    private function detached(
+        array $items,
+        array $byFirst,
+        array $byLast,
+        array $rows,
+        int $lineNumber,
+        int $at,
+        int $visual,
+        int $column,
+        int $lineOffset,
+        string $marker,
+    ): ?LintWarning {
+        if ($lineNumber < 2) {
             return null;
         }
         $opened = null;
-        foreach ($items as $item) {
-            if ($item['first'] === $lineNumber && ($opened === null || $item['base'] < $opened['base'])) {
+        foreach ($byFirst[$lineNumber] ?? [] as $index) {
+            $item = $items[$index];
+            if ($opened === null || $item['base'] < $opened['base']) {
                 $opened = $item;
-            } elseif ($item['first'] < $lineNumber && $lineNumber <= $item['last']) {
-                return null;
             }
         }
         if ($opened === null) {
             return null;
         }
+        // A host has only blank lines below it, so it ends in the blank run above this line or on the line before that run.
+        $from = $lineNumber - 1;
+        while ($from > 1 && $this->blank($rows[$from - 1][0] ?? '')) {
+            --$from;
+        }
+        $candidates = [];
+        for ($ln = max($from, 1); $ln < $lineNumber; ++$ln) {
+            array_push($candidates, ...($byLast[$ln] ?? []));
+        }
+        sort($candidates);
         $host = null;
-        foreach ($items as $item) {
+        foreach ($candidates as $index) {
+            $item = $items[$index];
             if ($item['first'] >= $lineNumber || $item['quote'] !== $opened['quote'] || $item['base'] >= $opened['base'] || $opened['base'] >= $item['content']) {
                 continue;
-            }
-            for ($ln = $item['last'] + 1; $ln < $lineNumber; ++$ln) {
-                if (!$this->blank($rows[$ln - 1][0] ?? '')) {
-                    continue 2;
-                }
             }
             if ($host === null || $item['content'] > $host['content']) {
                 $host = $item;
@@ -123,7 +191,8 @@ final class ListColumnLinter
         if ($host === null) {
             return null;
         }
-        $message = "This list marker starts at column {$visual} after a blank line, below the content column {$host['content']} of the list item above, so it starts a separate list instead of nesting. Indent it to column {$host['content']} to nest it under the item, or start it at column {$host['base']} to put it at the item's own level.";
+        $where = $this->blank($rows[$lineNumber - 2][0]) ? ' after a blank line' : '';
+        $message = "This list marker starts at column {$visual}{$where}, below the content column {$host['content']} of the list item above, so it starts a separate list instead of nesting. Indent it to column {$host['content']} to nest it under the item, or start it at column {$host['base']} to put it at the item's own level.";
         $lineOffsetAt = $lineOffset + $at;
 
         return new LintWarning($lineNumber, $column, 'list-marker-below-content-column', $message, $lineOffsetAt, $lineOffsetAt + strlen($marker));
@@ -137,7 +206,7 @@ final class ListColumnLinter
     /**
      * @param \MarkupCarve\Carve\Node\Node $node
      * @param array<int, array{0: string, 1: int}> $rows
-     * @param list<array{first: int, last: int, base: int, content: int, quote: int, paragraphs: array<int, true>, textStarts: array<string, true>}> $items
+     * @param list<array{first: int, last: int, base: int, content: int, quote: int, list: int, paragraphs: array<int, true>, textStarts: array<string, true>}> $items
      * @param list<\MarkupCarve\Carve\Lint\LintWarning> $warnings
      */
     private function collect(Node $node, array $rows, array &$items, array &$warnings): void
@@ -155,6 +224,18 @@ final class ListColumnLinter
             if ($child instanceof ListItem && $pos !== null) {
                 $line = $rows[$pos->startLine - 1][0] ?? '';
                 $at = strlen(mb_substr($line, 0, $pos->startColumn - 1, 'UTF-8'));
+                // A tab reaching the parent's content column belongs to this
+                // item's indent frame. PHP's tracked position can land after
+                // that boundary, so reconstruct it from the authored line.
+                $owner = $node->getParent();
+                $ownerContent = $owner instanceof ListItem ? ($this->itemContentById[spl_object_id($owner)] ?? null) : null;
+                $tab = $ownerContent === null ? false : strrpos(substr($line, 0, $at), "\t");
+                if ($tab !== false && preg_match('/^[ \t]*(?:[-*]|[0-9A-Za-z]+[.)])(?=[ \t])/', substr($line, $tab))) {
+                    $tabEnd = $this->visual(substr($line, 0, $tab + 1));
+                    if ($tabEnd >= $ownerContent) {
+                        $at = $tabEnd > $ownerContent ? $tab : $tab + 1;
+                    }
+                }
                 if (preg_match('/^([ \t]*)([-*]|(?:[0-9]+|[ivxlcdm]+|[IVXLCDM]+|[a-zA-Z])[.)])(\{[^{}\r\n]*\})?( +)(?:\[[ xX_?>\/!-]\] +)?/', substr($line, $at), $match)) {
                     $base = $this->visual(substr($line, 0, $at)) + $this->visual($match[1]);
                     $paragraphs = [];
@@ -169,7 +250,8 @@ final class ListColumnLinter
                         }
                         $this->textStarts($block, $textStarts);
                     }
-                    $items[] = ['first' => $pos->startLine, 'last' => $pos->endLine, 'quote' => substr_count(substr($line, 0, $at), '>'), 'base' => $base, 'content' => $base + mb_strlen($match[2], 'UTF-8') + strlen($match[4]), 'paragraphs' => $paragraphs, 'textStarts' => $textStarts];
+                    $items[] = ['first' => $pos->startLine, 'last' => $pos->endLine, 'quote' => substr_count(substr($line, 0, $at), '>'), 'list' => spl_object_id($node), 'base' => $base, 'content' => $base + mb_strlen($match[2], 'UTF-8') + strlen($match[4]), 'paragraphs' => $paragraphs, 'textStarts' => $textStarts];
+                    $this->itemContentById[spl_object_id($child)] = $base + mb_strlen($match[2], 'UTF-8') + strlen($match[4]);
                 }
             }
             $this->collect($child, $rows, $items, $warnings);

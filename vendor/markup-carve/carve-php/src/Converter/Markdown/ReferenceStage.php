@@ -10,9 +10,21 @@ use MarkupCarve\Carve\Converter\MigrationDiagnostic;
 final class ReferenceStage
 {
     /**
+     * How many lines a definition spread inside a quote is read across.
+     *
+     * @var int
+     */
+    private const SPREAD_DEFINITION_LINES = 32;
+
+    /**
      * @var string
      */
     private const THEMATIC_BREAK = '/^([-*_])(?:[ \t]*\1){2,}[ \t]*$/';
+
+    /**
+     * @var string
+     */
+    private const ESCAPED_LABEL_CLOSER = '/^ {0,3}\[(?:[^\]\\\\\n]|\\\\[^\]\n])*\\\\\]:/';
 
     /**
      * @var string
@@ -86,6 +98,8 @@ final class ReferenceStage
             $this->inlineContext->complexReferenceTargets = [];
         }
         $this->context->hardReferenceSeparators = [];
+        $this->context->commentListBoundaries = [];
+        $commentBoundary = CommentListBoundary::find($lines);
         $authoredDefinitions = [];
         $invalidDefinitionPrefixes = [];
         $referenceChunk = null;
@@ -107,6 +121,7 @@ final class ReferenceStage
         $canStart = true;
         $depth = 0;
         $listIndent = 0;
+        $itemDepth = 0;
         // The content column every container prefix on the line put the body at.
         $blockIndent = 0;
         $count = count($lines);
@@ -123,10 +138,11 @@ final class ReferenceStage
                     $lines[$i] = substr($lines[$i], $outdent);
                 }
             }
-            $line = $lines[$i];
+            $line = $lines[$i] = $this->expandItemTabs($lines[$i], $listIndent);
             $prefix = preg_match($quote, $line, $parts) === 1 ? $parts[1] : '';
             $content = substr($line, strlen($prefix));
             $quotePrefix = $prefix;
+            $this->writeCommentListBoundary($kept, $i, $quotePrefix, $commentBoundary);
             $lineDepth = substr_count($prefix, '>');
             if ($diagnosticHtml !== null) {
                 if (
@@ -177,22 +193,27 @@ final class ReferenceStage
                 $content = substr($content, strlen($marker[0]));
                 $listIndent = strlen($prefix);
                 $opensItem = true;
+                $itemDepth = $lineDepth;
             } elseif ($listIndent > 0 && trim($content) !== '') {
                 if (strspn($line, ' ') >= $listIndent) {
                     $content = substr($line, $listIndent);
                 } else {
+                    // Leaving the item closes the quotes it held, so a quote
+                    // marker here opens a new quote rather than continuing one.
                     $listIndent = 0;
+                    $depth = min($depth, $itemDepth);
                 }
             }
+            $itemOpener = $opensItem;
+            $this->takeItemQuote($line, $content, $prefix, $quotePrefix, $lineDepth, $opensItem, $listIndent, $fence);
             // CONTAINER PREFIXES NEST, and the BLOCK decisions below need the
             // innermost content. An item's indentation or marker came off the
             // line without the quote regex running again, so a block quote
             // inside that item still has its `>` run on the content and a fence
             // or an HTML block opening there would be read as the block's own
             // text. Only the fence and HTML-block readings take the nested run
-            // off; everything else keeps the content it has today, so a
-            // definition inside such a quote is handled exactly as before
-            // (markup-carve/carve#2850).
+            // off (markup-carve/carve#2850); a quote inside an item already
+            // came off above.
             // Every container prefix the line carries comes off, not just the
             // first: `- - ::: note` opens TWO items on one line, and a quote
             // inside an item carries both prefixes.
@@ -206,7 +227,7 @@ final class ReferenceStage
                 $quote,
                 $listIndent,
                 $blockIndent,
-                $opensItem,
+                $itemOpener,
                 $fence !== null,
             );
             if ($fence !== null) {
@@ -226,7 +247,7 @@ final class ReferenceStage
                 $quotePrefix,
                 $lineDepth,
                 $canStart,
-                $opensItem,
+                $itemOpener,
                 $i,
             );
             if (preg_match('/^ {0,3}(`{3,}|~{3,})/', $blockContent, $open) === 1) {
@@ -301,6 +322,7 @@ final class ReferenceStage
 
                 continue;
             }
+            $line = $this->escapeEscapedLabelCloser($line, $content, $opensItem, $lineDepth + $listIndent);
             if ($canStart && !$opensItem && $lineDepth === 0 && $listIndent === 0 && preg_match('/^ {0,3}\[(?!\^)/', $content) === 1) {
                 if ($referenceChunk === null || $i > $referenceChunk['through']) {
                     $chunk = [$content];
@@ -402,8 +424,7 @@ final class ReferenceStage
                 }
                 if (
                     $parsed === null
-                    && (preg_match('/^ {0,3}\[(?:[^[\]\\\\\n]|\\\\.)+\]:[ \t]*</', $content) === 1
-                    || preg_match('/^ {0,3}\[(?:[^\]\\\\\n]|\\\\.)*\[(?:[^\]\\\\\n]|\\\\.)*\]:/', $content) === 1)
+                    && $this->opensNoMarkdownLabel($content)
                 ) {
                     preg_match('/^ {0,3}\[((?:[^\[\]\\\\]|\\\\.)+)\]:/', $content, $invalidLabel);
                     $invalidDefinitionPrefixes[count($kept)] = isset($invalidLabel[1]) ? $this->inlineStage->normalizeReferenceLabel($invalidLabel[1]) : null;
@@ -416,10 +437,10 @@ final class ReferenceStage
                 }
             }
             if (
-                $lineDepth > 0 && $listIndent === 0 && ($canStart || $lineDepth > $depth)
-                && preg_match('/^ {0,3}\[(?!\^)(?:[^[\]\\\\\n]|\\\\.)+\]:/', $content) === 1
+                $lineDepth > 0 && ($listIndent === 0 || strpbrk(substr($quotePrefix, 0, $listIndent), ">\t") === false) && ($canStart || $lineDepth > $depth)
+                && preg_match('/^ {0,3}\[(?!\^)/', $content) === 1
             ) {
-                $quoted = $this->readQuotedWrappedDefinition($lines, $i, $lineDepth);
+                $quoted = $this->readQuotedDefinition($this->itemQuoteLines($lines, $i, $listIndent), $i, $lineDepth - substr_count(substr($quotePrefix, 0, $listIndent), '>'), $content);
                 if ($quoted !== null) {
                     // A Carve definition has no title slot, so uses become titled inline links.
                     $rawKey = $this->inlineStage->normalizeReferenceLabel($quoted['label']);
@@ -443,7 +464,8 @@ final class ReferenceStage
                     $depth = $lineDepth;
                     $i += $quoted['lines'] - 1;
                     $listWork->definitionEnd = $i;
-                    $canStart = !$this->dropDefinitionLine($lines, $i, $quotePrefix, $kept);
+                    $this->holdParagraphContinuation($lines, $i, $quotePrefix, $listIndent);
+                    $canStart = !$this->dropDefinitionLine($lines, $i, $quotePrefix, $kept, $listIndent);
 
                     continue;
                 }
@@ -527,6 +549,7 @@ final class ReferenceStage
                         || (!$opensItem && $referenceNestedListAbove && $this->partsTwoLists($lines, $i, $kept, $quotePrefix, null, $referenceListAbove))
                     ) {
                         if (!str_starts_with($definition[1], '^')) {
+                            $this->writeHardListBoundary($opensItem, $line, $kept, $i, $quotePrefix, $fenceCloser, $outdent);
                             $this->context->markdownSourceLines[count($kept)] = $i - count($continued);
                             $head = strpos($line, '[' . $definition[1] . ']:');
                             $kept[] = $continued === [] || $head === false
@@ -558,7 +581,8 @@ final class ReferenceStage
 
                         continue;
                     }
-                    if ($this->dropDefinitionLine($lines, $i, $quotePrefix, $kept)) {
+                    $this->holdParagraphContinuation($lines, $i, $quotePrefix, $listIndent);
+                    if ($this->dropDefinitionLine($lines, $i, $quotePrefix, $kept, $listIndent)) {
                         $canStart = false;
                     }
 
@@ -634,7 +658,8 @@ final class ReferenceStage
 
                     continue;
                 }
-                if ($this->dropDefinitionLine($lines, $i, $quotePrefix, $kept)) {
+                $this->holdParagraphContinuation($lines, $i, $quotePrefix, $listIndent);
+                if ($this->dropDefinitionLine($lines, $i, $quotePrefix, $kept, $listIndent)) {
                     $canStart = false;
                 }
 
@@ -670,6 +695,158 @@ final class ReferenceStage
         $this->inlineContext->authoredReferenceLabelKeys = $authoredDefinitions;
 
         return $kept;
+    }
+
+    /**
+     * A quote inside an item: its markers are a container prefix too, so a
+     * definition opening the quote's content is read as one. On the item's
+     * marker line the quote is the item's first block, so the line opens no
+     * definition item.
+     */
+    private function takeItemQuote(
+        string $line,
+        string &$content,
+        string &$prefix,
+        string &$quotePrefix,
+        int &$lineDepth,
+        bool &$opensItem,
+        int $listIndent,
+        ?string $fence,
+    ): void {
+        if ($listIndent === 0 || $fence !== null || preg_match('/^((?: {0,3}>[ \t]?)+)/', $content, $nested) !== 1) {
+            return;
+        }
+        $quotePrefix = $prefix = substr($line, 0, strlen($line) - strlen($content)) . $nested[1];
+        $content = (string)substr($content, strlen($nested[1]));
+        $lineDepth = substr_count($quotePrefix, '>');
+        $opensItem = false;
+    }
+
+    /**
+     * The definition took the head of a paragraph, so a line under it indented
+     * four columns continues that paragraph rather than opening code. It moves
+     * to the container's column, escaped where it would open a block there.
+     *
+     * @param array<int, string> $lines
+     * @param int $index
+     * @param string $quotePrefix
+     * @param int $listIndent
+     */
+    private function holdParagraphContinuation(array &$lines, int $index, string $quotePrefix, int $listIndent): void
+    {
+        $next = $lines[$index + 1] ?? null;
+        // A quote an item holds continues at the item's column.
+        $lead = '';
+        if ($listIndent > 0 && $next !== null) {
+            $inner = (string)substr($quotePrefix, $listIndent);
+            if (!str_contains($inner, '>') || strpbrk(substr($quotePrefix, 0, $listIndent), ">\t") !== false || strspn($next, ' ') < $listIndent) {
+                return;
+            }
+            $lead = str_repeat(' ', $listIndent);
+            $quotePrefix = $inner;
+            $next = substr($next, $listIndent);
+        }
+        if ($next === null || $this->quotePrefixOf($next) !== $quotePrefix) {
+            return;
+        }
+        $rest = substr($next, strlen($quotePrefix));
+        $text = ltrim($rest, " \t");
+        // Raw HTML would open an HTML block there and has no escape that keeps it HTML.
+        if ($text === '' || ($this->indentWidth)($rest) < 4 || str_starts_with($text, '<')) {
+            return;
+        }
+        if (preg_match('/^\d{1,9}(?=[.)](?:[ \t]|$))/', $text, $digits) === 1) {
+            $text = $digits[0] . '\\' . substr($text, strlen($digits[0]));
+        } elseif ($this->opensMarkdownBlock($text)) {
+            $text = '\\' . $text;
+        }
+        $lines[$index + 1] = $lead . $quotePrefix . $text;
+    }
+
+    /**
+     * A definition-shaped line Markdown reads as text but Carve would read as a
+     * definition.
+     */
+    private function opensNoMarkdownLabel(string $content): bool
+    {
+        return preg_match('/^ {0,3}\[(?:[^[\]\\\\\n]|\\\\.)+\]:[ \t]*</', $content) === 1
+            || preg_match('/^ {0,3}\[(?:[^\]\\\\\n]|\\\\.)*\[(?:[^\]\\\\\n]|\\\\.)*\]:/', $content) === 1
+            // An escaped `]` closes no Markdown label, but Carve reads one there.
+            || preg_match(self::ESCAPED_LABEL_CLOSER, $content) === 1;
+    }
+
+    /**
+     * Escape a contained line whose only label closer is escaped, so Carve
+     * does not read a definition Markdown has not.
+     */
+    private function escapeEscapedLabelCloser(string $line, string $content, bool $opensItem, int $nesting): string
+    {
+        if ((!$opensItem && $nesting === 0) || preg_match(self::ESCAPED_LABEL_CLOSER, $content) !== 1) {
+            return $line;
+        }
+
+        return preg_replace('/^([ \t]*(?:>[ \t]?)*[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?)\[/', '$1\\\\[', $line) ?? $line;
+    }
+
+    /**
+     * Three blank lines, at least one of them hard, between a list-ending comment and the next list.
+     *
+     * @param array<string> $kept
+     * @param int $index
+     * @param string $quotePrefix
+     * @param array<int, int> $boundaries
+     */
+    private function writeCommentListBoundary(array &$kept, int $index, string $quotePrefix, array $boundaries): void
+    {
+        if (!isset($boundaries[$index])) {
+            return;
+        }
+        $blanks = 0;
+        for ($at = count($kept) - 1; $at >= 0 && trim(str_replace('>', '', $kept[$at])) === ''; $at--) {
+            $blanks++;
+        }
+        for ($blank = $blanks; $blank < 3 || $blank === $blanks; $blank++) {
+            $this->context->hardReferenceSeparators[count($kept)] = true;
+            $this->context->commentListBoundaries[count($kept)] = $boundaries[$index];
+            $this->context->markdownSourceLines[count($kept)] = $index;
+            $kept[] = rtrim($quotePrefix);
+        }
+    }
+
+    /**
+     * An invisible line no longer parts two lists (carve#4716), so a hard boundary does.
+     *
+     * @param bool $opensItem
+     * @param string $line
+     * @param array<string> $kept
+     * @param int $index
+     * @param string $quotePrefix
+     * @param string|null $fenceCloser
+     * @param int $outdent
+     */
+    private function writeHardListBoundary(
+        bool $opensItem,
+        string $line,
+        array &$kept,
+        int $index,
+        string $quotePrefix,
+        ?string &$fenceCloser,
+        int &$outdent,
+    ): void {
+        if ($opensItem || strpos($line, '[') !== strlen($quotePrefix)) {
+            return;
+        }
+        if ($fenceCloser !== null) {
+            $this->context->markdownSourceLines[count($kept)] = $index;
+            $kept[] = $fenceCloser;
+            $outdent = strspn($fenceCloser, ' ');
+            $fenceCloser = null;
+        }
+        for ($blank = 0; $blank < 2; $blank++) {
+            $this->context->hardReferenceSeparators[count($kept)] = true;
+            $this->context->markdownSourceLines[count($kept)] = $index;
+            $kept[] = $quotePrefix;
+        }
     }
 
     /**
@@ -942,11 +1119,25 @@ final class ReferenceStage
      * @param string $quotePrefix
      * @param array<string> $kept
      */
-    protected function emptyDefinitionItem(array &$lines, int $index, string $prefix, string $quotePrefix, array &$kept): void
+    protected function emptyDefinitionItem(array &$lines, int &$index, string $prefix, string $quotePrefix, array &$kept): void
     {
         $marker = substr($prefix, strlen($quotePrefix));
         $next = $lines[$index + 1] ?? null;
         $held = $next !== null && str_starts_with($next, $quotePrefix) ? substr($next, strlen($quotePrefix)) : null;
+        // The item goes on past one blank line (a second one ends the emptied
+        // item), and its first block below takes the marker: the removed
+        // definition leaves no gap to loosen the list.
+        if ($next !== null && trim(substr($next, strlen(rtrim($quotePrefix)))) === '' && str_starts_with($next, rtrim($quotePrefix))) {
+            $at = $index + 2;
+            $body = isset($lines[$at]) && str_starts_with($lines[$at], $quotePrefix) ? substr($lines[$at], strlen($quotePrefix)) : null;
+            $indent = $body === null ? 0 : strspn($body, ' ');
+            if ($body !== null && $indent >= strlen($marker) && $indent < strlen($marker) + 4 && !str_contains(substr($body, 0, $indent + 1), "\t")) {
+                $lines[$at] = $prefix . substr($body, strlen($marker));
+                $index = $at - 1;
+
+                return;
+            }
+        }
         // A lazy line: the paragraph holding the definition is still open.
         $lazy = $next !== null && $held === null && !str_starts_with(ltrim($next, ' '), '>') ? $next : $held;
         if (
@@ -1113,6 +1304,108 @@ final class ReferenceStage
     }
 
     /**
+     * A tab in an item's indent reaches the item's column too, so those columns
+     * are spelled as spaces; a tab past them stays as written.
+     */
+    private function expandItemTabs(string $line, int $listIndent): string
+    {
+        if ($listIndent === 0 || !str_contains(substr($line, 0, strspn($line, " \t")), "\t")) {
+            return $line;
+        }
+        $expanded = ($this->expandLeadingTabs)($line, $listIndent);
+
+        return strspn($expanded, ' ') >= $listIndent ? $expanded : $line;
+    }
+
+    /**
+     * The lines from `$start` on with the columns of the item holding the
+     * quote taken off, so the quoted readers see the quote at column 0. A line
+     * left of the item's content is lazy and keeps what it has past its indent.
+     *
+     * @param array<string> $lines
+     * @param int $start
+     * @param int $listIndent
+     *
+     * @return array<string>
+     */
+    private function itemQuoteLines(array $lines, int $start, int $listIndent): array
+    {
+        if ($listIndent === 0) {
+            return $lines;
+        }
+        $last = min(count($lines), $start + self::SPREAD_DEFINITION_LINES);
+        for ($at = $start; $at < $last; $at++) {
+            $lines[$at] = (string)substr($lines[$at], $at === $start ? $listIndent : min($listIndent, strspn($lines[$at], ' ')));
+        }
+
+        return $lines;
+    }
+
+    /**
+     * Read a reference definition at `$start` inside a block quote that runs
+     * past its first line: a wrapped title, or a label, destination or title
+     * on the next lines.
+     *
+     * @param array<string> $lines
+     * @param int $start
+     * @param int $depth
+     * @param string $content
+     *
+     * @return array{label: string, title: string, target: string|null, lines: int}|null
+     */
+    protected function readQuotedDefinition(array $lines, int $start, int $depth, string $content): ?array
+    {
+        $wrapped = preg_match('/^ {0,3}\[(?!\^)(?:[^[\]\\\\\n]|\\\\.)+\]:/', $content) === 1
+            ? $this->readQuotedWrappedDefinition($lines, $start, $depth) : null;
+
+        return $wrapped ?? $this->readQuotedSpreadDefinition($lines, $start, $depth);
+    }
+
+    /**
+     * Read a reference definition at `$start` inside a block quote whose label,
+     * destination or title runs onto the next lines, quoted or lazy. Null when
+     * it fits on its own line, which the single-line reading takes.
+     *
+     * @param array<string> $lines
+     * @param int $start
+     * @param int $depth
+     *
+     * @return array{label: string, title: string, target: string|null, lines: int}|null
+     */
+    protected function readQuotedSpreadDefinition(array $lines, int $start, int $depth): ?array
+    {
+        $chunk = [];
+        $last = min(count($lines), $start + self::SPREAD_DEFINITION_LINES);
+        for ($at = $start; $at < $last; $at++) {
+            $prefix = $this->quotePrefixOf($lines[$at]);
+            $lineDepth = substr_count($prefix, '>');
+            $body = substr($lines[$at], strlen($prefix));
+            if ($at > $start && ($lineDepth > $depth || trim($body) === '' || $this->opensMarkdownBlock($body))) {
+                break;
+            }
+            $chunk[] = $lineDepth === $depth ? $body : ltrim($body, ' ');
+        }
+        $parsed = ReferenceDefinition::read(implode("\n", $chunk));
+        if ($parsed === null || $parsed['lines'] < 2) {
+            return null;
+        }
+        if (str_starts_with($parsed['target'], '<>')) {
+            if (preg_match('/^<>\s+("(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|\((?:\\\\.|[^()\\\\])*\))\s*\z/', $parsed['target'], $titled) !== 1) {
+                return null;
+            }
+
+            return [
+                'label' => $parsed['label'],
+                'title' => $this->inlineStage->decodeLinkTitle(substr($titled[1], 1, -1)),
+                'target' => null,
+                'lines' => $parsed['lines'],
+            ];
+        }
+
+        return ['label' => $parsed['label'], 'title' => '', 'target' => $parsed['target'], 'lines' => $parsed['lines']];
+    }
+
+    /**
      * Drop the definition ending at `$index`. A blank after it goes too where
      * nothing of its container comes before it or a blank does. A quote left
      * with nothing else keeps an empty line, so it still renders.
@@ -1125,20 +1418,30 @@ final class ReferenceStage
      * @param int $index
      * @param string $quotePrefix
      * @param array<string> $kept
+     * @param int $listIndent Content column of the item holding the quote.
      */
-    protected function dropDefinitionLine(array $lines, int &$index, string $quotePrefix, array &$kept): bool
+    protected function dropDefinitionLine(array $lines, int &$index, string $quotePrefix, array &$kept, int $listIndent = 0): bool
     {
         $marker = rtrim($quotePrefix);
         $after = $lines[$index + 1] ?? null;
+        // A lazy line keeps no more of the quote markers than it has.
+        $afterPrefix = $after === null ? '' : $this->quotePrefixOf($after);
+        if ($after !== null && $listIndent > 0) {
+            $after = ($this->expandLeadingTabs)($after, $listIndent);
+        }
+        if ($after !== null && $listIndent > 0 && strspn($after, ' ') >= $listIndent) {
+            $afterPrefix = substr($after, 0, $listIndent) . $this->quotePrefixOf(substr($after, $listIndent));
+        }
+        $afterBody = $after === null ? '' : substr($after, strlen($afterPrefix));
         if (
             $marker !== ''
             && $after !== null
-            && trim($after) !== ''
-            && !str_starts_with(ltrim($after, ' '), '>')
-            && !$this->opensMarkdownBlock($after)
-            && preg_match('/^ {0,3}\[(?:[^[\]\\\\]|\\\\.)+\]:/', $after) !== 1
+            && trim($afterBody) !== ''
+            && substr_count($afterPrefix, '>') < substr_count($marker, '>')
+            && !$this->opensMarkdownBlock($afterBody)
+            && preg_match('/^ {0,3}\[(?:[^[\]\\\\]|\\\\.)+\]:/', $afterBody) !== 1
         ) {
-            $kept[] = $quotePrefix . ltrim($after, ' ');
+            $kept[] = $quotePrefix . ltrim($afterBody, ' ');
             $index++;
 
             return true;

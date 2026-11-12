@@ -95,7 +95,7 @@ class FrontmatterExtension implements ParsedDocumentExtensionInterface
     /**
      * @var string
      */
-    protected const OPEN_PATTERN = '/^--- ?(\w*)[ \t]*$/';
+    protected const OPEN_PATTERN = '/^--- ?([a-zA-Z0-9]*)[ \t]*$/';
 
     protected ?Frontmatter $frontmatter = null;
 
@@ -138,7 +138,7 @@ class FrontmatterExtension implements ParsedDocumentExtensionInterface
                 // enough on its own, because neither of those yields a child
                 // node, so a `---` pair behind one was still claimed and
                 // swallowed the document.
-                if (!($parent instanceof Document) || $parent->hasChildren() || $start !== 0) {
+                if (!($parent instanceof Document) || $parent->hasChildren() || $start !== 0 || !$blockParser->opensWithFrontmatter()) {
                     return null;
                 }
 
@@ -147,28 +147,20 @@ class FrontmatterExtension implements ParsedDocumentExtensionInterface
                 }
                 $format = $matches[1] !== '' ? $matches[1] : $this->defaultFormat;
 
-                // Find closing ---
+                // The block runs through its first bare `---` closer or EOF (carve#5016).
                 $i = $start + 1;
                 $count = count($lines);
                 $contentLines = [];
-                $closed = false;
 
                 while ($i < $count) {
                     $line = $lines[$i];
-                    // Closing delimiter is just ---
                     if (preg_match('/^---[ \t]*$/', $line)) {
                         $i++;
-                        $closed = true;
 
                         break;
                     }
                     $contentLines[] = $line;
                     $i++;
-                }
-
-                // If no closing delimiter found, don't treat as frontmatter
-                if (!$closed) {
-                    return null;
                 }
 
                 $content = implode("\n", $contentLines);
