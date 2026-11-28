@@ -1114,6 +1114,7 @@ return array(
     'WpCarve\\Meta\\FrontmatterMeta' => $baseDir . '/src/Meta/FrontmatterMeta.php',
     'WpCarve\\Meta\\RenderCache' => $baseDir . '/src/Meta/RenderCache.php',
     'WpCarve\\Migration\\Migrator' => $baseDir . '/src/Migration/Migrator.php',
+    'WpCarve\\Pagination' => $baseDir . '/src/Pagination.php',
     'WpCarve\\Plugin' => $baseDir . '/src/Plugin.php',
     'WpCarve\\Rest\\RenderController' => $baseDir . '/src/Rest/RenderController.php',
     'WpCarve\\Settings' => $baseDir . '/src/Settings.php',

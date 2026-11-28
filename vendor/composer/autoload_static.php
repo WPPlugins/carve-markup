@@ -1227,6 +1227,7 @@ class ComposerStaticIniteab0b2e481cfc178775636d910359f4a
         'WpCarve\\Meta\\FrontmatterMeta' => __DIR__ . '/../..' . '/src/Meta/FrontmatterMeta.php',
         'WpCarve\\Meta\\RenderCache' => __DIR__ . '/../..' . '/src/Meta/RenderCache.php',
         'WpCarve\\Migration\\Migrator' => __DIR__ . '/../..' . '/src/Migration/Migrator.php',
+        'WpCarve\\Pagination' => __DIR__ . '/../..' . '/src/Pagination.php',
         'WpCarve\\Plugin' => __DIR__ . '/../..' . '/src/Plugin.php',
         'WpCarve\\Rest\\RenderController' => __DIR__ . '/../..' . '/src/Rest/RenderController.php',
         'WpCarve\\Settings' => __DIR__ . '/../..' . '/src/Settings.php',
